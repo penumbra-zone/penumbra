@@ -10,7 +10,8 @@ pub mod watcher;
 pub mod zoda;
 
 pub use custody::{
-    BitcoinTaprootCommittee, CustodyChain, CustodyError, FrostCustodySignature, ZcashFrostCommittee,
+    BitcoinTaprootCommittee, CustodyChain, CustodyError, FrostCustodySignature,
+    StakeWeightedAllocation, ZcashFrostCommittee,
 };
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
@@ -160,11 +161,111 @@ mod tests {
         let sig1 = zec_e1.sign_withdrawal(&[1, 3, 5, 7, 9, 11], b"pZEC-withdrawal-epoch1").unwrap();
         assert!(sig1.verified);
 
-        // 2. Bitcoin Taproot (secp256k1-tr BIP-340): 5-of-7 RFC 9591 DKG -> 5-of-7 BIP-340 sign!
+        // 2. Bitcoin Taproot (secp256k1-tr BIP-340/341): 5-of-7 DKG -> sign!
         let btc_e0 = BitcoinTaprootCommittee::run_dkg(0, 5, 7).unwrap();
         let bsig = btc_e0.sign_withdrawal(&[1, 2, 3, 5, 6], b"pBTC-taproot-sighash-32bytes!!!!").unwrap();
         assert!(bsig.verified);
         assert_eq!(bsig.signature_bytes.len(), 64);
+        assert!(btc_e0.taproot_p2tr_script_pubkey_hex().starts_with("5120"));
+    }
+
+    #[test]
+    fn test_stake_weighted_67_of_100_escrow_dkg_epoch_reshare_and_coalition_gating() {
+        // Epoch 0: 7 Penumbra validators with realistic PoS stakes summing to 100
+        let epoch0_stakes = vec![
+            (0, 30_000),
+            (1, 22_000),
+            (2, 16_000),
+            (3, 12_000),
+            (4, 10_000),
+            (5, 6_000),
+            (6, 4_000),
+        ];
+        let alloc0 = StakeWeightedAllocation::from_stakes(&epoch0_stakes, 100).unwrap();
+        assert_eq!(alloc0.total_shares, 100);
+        assert_eq!(alloc0.threshold, 67);
+        assert_eq!(alloc0.share_indices_for_validators(&[0, 1, 2]).len(), 68);
+        assert_eq!(alloc0.share_indices_for_validators(&[2, 3, 4, 5, 6]).len(), 48);
+
+        // Run stake-weighted 67-of-100 DKG for BOTH Zcash Orchard (pZEC) and Bitcoin Taproot (pBTC)
+        let zec0 = ZcashFrostCommittee::run_stake_weighted_dkg(0, alloc0.clone()).unwrap();
+        let btc0 = BitcoinTaprootCommittee::run_stake_weighted_dkg(0, alloc0).unwrap();
+        let btc_spk_e0 = btc0.taproot_p2tr_script_pubkey_hex();
+        assert_eq!(btc_spk_e0.len(), 68); // "5120" + 64 hex chars
+
+        // 5 small validators holding only 48% stake MUST be rejected!
+        assert!(matches!(
+            zec0.sign_withdrawal_by_validators(&[2, 3, 4, 5, 6], b"pZEC-minority-attempt"),
+            Err(CustodyError::InsufficientSigners { needed: 67, got: 48 })
+        ));
+        assert!(matches!(
+            btc0.sign_withdrawal_by_validators(&[2, 3, 4, 5, 6], b"pBTC-minority-attempt-32bytes!!!"),
+            Err(CustodyError::InsufficientSigners { needed: 67, got: 48 })
+        ));
+
+        // 3 large validators holding 68% stake MUST succeed with 1 standard 64-byte Schnorr sig!
+        let zsig0 = zec0
+            .sign_withdrawal_by_validators(&[0, 1, 2], b"pZEC-stake-weighted-epoch0")
+            .unwrap();
+        assert!(zsig0.verified);
+        assert_eq!(zsig0.signature_bytes.len(), 64);
+
+        let bsig0 = btc0
+            .sign_withdrawal_by_validators(&[0, 1, 2], b"pBTC-stake-weighted-epoch0-32b!!")
+            .unwrap();
+        assert!(bsig0.verified);
+        assert_eq!(bsig0.signature_bytes.len(), 64);
+
+        // Epoch 1: Stake shifts dramatically! New validator #7 joins with 28% stake, validator #0 drops to 10%!
+        let epoch1_stakes = vec![
+            (0, 10_000),
+            (1, 18_000),
+            (2, 14_000),
+            (3, 12_000),
+            (4, 10_000),
+            (5, 5_000),
+            (6, 3_000),
+            (7, 28_000),
+        ];
+        let alloc1 = StakeWeightedAllocation::from_stakes(&epoch1_stakes, 100).unwrap();
+        assert_eq!(alloc1.share_indices_for_validators(&[0, 1, 2]).len(), 42);
+        assert_eq!(alloc1.share_indices_for_validators(&[1, 2, 3, 7]).len(), 72);
+
+        // Dealerless key-preserving epoch reshare using Epoch 0's >=67% coalition [0, 1, 2]
+        let zec1 = zec0
+            .reshare_stake_weighted(1, alloc1.clone(), &[0, 1, 2])
+            .unwrap();
+        let btc1 = btc0
+            .reshare_stake_weighted(1, alloc1, &[0, 1, 2])
+            .unwrap();
+
+        // EXACT SAME L1 escrow addresses preserved on BOTH Zcash Orchard and Bitcoin Taproot!
+        assert_eq!(zec0.group_key_bytes(), zec1.group_key_bytes());
+        assert_eq!(btc0.group_key_bytes(), btc1.group_key_bytes());
+        assert_eq!(btc_spk_e0, btc1.taproot_p2tr_script_pubkey_hex());
+
+        // Old coalition [0, 1, 2] now only has 42% stake -> REJECTED in Epoch 1!
+        assert!(matches!(
+            zec1.sign_withdrawal_by_validators(&[0, 1, 2], b"pZEC-stale-coalition"),
+            Err(CustodyError::InsufficientSigners { needed: 67, got: 42 })
+        ));
+        assert!(matches!(
+            btc1.sign_withdrawal_by_validators(&[0, 1, 2], b"pBTC-stale-coalition-32bytes!!!!"),
+            Err(CustodyError::InsufficientSigners { needed: 67, got: 42 })
+        ));
+
+        // New Epoch 1 >=67% coalition [1, 2, 3, 7] (72% stake, including new validator #7) -> SUCCEEDS!
+        let zsig1 = zec1
+            .sign_withdrawal_by_validators(&[1, 2, 3, 7], b"pZEC-stake-weighted-epoch1")
+            .unwrap();
+        assert!(zsig1.verified);
+        assert_eq!(zsig1.signature_bytes.len(), 64);
+
+        let bsig1 = btc1
+            .sign_withdrawal_by_validators(&[1, 2, 3, 7], b"pBTC-stake-weighted-epoch1-32b!!")
+            .unwrap();
+        assert!(bsig1.verified);
+        assert_eq!(bsig1.signature_bytes.len(), 64);
     }
 
     #[test]

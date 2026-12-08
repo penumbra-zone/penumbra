@@ -44,8 +44,8 @@ pub enum WatcherError {
     InsufficientConfirmations { needed: i64, got: i64 },
     #[error("deposit output not found or amount {got} < expected {expected}")]
     OutputMismatch { expected: u64, got: u64 },
-    #[error("insufficient PQ validator mint quorum: need {needed}, got {got}")]
-    InsufficientQuorum { needed: usize, got: usize },
+    #[error("insufficient PQ validator mint quorum voting power: need {needed}, got {got}")]
+    InsufficientQuorum { needed: u64, got: u64 },
     #[error("invalid PQ validator mint attestation signature")]
     InvalidQuorumSignature,
 }
@@ -122,23 +122,32 @@ pub struct DepositQuorumCert {
     pub signatures: Vec<(usize, NotarizeVote)>,
 }
 
-/// Verify `>= 2f + 1` unique PQ validator signatures over a verified L1 deposit attestation.
+/// Verify `> 2/3` of total bonded voting power in unique PQ validator signatures over a verified L1 deposit attestation.
+///
+/// When all validators have equal `voting_power == 1` (e.g. 7-validator devnet), this reduces identically
+/// to `5-of-7`. With real Penumbra PoS stakes, it enforces exact unquantized `> 2/3` bonded stake!
 pub fn verify_deposit_quorum(
     cert: &DepositQuorumCert,
     validators: &[ValidatorIdentity],
 ) -> Result<(), WatcherError> {
     let n = validators.len();
-    let quorum = (2 * n) / 3 + 1;
+    let total_power: u128 = validators.iter().map(|v| v.voting_power as u128).sum();
+    if total_power == 0 {
+        return Err(WatcherError::InsufficientQuorum { needed: 1, got: 0 });
+    }
+    let quorum_power: u128 = (total_power * 2) / 3 + 1;
     let mut seen = std::collections::HashSet::new();
+    let mut signed_power: u128 = 0;
     for (idx, _) in &cert.signatures {
         if *idx >= n || !seen.insert(*idx) {
             return Err(WatcherError::InvalidQuorumSignature);
         }
+        signed_power += validators[*idx].voting_power as u128;
     }
-    if cert.signatures.len() < quorum {
+    if signed_power < quorum_power {
         return Err(WatcherError::InsufficientQuorum {
-            needed: quorum,
-            got: cert.signatures.len(),
+            needed: quorum_power as u64,
+            got: signed_power as u64,
         });
     }
     let digest = cert.attestation.digest();
@@ -502,11 +511,54 @@ mod tests {
             sigs.push((i, subtree.sign_notarize(0, &digest)));
         }
         let qcert = DepositQuorumCert {
-            attestation: att,
+            attestation: att.clone(),
             view: 0,
             signatures: sigs,
         };
         verify_deposit_quorum(&qcert, &ids).expect("5-of-7 PQ mint quorum must verify");
+
+        // Exact stake-weighted PQ mint quorum: 7 validators with stakes [35, 25, 15, 10, 8, 5, 2] = 100 total
+        // Quorum requires >= 67 stake.
+        // Coalition of 5 small validators (indices 2..7) has 15+10+8+5+2 = 40 stake -> MUST BE REJECTED!
+        // Coalition of 3 large validators (indices 0,1,2) has 35+25+15 = 75 stake -> MUST SUCCEED!
+        let stakes = [35u64, 25, 15, 10, 8, 5, 2];
+        let weighted_ids: Vec<ValidatorIdentity> = ids
+            .iter()
+            .zip(stakes.iter())
+            .map(|(v, &w)| v.clone().with_voting_power(w))
+            .collect();
+        let small_sigs: Vec<(usize, NotarizeVote)> = (2..7)
+            .map(|i| {
+                let subtree = nodes[i].epoch_tree.derive_subtree_for_view([0x20u8 + i as u8; 32], 0);
+                (i, subtree.sign_notarize(0, &digest))
+            })
+            .collect();
+        assert!(matches!(
+            verify_deposit_quorum(
+                &DepositQuorumCert {
+                    attestation: att.clone(),
+                    view: 0,
+                    signatures: small_sigs,
+                },
+                &weighted_ids,
+            ),
+            Err(WatcherError::InsufficientQuorum { needed: 67, got: 40 })
+        ));
+        let large_sigs: Vec<(usize, NotarizeVote)> = (0..3)
+            .map(|i| {
+                let subtree = nodes[i].epoch_tree.derive_subtree_for_view([0x20u8 + i as u8; 32], 0);
+                (i, subtree.sign_notarize(0, &digest))
+            })
+            .collect();
+        verify_deposit_quorum(
+            &DepositQuorumCert {
+                attestation: att,
+                view: 0,
+                signatures: large_sigs,
+            },
+            &weighted_ids,
+        )
+        .expect("75% stake coalition (3 validators) must satisfy >2/3 stake-weighted mint quorum");
 
         // 2. Zcash TESTNET node MUST be rejected!
         let testnet_zec_rpc = spawn_mock_rpc(|m, _| match m {

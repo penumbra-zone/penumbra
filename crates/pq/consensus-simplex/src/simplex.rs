@@ -131,7 +131,7 @@ impl SimplexBlockHeader {
     }
 }
 
-/// Public registry entry for one PQ validator in an epoch (`16 B epoch_root` + active subtree cache).
+/// Public registry entry for one PQ validator in an epoch (`16 B epoch_root` + active subtree cache + bonded voting power).
 #[derive(Clone, Debug)]
 pub struct ValidatorIdentity {
     pub index: usize,
@@ -139,6 +139,15 @@ pub struct ValidatorIdentity {
     pub epoch_root: Hash16,
     pub cached_base_view: u64,
     pub cached_subtree_root: Hash16,
+    /// Exact bonded voting power from Penumbra staking (defaults to `1` for equal-weight devnets).
+    pub voting_power: u64,
+}
+
+impl ValidatorIdentity {
+    pub fn with_voting_power(mut self, voting_power: u64) -> Self {
+        self.voting_power = voting_power;
+        self
+    }
 }
 
 /// Local signing state of one PQ Simplex validator (never shared).
@@ -173,6 +182,7 @@ impl SimplexValidatorNode {
             epoch_root: self.epoch_tree.root,
             cached_base_view: self.active_subtree.base_view,
             cached_subtree_root: self.active_subtree.root,
+            voting_power: 1,
         }
     }
 

@@ -17,8 +17,8 @@ use penumbra_consensus_simplex::{
     reconstruct_and_verify, run_simplex_block_round, spawn_p2p_simplex_node,
     verify_bitcoin_deposit, verify_zcash_deposit, BitcoinChainSpec, BitcoinTaprootCommittee,
     CustodyChain, CustodyEpochInfo, FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig,
-    PqPoolApp, SimplexValidatorNode, ValidatorIdentity, ZcashChainSpec, ZcashFrostCommittee,
-    ZodaConfig, ZodaEncodedBlock, ZodaShard,
+    PqPoolApp, SimplexValidatorNode, StakeWeightedAllocation, ValidatorIdentity, ZcashChainSpec,
+    ZcashFrostCommittee, ZodaConfig, ZodaEncodedBlock, ZodaShard,
 };
 use penumbra_pq_pool::{asset_id_from_denom, Hash32, PqShieldedPool, PqTransaction};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,12 @@ pub enum CustodySignerCommand {
         reshare_threshold: u32,
         #[clap(long, default_value_t = 11)]
         reshare_validators: u32,
+    },
+    /// Run a stake-weighted multi-share FROST Escrow-as-a-Service drill (e.g. 67-of-100 virtual shares
+    /// apportioned to validator bonded stake + epoch stake-shift reshare preserving both ZEC & BTC L1 addresses).
+    StakeDrill {
+        #[clap(long, default_value_t = 100)]
+        total_shares: u32,
     },
     /// Fetch a finalized `PendingFrostWithdrawal` from `pd pq-devnet` and threshold-sign it.
     SignWithdrawal {
@@ -735,6 +741,88 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
                 "[pd custody-signer] pBTC Taproot ({threshold}-of-{validators} BIP-340): dkg={btc_dkg_ms:.1}ms pk={} sig_ok={}",
                 hex::encode(&bsig0.group_key_bytes),
                 bsig0.verified
+            );
+            Ok(())
+        }
+        CustodySignerCommand::StakeDrill { total_shares } => {
+            let epoch0_stakes = vec![
+                (0, 30_000),
+                (1, 22_000),
+                (2, 16_000),
+                (3, 12_000),
+                (4, 10_000),
+                (5, 6_000),
+                (6, 4_000),
+            ];
+            let epoch1_stakes = vec![
+                (0, 10_000),
+                (1, 18_000),
+                (2, 14_000),
+                (3, 12_000),
+                (4, 10_000),
+                (5, 5_000),
+                (6, 3_000),
+                (7, 28_000),
+            ];
+            let alloc0 = StakeWeightedAllocation::from_stakes(&epoch0_stakes, total_shares)
+                .map_err(|e| anyhow!("epoch0 allocation: {e}"))?;
+            let alloc1 = StakeWeightedAllocation::from_stakes(&epoch1_stakes, total_shares)
+                .map_err(|e| anyhow!("epoch1 allocation: {e}"))?;
+            let t = alloc0.threshold;
+
+            let t0 = Instant::now();
+            let zec0 = ZcashFrostCommittee::run_stake_weighted_dkg(0, alloc0.clone())
+                .map_err(|e| anyhow!("pZEC stake DKG: {e}"))?;
+            let zec_dkg_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            let zsig0 = zec0
+                .sign_withdrawal_by_validators(&[0, 1, 2], b"pZEC-stake-weighted-epoch0")
+                .map_err(|e| anyhow!("pZEC sign0: {e}"))?;
+            let zec_sign_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            let t2 = Instant::now();
+            let zec1 = zec0
+                .reshare_stake_weighted(1, alloc1.clone(), &[0, 1, 2])
+                .map_err(|e| anyhow!("pZEC stake reshare: {e}"))?;
+            let zec_reshare_ms = t2.elapsed().as_secs_f64() * 1000.0;
+            let zsig1 = zec1
+                .sign_withdrawal_by_validators(&[1, 2, 3, 7], b"pZEC-stake-weighted-epoch1")
+                .map_err(|e| anyhow!("pZEC sign1: {e}"))?;
+
+            let t3 = Instant::now();
+            let btc0 = BitcoinTaprootCommittee::run_stake_weighted_dkg(0, alloc0)
+                .map_err(|e| anyhow!("pBTC stake DKG: {e}"))?;
+            let btc_dkg_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+            let t4 = Instant::now();
+            let bsig0 = btc0
+                .sign_withdrawal_by_validators(&[0, 1, 2], b"pBTC-stake-weighted-epoch0-32b!!")
+                .map_err(|e| anyhow!("pBTC sign0: {e}"))?;
+            let btc_sign_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+            let t5 = Instant::now();
+            let btc1 = btc0
+                .reshare_stake_weighted(1, alloc1, &[0, 1, 2])
+                .map_err(|e| anyhow!("pBTC stake reshare: {e}"))?;
+            let btc_reshare_ms = t5.elapsed().as_secs_f64() * 1000.0;
+            let bsig1 = btc1
+                .sign_withdrawal_by_validators(&[1, 2, 3, 7], b"pBTC-stake-weighted-epoch1-32b!!")
+                .map_err(|e| anyhow!("pBTC sign1: {e}"))?;
+
+            println!(
+                "[pd custody-signer stake-drill] pZEC Orchard ({t}-of-{total_shares} stake-weighted): dkg={zec_dkg_ms:.1}ms sign={zec_sign_ms:.1}ms reshare={zec_reshare_ms:.1}ms address_invariant={} sig0_ok={} sig1_ok={} pk={}",
+                zec0.group_key_bytes() == zec1.group_key_bytes(),
+                zsig0.verified,
+                zsig1.verified,
+                hex::encode(zec0.group_key_bytes()),
+            );
+            println!(
+                "[pd custody-signer stake-drill] pBTC Taproot ({t}-of-{total_shares} BIP-341 P2TR): dkg={btc_dkg_ms:.1}ms sign={btc_sign_ms:.1}ms reshare={btc_reshare_ms:.1}ms address_invariant={} sig0_ok={} sig1_ok={} p2tr_spk={}",
+                btc0.taproot_p2tr_script_pubkey_hex() == btc1.taproot_p2tr_script_pubkey_hex(),
+                bsig0.verified,
+                bsig1.verified,
+                btc0.taproot_p2tr_script_pubkey_hex(),
             );
             Ok(())
         }
