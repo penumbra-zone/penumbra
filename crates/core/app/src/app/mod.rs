@@ -649,6 +649,59 @@ impl App {
             // update set, signaling no change to Tendermint.
             .unwrap_or_default()
     }
+
+    /// Register an asset denom metadata record in `ShieldedPool`'s on-chain `AssetRegistry`.
+    pub async fn register_asset_denom(&mut self, denom: &penumbra_sdk_asset::asset::Metadata) {
+        use penumbra_sdk_shielded_pool::component::AssetRegistry as _;
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .expect("state Arc should not be referenced elsewhere");
+        state_tx.register_denom(denom).await;
+        state_tx.apply();
+    }
+
+    /// Open a DEX liquidity position directly in `penumbra_sdk_dex` (used for testnet genesis seeding).
+    pub async fn seed_dex_position(
+        &mut self,
+        position: penumbra_sdk_dex::lp::position::Position,
+    ) -> Result<()> {
+        use penumbra_sdk_dex::component::PositionManager as _;
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .expect("state Arc should not be referenced elsewhere");
+        state_tx.open_position(position).await?;
+        state_tx.apply();
+        Ok(())
+    }
+
+    /// Route a verified `penumbra-2` PQ shielded swap directly into Penumbra's real DEX batch
+    /// auction engine so `end_block` clears it against live liquidity positions!
+    pub async fn execute_pq_dex_swap(
+        &mut self,
+        pair: penumbra_sdk_dex::TradingPair,
+        delta_1: penumbra_sdk_num::Amount,
+        delta_2: penumbra_sdk_num::Amount,
+    ) -> Result<()> {
+        use penumbra_sdk_dex::component::{
+            InternalDexWrite as _, StateReadExt as _, SwapDataWrite as _,
+        };
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .expect("state Arc should not be referenced elsewhere");
+        let dex_params = state_tx.get_dex_params().await?;
+        anyhow::ensure!(dex_params.is_enabled, "Dex must be enabled");
+        state_tx
+            .accumulate_swap_flow(&pair, (delta_1, delta_2).into())
+            .await?;
+        let fixed_candidates = Arc::new(dex_params.fixed_candidates.clone());
+        state_tx.add_recently_accessed_asset(pair.asset_1(), fixed_candidates.clone());
+        state_tx.add_recently_accessed_asset(pair.asset_2(), fixed_candidates);
+        state_tx.apply();
+        Ok(())
+    }
 }
 
 #[async_trait]

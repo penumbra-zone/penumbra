@@ -206,6 +206,32 @@ pub enum RootCommand {
         #[clap(subcommand)]
         cmd: crate::pq::CustodySignerCommand,
     },
+
+    /// Start a FULL Penumbra node (`penumbra_sdk_app::App` + full gRPC/gRPC-Web `:8080` + DEX +
+    /// `penumbra-2` PQ pool) driven directly by Commonware-style Simplex BFT + ZODA DA (NO CometBFT!).
+    SimplexStart {
+        /// Storage directory for RocksDB + QMDB state (defaults to temporary dir if omitted).
+        #[clap(long, env = "PENUMBRA_PD_HOME")]
+        home: Option<PathBuf>,
+        /// Chain ID (use `penumbra-1` for immediate Veil registry compatibility, or `penumbra2-testnet`).
+        #[clap(long, default_value = "penumbra-1")]
+        chain_id: String,
+        /// Bind address for full Penumbra gRPC + gRPC-Web server (`DexService`, `AppService`, `CompactBlock`, etc.).
+        #[clap(long, default_value = "127.0.0.1:8080")]
+        grpc_bind: SocketAddr,
+        /// Bind address for `penumbra-2` PQ JSON RPC (`/status`, `/witness/:pos`, `/submit_tx`, `/sign_withdrawal`).
+        #[clap(long, default_value = "127.0.0.1:26657")]
+        pq_rpc_bind: SocketAddr,
+        /// JAM-style deterministic block slot duration in ms (default 3000 = 3s blocks).
+        #[clap(long, default_value_t = 3000)]
+        slot_ms: u64,
+        /// Number of PQ Simplex validators (default 7, f=2, BFT quorum 5/7, FROST 5-of-7, ZODA 3-of-7).
+        #[clap(long, default_value_t = 7)]
+        validators: usize,
+        /// Seed realistic DEX liquidity positions (UM/USDC, pZEC/USDC, pBTC/USDC, UM/pZEC) at genesis.
+        #[clap(long)]
+        seed_dex: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

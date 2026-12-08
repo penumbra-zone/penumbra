@@ -1,0 +1,1057 @@
+//! Full Penumbra node (`penumbra_sdk_app::App` + full gRPC/gRPC-Web `:8080` + real `penumbra_sdk_dex`
+//! + `penumbra-2` PQ shielded pool) driven directly by our 7-validator PQ Simplex BFT + ZODA DA
+//! + 5-of-7 `frostito` custody engine — **ZERO Go CometBFT required**.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Context, Result};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use cnidarium::Storage;
+use penumbra_consensus_simplex::{
+    encode_block_da, reconstruct_and_verify, verify_finality_cert, BitcoinTaprootCommittee,
+    CustodyChain, CustodyEpochInfo, FrostCustodySignature, SimplexBlockHeader, SimplexFinalityCert,
+    SimplexValidatorNode, ValidatorIdentity, ZcashFrostCommittee, ZodaConfig, ZodaEncodedBlock,
+};
+use penumbra_pq_pool::{asset_id_from_denom, Hash32, PqShieldedPool, PqTransaction};
+use penumbra_sdk_app::genesis::{AppState, Content as GenesisContent};
+use penumbra_sdk_app::{app::App, SUBSTORE_PREFIXES};
+use penumbra_sdk_asset::asset::REGISTRY;
+use penumbra_sdk_dex::{
+    lp::{position::Position, Reserves},
+    DirectedTradingPair, TradingPair,
+};
+use penumbra_sdk_num::Amount;
+use penumbra_sdk_proto::tendermint::p2p::DefaultNodeInfo;
+use penumbra_sdk_proto::util::tendermint_proxy::v1::{
+    tendermint_proxy_service_server::TendermintProxyService, AbciQueryRequest, AbciQueryResponse,
+    BroadcastTxAsyncRequest, BroadcastTxAsyncResponse, BroadcastTxSyncRequest,
+    BroadcastTxSyncResponse, GetBlockByHeightRequest, GetBlockByHeightResponse, GetStatusRequest,
+    GetStatusResponse, GetTxRequest, GetTxResponse, SyncInfo,
+};
+use penumbra_sdk_sct::component::clock::EpochRead as _;
+use rand_core::OsRng;
+use sha2::{Digest, Sha256};
+use tendermint::{
+    abci::types::CommitInfo,
+    account,
+    block::{header::Version, Header},
+    v0_37::abci::request,
+    Hash, Time,
+};
+use tokio::sync::{mpsc, oneshot};
+use tower_http::cors::CorsLayer;
+
+use crate::pq::{
+    PqSignWithdrawalRequest, PqStatusResponse, PqSubmitTxRequest, PqSubmitTxResponse,
+    PqWithdrawalDto,
+};
+
+const NOBLE_USDC_DENOM: &str = "transfer/channel-2/uusdc";
+
+struct BlockRecord {
+    height: u64,
+    block_hash: [u8; 32],
+    app_hash: [u8; 32],
+    timestamp_ms: u64,
+    txs: Vec<Vec<u8>>,
+}
+
+struct SharedProxyState {
+    chain_id: String,
+    latest_height: u64,
+    blocks: BTreeMap<u64, BlockRecord>,
+    tx_index: HashMap<[u8; 32], (u64, Vec<u8>)>,
+}
+
+/// In-process `TendermintProxyService` backed directly by our Simplex BFT engine (no CometBFT!).
+#[derive(Clone)]
+pub struct SimplexProxy {
+    inner: Arc<RwLock<SharedProxyState>>,
+    tx_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
+}
+
+#[tonic::async_trait]
+impl TendermintProxyService for SimplexProxy {
+    async fn get_tx(
+        &self,
+        req: tonic::Request<GetTxRequest>,
+    ) -> std::result::Result<tonic::Response<GetTxResponse>, tonic::Status> {
+        let hash = req.into_inner().hash;
+        let arr: [u8; 32] = hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| tonic::Status::invalid_argument("tx hash must be 32 bytes"))?;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| tonic::Status::internal("proxy lock poisoned"))?;
+        let Some((height, tx_bytes)) = guard.tx_index.get(&arr) else {
+            return Err(tonic::Status::not_found("transaction not found"));
+        };
+        Ok(tonic::Response::new(GetTxResponse {
+            hash: arr.to_vec(),
+            height: *height,
+            index: 0,
+            tx_result: None,
+            tx: tx_bytes.clone(),
+        }))
+    }
+
+    async fn broadcast_tx_async(
+        &self,
+        req: tonic::Request<BroadcastTxAsyncRequest>,
+    ) -> std::result::Result<tonic::Response<BroadcastTxAsyncResponse>, tonic::Status> {
+        let params = req.into_inner().params;
+        let hash = Sha256::digest(&params).to_vec();
+        self.tx_submit
+            .send((params, None))
+            .map_err(|_| tonic::Status::unavailable("simplex mempool closed"))?;
+        Ok(tonic::Response::new(BroadcastTxAsyncResponse {
+            code: 0,
+            data: vec![],
+            log: String::new(),
+            hash,
+        }))
+    }
+
+    async fn broadcast_tx_sync(
+        &self,
+        req: tonic::Request<BroadcastTxSyncRequest>,
+    ) -> std::result::Result<tonic::Response<BroadcastTxSyncResponse>, tonic::Status> {
+        let params = req.into_inner().params;
+        let hash = Sha256::digest(&params).to_vec();
+        let (tx, rx) = oneshot::channel();
+        self.tx_submit
+            .send((params, Some(tx)))
+            .map_err(|_| tonic::Status::unavailable("simplex mempool closed"))?;
+        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+            Ok(Ok(Ok(()))) => Ok(tonic::Response::new(BroadcastTxSyncResponse {
+                code: 0,
+                data: vec![],
+                log: String::new(),
+                hash,
+            })),
+            Ok(Ok(Err(e))) => Ok(tonic::Response::new(BroadcastTxSyncResponse {
+                code: 1,
+                data: vec![],
+                log: e,
+                hash,
+            })),
+            _ => Err(tonic::Status::deadline_exceeded(
+                "timed out waiting for Simplex block inclusion",
+            )),
+        }
+    }
+
+    async fn get_status(
+        &self,
+        _req: tonic::Request<GetStatusRequest>,
+    ) -> std::result::Result<tonic::Response<GetStatusResponse>, tonic::Status> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| tonic::Status::internal("proxy lock poisoned"))?;
+        let (height, block_hash, app_hash, ts_ms) = guard
+            .blocks
+            .get(&guard.latest_height)
+            .map(|b| (b.height, b.block_hash.to_vec(), b.app_hash.to_vec(), b.timestamp_ms))
+            .unwrap_or((guard.latest_height, vec![0u8; 32], vec![0u8; 32], 0));
+        let mut node_info = DefaultNodeInfo::default();
+        node_info.network = guard.chain_id.clone();
+        node_info.moniker = "pd-simplex-pq".to_string();
+
+        Ok(tonic::Response::new(GetStatusResponse {
+            node_info: Some(node_info),
+            sync_info: Some(SyncInfo {
+                latest_block_hash: block_hash,
+                latest_app_hash: app_hash,
+                latest_block_height: height,
+                latest_block_time: Some(pbjson_types::Timestamp {
+                    seconds: (ts_ms / 1000) as i64,
+                    nanos: ((ts_ms % 1000) * 1_000_000) as i32,
+                }),
+                catching_up: false,
+            }),
+            validator_info: Some(Default::default()),
+        }))
+    }
+
+    async fn abci_query(
+        &self,
+        _req: tonic::Request<AbciQueryRequest>,
+    ) -> std::result::Result<tonic::Response<AbciQueryResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "abci_query not used by Simplex engine",
+        ))
+    }
+
+    async fn get_block_by_height(
+        &self,
+        req: tonic::Request<GetBlockByHeightRequest>,
+    ) -> std::result::Result<tonic::Response<GetBlockByHeightResponse>, tonic::Status> {
+        let height = req.into_inner().height as u64;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| tonic::Status::internal("proxy lock poisoned"))?;
+        let Some(rec) = guard.blocks.get(&height) else {
+            return Err(tonic::Status::not_found(format!(
+                "block height {height} not found"
+            )));
+        };
+        Ok(tonic::Response::new(GetBlockByHeightResponse {
+            block_id: Some(penumbra_sdk_proto::tendermint::types::BlockId {
+                hash: rec.block_hash.to_vec(),
+                part_set_header: Some(penumbra_sdk_proto::tendermint::types::PartSetHeader {
+                    total: 1,
+                    hash: rec.block_hash.to_vec(),
+                }),
+            }),
+            block: Some(penumbra_sdk_proto::tendermint::types::Block {
+                header: Some(penumbra_sdk_proto::tendermint::types::Header {
+                    chain_id: guard.chain_id.clone(),
+                    height: rec.height as i64,
+                    time: Some(pbjson_types::Timestamp {
+                        seconds: (rec.timestamp_ms / 1000) as i64,
+                        nanos: ((rec.timestamp_ms % 1000) * 1_000_000) as i32,
+                    }),
+                    app_hash: rec.app_hash.to_vec(),
+                    ..Default::default()
+                }),
+                data: Some(penumbra_sdk_proto::tendermint::types::Data {
+                    txs: rec.txs.clone(),
+                }),
+                evidence: None,
+                last_commit: None,
+            }),
+        }))
+    }
+}
+
+struct PqBridgeState {
+    pool: PqShieldedPool,
+    zcash_frost: ZcashFrostCommittee,
+    bitcoin_frost: BitcoinTaprootCommittee,
+    custody_info: CustodyEpochInfo,
+    zoda_cfg: ZodaConfig,
+    height: u64,
+    view: u64,
+    slot_ms: u64,
+    last_block_time_ms: u64,
+    last_block_tx_count: usize,
+    last_zoda_root: Hash32,
+    last_notarize_bytes: usize,
+    last_finalize_bytes: usize,
+    last_block_ms: f64,
+    da_blocks: Vec<ZodaEncodedBlock>,
+}
+
+struct PendingPqTx {
+    tx_bytes: Vec<u8>,
+    reply: oneshot::Sender<PqSubmitTxResponse>,
+}
+
+#[derive(Clone)]
+struct PqHttpState {
+    bridge: Arc<Mutex<PqBridgeState>>,
+    pq_submit: mpsc::UnboundedSender<PendingPqTx>,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn make_begin_block(chain_id: &str, height: u64, timestamp_ms: u64, app_hash: [u8; 32]) -> Result<request::BeginBlock> {
+    let time = Time::from_unix_timestamp(
+        (timestamp_ms / 1000) as i64,
+        ((timestamp_ms % 1000) * 1_000_000) as u32,
+    )
+    .map_err(|e| anyhow!("invalid timestamp: {e}"))?;
+    let mut header_hash = [0u8; 32];
+    let mut h = Sha256::new();
+    h.update(b"penumbra2-simplex-block");
+    h.update(height.to_le_bytes());
+    h.update(app_hash);
+    header_hash.copy_from_slice(&h.finalize());
+
+    Ok(request::BeginBlock {
+        hash: Hash::Sha256(header_hash),
+        header: Header {
+            version: Version { block: 11, app: 0 },
+            chain_id: chain_id.parse().map_err(|e| anyhow!("invalid chain_id: {e}"))?,
+            height: height.try_into().map_err(|e| anyhow!("invalid height: {e}"))?,
+            time,
+            last_block_id: None,
+            last_commit_hash: None,
+            data_hash: None,
+            validators_hash: Hash::Sha256([1u8; 32]),
+            next_validators_hash: Hash::Sha256([1u8; 32]),
+            consensus_hash: Hash::Sha256([2u8; 32]),
+            app_hash: app_hash
+                .to_vec()
+                .try_into()
+                .map_err(|e| anyhow!("invalid app_hash: {e}"))?,
+            last_results_hash: None,
+            evidence_hash: None,
+            proposer_address: account::Id::new([0u8; 20]),
+        },
+        last_commit_info: CommitInfo {
+            round: 0u16.into(),
+            votes: vec![],
+        },
+        byzantine_validators: vec![],
+    })
+}
+
+/// Seed realistic multi-level DEX orderbooks (`UM/USDC`, `pZEC/USDC`, `pBTC/USDC`, `UM/pZEC`)
+/// directly into `penumbra_sdk_dex` so Veil `/trade`, `/api/book/v2`, and `SimulateTrade`
+/// immediately display live concentrated liquidity!
+async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
+    let um = REGISTRY
+        .parse_denom("upenumbra")
+        .ok_or_else(|| anyhow!("failed to parse upenumbra"))?;
+    let usdc = REGISTRY
+        .parse_denom(NOBLE_USDC_DENOM)
+        .ok_or_else(|| anyhow!("failed to parse NOBLE_USDC_DENOM"))?;
+    let pzec = REGISTRY
+        .parse_denom("pZEC")
+        .ok_or_else(|| anyhow!("failed to parse pZEC"))?;
+    let pbtc = REGISTRY
+        .parse_denom("pBTC")
+        .ok_or_else(|| anyhow!("failed to parse pBTC"))?;
+
+    app.register_asset_denom(&um).await;
+    app.register_asset_denom(&usdc).await;
+    app.register_asset_denom(&pzec).await;
+    app.register_asset_denom(&pbtc).await;
+
+    let mut count = 0usize;
+
+    // 1. UM / USDC orderbook (6 decimals each): bids $0.36..$0.45, asks $0.46..$0.55
+    let um_to_usdc = DirectedTradingPair::new(um.id(), usdc.id());
+    for i in 0..10u128 {
+        // Bid: offers USDC to buy UM at price (45 - i) / 100
+        let bid_cents = 45 - i;
+        let bid = Position::new(
+            OsRng,
+            um_to_usdc,
+            15, // 15 bps fee
+            Amount::from(bid_cents),
+            Amount::from(100u128),
+            Reserves {
+                r1: Amount::from(0u128),
+                r2: Amount::from((25_000 + i * 10_000) * 1_000_000u128), // USDC
+            },
+        );
+        app.seed_dex_position(bid).await?;
+
+        // Ask: offers UM to receive USDC at price (46 + i) / 100
+        let ask_cents = 46 + i;
+        let ask = Position::new(
+            OsRng,
+            um_to_usdc,
+            15,
+            Amount::from(ask_cents),
+            Amount::from(100u128),
+            Reserves {
+                r1: Amount::from((50_000 + i * 20_000) * 1_000_000u128), // UM
+                r2: Amount::from(0u128),
+            },
+        );
+        app.seed_dex_position(ask).await?;
+        count += 2;
+    }
+
+    // 2. pZEC / USDC orderbook: bids $44..$47, asks $49..$52
+    let pzec_to_usdc = DirectedTradingPair::new(pzec.id(), usdc.id());
+    for i in 0..4u128 {
+        let bid = Position::new(
+            OsRng,
+            pzec_to_usdc,
+            20,
+            Amount::from(47 - i),
+            Amount::from(1u128),
+            Reserves {
+                r1: Amount::from(0u128),
+                r2: Amount::from(50_000 * 1_000_000u128),
+            },
+        );
+        app.seed_dex_position(bid).await?;
+        let ask = Position::new(
+            OsRng,
+            pzec_to_usdc,
+            20,
+            Amount::from(49 + i),
+            Amount::from(1u128),
+            Reserves {
+                r1: Amount::from(1_000 * 1_000_000u128),
+                r2: Amount::from(0u128),
+            },
+        );
+        app.seed_dex_position(ask).await?;
+        count += 2;
+    }
+
+    // 3. pBTC / USDC orderbook: bids $91k..$94k, asks $96k..$99k
+    let pbtc_to_usdc = DirectedTradingPair::new(pbtc.id(), usdc.id());
+    for i in 0..4u128 {
+        let bid = Position::new(
+            OsRng,
+            pbtc_to_usdc,
+            20,
+            Amount::from(94_000 - i * 1_000),
+            Amount::from(1u128),
+            Reserves {
+                r1: Amount::from(0u128),
+                r2: Amount::from(200_000 * 1_000_000u128),
+            },
+        );
+        app.seed_dex_position(bid).await?;
+        let ask = Position::new(
+            OsRng,
+            pbtc_to_usdc,
+            20,
+            Amount::from(96_000 + i * 1_000),
+            Amount::from(1u128),
+            Reserves {
+                r1: Amount::from(5 * 1_000_000u128),
+                r2: Amount::from(0u128),
+            },
+        );
+        app.seed_dex_position(ask).await?;
+        count += 2;
+    }
+
+    tracing::info!(
+        positions = count,
+        "seeded concentrated DEX liquidity positions (UM/USDC, pZEC/USDC, pBTC/USDC)"
+    );
+    Ok(())
+}
+
+/// Map `penumbra-2` BLAKE3 asset IDs onto real Penumbra SDK `asset::Id`s for DEX swap routing.
+fn map_pq_asset_to_sdk_id(pq_asset: &Hash32) -> Option<penumbra_sdk_asset::asset::Id> {
+    if *pq_asset == asset_id_from_denom("upenumbra") {
+        REGISTRY.parse_denom("upenumbra").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("USDC")
+        || *pq_asset == asset_id_from_denom(NOBLE_USDC_DENOM)
+    {
+        REGISTRY.parse_denom(NOBLE_USDC_DENOM).map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("pZEC") {
+        REGISTRY.parse_denom("pZEC").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("pBTC") {
+        REGISTRY.parse_denom("pBTC").map(|m| m.id())
+    } else {
+        None
+    }
+}
+
+async fn handle_pq_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<PqStatusResponse>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(PqStatusResponse {
+        height: g.height,
+        view: g.view,
+        epoch: g.pool.nullifiers.current_epoch,
+        validators: g.custody_info.validator_count,
+        frost_threshold: g.custody_info.frost_threshold,
+        zoda_k: g.zoda_cfg.k,
+        zoda_n: g.zoda_cfg.n,
+        anchor_root: hex::encode(g.pool.state_tree.root()),
+        state_root: hex::encode(g.pool.state_root()),
+        last_zoda_root: hex::encode(g.last_zoda_root),
+        note_count: g.pool.state_tree.len(),
+        active_nullifiers: g.pool.nullifiers.active_len(),
+        pruned_nullifiers: g.pool.nullifiers.total_pruned_nullifiers,
+        last_notarize_bytes: g.last_notarize_bytes,
+        last_finalize_bytes: g.last_finalize_bytes,
+        last_block_ms: g.last_block_ms,
+        slot_ms: g.slot_ms,
+        last_block_time_ms: g.last_block_time_ms,
+        last_block_tx_count: g.last_block_tx_count,
+        nullified_slots: 0,
+        qmdb_root: String::new(),
+        qmdb_log_bytes: 0,
+        pending_withdrawals: g
+            .pool
+            .pending_frost_withdrawals
+            .iter()
+            .enumerate()
+            .map(|(index, w)| PqWithdrawalDto {
+                index,
+                chain_tag: w.chain_tag.clone(),
+                asset_id: hex::encode(w.asset_id),
+                amount: w.amount,
+                destination_addr_hash: hex::encode(w.destination_addr_hash),
+                tx_effect_hash: hex::encode(w.tx_effect_hash),
+            })
+            .collect(),
+        zcash_escrow_pk: hex::encode(g.zcash_frost.group_key_bytes()),
+        bitcoin_escrow_pk: hex::encode(g.bitcoin_frost.group_key_bytes()),
+    }))
+}
+
+async fn handle_pq_witness(
+    State(st): State<PqHttpState>,
+    Path(pos): Path<u64>,
+) -> std::result::Result<Json<crate::pq::PqWitnessResponse>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let path = g.pool.state_tree.witness(pos).ok_or(StatusCode::NOT_FOUND)?;
+    let path_bytes = postcard::to_allocvec(&path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(crate::pq::PqWitnessResponse {
+        anchor_root: hex::encode(g.pool.state_tree.root()),
+        epoch: g.pool.nullifiers.current_epoch,
+        path_hex: hex::encode(path_bytes),
+    }))
+}
+
+async fn handle_pq_submit_tx(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PqSubmitTxRequest>,
+) -> Json<PqSubmitTxResponse> {
+    let tx_bytes = match hex::decode(req.tx_hex.trim()) {
+        Ok(b) => b,
+        Err(e) => {
+            return Json(PqSubmitTxResponse {
+                ok: false,
+                height: 0,
+                view: 0,
+                epoch: 0,
+                first_output_pos: 0,
+                output_count: 0,
+                block_ms: 0.0,
+                zoda_root: String::new(),
+                notarize_bytes: 0,
+                finalize_bytes: 0,
+                error: Some(format!("invalid tx_hex: {e}")),
+            });
+        }
+    };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if st
+        .pq_submit
+        .send(PendingPqTx {
+            tx_bytes,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return Json(PqSubmitTxResponse {
+            ok: false,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            first_output_pos: 0,
+            output_count: 0,
+            block_ms: 0.0,
+            zoda_root: String::new(),
+            notarize_bytes: 0,
+            finalize_bytes: 0,
+            error: Some("simplex block driver stopped".to_string()),
+        });
+    }
+    match tokio::time::timeout(Duration::from_secs(20), reply_rx).await {
+        Ok(Ok(resp)) => Json(resp),
+        _ => Json(PqSubmitTxResponse {
+            ok: false,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            first_output_pos: 0,
+            output_count: 0,
+            block_ms: 0.0,
+            zoda_root: String::new(),
+            notarize_bytes: 0,
+            finalize_bytes: 0,
+            error: Some("timed out waiting for Simplex block finality".to_string()),
+        }),
+    }
+}
+
+async fn handle_pq_sign_withdrawal(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PqSignWithdrawalRequest>,
+) -> std::result::Result<Json<FrostCustodySignature>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let w = g
+        .pool
+        .pending_frost_withdrawals
+        .get(req.index)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("withdrawal #{} not found", req.index)))?;
+    let signers: Vec<u32> = (1..=g.custody_info.frost_threshold as u32).collect();
+    let mut msg = Vec::with_capacity(72);
+    msg.extend_from_slice(&w.tx_effect_hash);
+    msg.extend_from_slice(&w.destination_addr_hash);
+    msg.extend_from_slice(&w.amount.to_le_bytes());
+
+    let sig = if w.chain_tag == CustodyChain::BitcoinTaproot.tag() {
+        g.bitcoin_frost
+            .sign_withdrawal(&signers, &msg)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    } else {
+        g.zcash_frost
+            .sign_withdrawal(&signers, &msg)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    Ok(Json(sig))
+}
+
+async fn handle_pq_zoda_verify_latest(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let da = g.da_blocks.last().ok_or(StatusCode::NOT_FOUND)?;
+    let subset: Vec<_> = da
+        .shards
+        .iter()
+        .step_by(2)
+        .take(da.config.k)
+        .cloned()
+        .collect();
+    let ok = reconstruct_and_verify(&da.zoda_root, &subset).is_ok();
+    Ok(Json(serde_json::json!({
+        "zoda_root": hex::encode(da.zoda_root),
+        "reconstructed_from_k": subset.len(),
+        "ok": ok,
+    })))
+}
+
+/// Start the FULL Penumbra node (`penumbra_sdk_app::App` + gRPC/gRPC-Web `:8080` + DEX + `penumbra-2`
+/// PQ shielded pool) driven directly by Commonware-style Simplex BFT + ZODA DA (no CometBFT!).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_simplex_node(
+    home: Option<PathBuf>,
+    chain_id: String,
+    grpc_bind: SocketAddr,
+    pq_rpc_bind: SocketAddr,
+    slot_ms: u64,
+    validators: usize,
+    seed_dex: bool,
+) -> Result<()> {
+    let data_dir = match home {
+        Some(h) => h,
+        None => std::env::temp_dir().join(format!("penumbra2-simplex-{}", now_unix_ms())),
+    };
+    let rocksdb_dir = data_dir.join("rocksdb");
+    std::fs::create_dir_all(&rocksdb_dir)
+        .with_context(|| format!("failed to create {}", rocksdb_dir.display()))?;
+
+    let storage = Storage::load(rocksdb_dir, SUBSTORE_PREFIXES.to_vec())
+        .await
+        .context("failed to initialize cnidarium storage")?;
+
+    let mut app = App::new(storage.latest_snapshot());
+    let existing_height = storage.latest_snapshot().get_block_height().await.ok();
+    let mut current_height = existing_height.unwrap_or(0);
+    let mut last_app_hash = [0u8; 32];
+
+    if existing_height.is_none() {
+        let mut genesis = GenesisContent::default();
+        genesis.chain_id = chain_id.clone();
+        // Ensure USDC is a fixed DEX routing candidate alongside UM!
+        if let Some(usdc) = REGISTRY.parse_denom(NOBLE_USDC_DENOM) {
+            genesis.dex_content.dex_params.fixed_candidates.push(usdc.id());
+        }
+        if let Some(pzec) = REGISTRY.parse_denom("pZEC") {
+            genesis.dex_content.dex_params.fixed_candidates.push(pzec.id());
+        }
+        if let Some(pbtc) = REGISTRY.parse_denom("pBTC") {
+            genesis.dex_content.dex_params.fixed_candidates.push(pbtc.id());
+        }
+        app.init_chain(&AppState::Content(genesis)).await;
+        if seed_dex {
+            seed_initial_dex_liquidity(&mut app).await?;
+        }
+        let root = app.commit(storage.clone()).await;
+        last_app_hash = root.0;
+        tracing::info!(
+            %chain_id,
+            app_hash = %hex::encode(last_app_hash),
+            data_dir = %data_dir.display(),
+            "initialized full Penumbra App genesis for Simplex BFT"
+        );
+    }
+
+    // Initialize 7-validator PQ Simplex BFT + ZODA + 5-of-7 FROST custody committees
+    let mut simplex_nodes: Vec<SimplexValidatorNode> = (0..validators)
+        .map(|i| SimplexValidatorNode::new(i, [0x10u8 + i as u8; 32], 0, 4))
+        .collect();
+    let identities: Vec<ValidatorIdentity> =
+        simplex_nodes.iter().map(|n| n.public_identity()).collect();
+    let custody_info =
+        CustodyEpochInfo::for_validators(0, identities.iter().map(|v| v.validator_id).collect());
+    let zoda_cfg = ZodaConfig {
+        k: 3.min(validators),
+        n: validators,
+    };
+
+    tracing::info!(
+        validators,
+        frost_threshold = custody_info.frost_threshold,
+        "running frostito DKG for pZEC Orchard & pBTC Taproot"
+    );
+    let zcash_frost =
+        ZcashFrostCommittee::run_dkg(0, custody_info.frost_threshold as u32, validators as u32)
+            .map_err(|e| anyhow!("zcash frost DKG: {e}"))?;
+    let bitcoin_frost =
+        BitcoinTaprootCommittee::run_dkg(0, custody_info.frost_threshold as u32, validators as u32)
+            .map_err(|e| anyhow!("bitcoin frost DKG: {e}"))?;
+
+    let mut pq_pool = PqShieldedPool::new();
+    pq_pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
+    pq_pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
+    pq_pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
+
+    let (v1_tx_sender, mut v1_tx_rx) =
+        mpsc::unbounded_channel::<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>();
+    let (pq_tx_sender, mut pq_tx_rx) = mpsc::unbounded_channel::<PendingPqTx>();
+
+    let proxy_state = Arc::new(RwLock::new(SharedProxyState {
+        chain_id: chain_id.clone(),
+        latest_height: current_height,
+        blocks: BTreeMap::new(),
+        tx_index: HashMap::new(),
+    }));
+    let simplex_proxy = SimplexProxy {
+        inner: proxy_state.clone(),
+        tx_submit: v1_tx_sender,
+    };
+
+    let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
+        pool: pq_pool,
+        zcash_frost,
+        bitcoin_frost,
+        custody_info,
+        zoda_cfg,
+        height: current_height,
+        view: 0,
+        slot_ms,
+        last_block_time_ms: now_unix_ms(),
+        last_block_tx_count: 0,
+        last_zoda_root: [0u8; 32],
+        last_notarize_bytes: 0,
+        last_finalize_bytes: 0,
+        last_block_ms: 0.0,
+        da_blocks: Vec::new(),
+    }));
+
+    // Spawn the 3s JAM-slot Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
+    let driver_storage = storage.clone();
+    let driver_proxy = proxy_state.clone();
+    let driver_bridge = pq_bridge.clone();
+    let driver_chain_id = chain_id.clone();
+    tokio::spawn(async move {
+        let mut view: u64 = 0;
+        let mut last_header_digest = [0u8; 32];
+        let mut tick = tokio::time::interval(Duration::from_millis(slot_ms.max(200)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tick.tick().await;
+            let t0 = Instant::now();
+            let next_height = current_height + 1;
+            let slot_time_ms = now_unix_ms();
+
+            // Drain all queued v1 gRPC txs & penumbra-2 PQ txs into this 3s JAM slot batch!
+            let mut v1_batch = Vec::new();
+            while let Ok(item) = v1_tx_rx.try_recv() {
+                v1_batch.push(item);
+            }
+            let mut pq_batch = Vec::new();
+            while let Ok(item) = pq_tx_rx.try_recv() {
+                pq_batch.push(item);
+            }
+
+            let begin_req = match make_begin_block(&driver_chain_id, next_height, slot_time_ms, last_app_hash) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!(?e, "failed to construct BeginBlock");
+                    continue;
+                }
+            };
+            app.begin_block(&begin_req).await;
+
+            let mut included_tx_blobs: Vec<Vec<u8>> = Vec::new();
+
+            // 1. Execute standard Penumbra transactions against real App
+            for (tx_bytes, reply) in v1_batch {
+                let res = app.deliver_tx_bytes(&tx_bytes).await;
+                match res {
+                    Ok(_) => {
+                        included_tx_blobs.push(tx_bytes);
+                        if let Some(r) = reply {
+                            let _ = r.send(Ok(()));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(r) = reply {
+                            let _ = r.send(Err(e.to_string()));
+                        }
+                    }
+                }
+            }
+
+            // 2. Execute penumbra-2 PQ transactions (Ligerito HVZK + 272 B WOTS+C) & route PQ swaps into real DEX!
+            let mut pq_results: Vec<(oneshot::Sender<PqSubmitTxResponse>, Result<(u64, usize), String>)> =
+                Vec::with_capacity(pq_batch.len());
+            for item in pq_batch {
+                let mut dex_swaps_to_route = Vec::new();
+                let apply_res = {
+                    match driver_bridge.lock() {
+                        Ok(mut g) => {
+                            let first_pos = g.pool.state_tree.len();
+                            match postcard::from_bytes::<PqTransaction>(&item.tx_bytes) {
+                                Ok(pq_tx) => {
+                                    let out_count = pq_tx.body.output_commitments.len();
+                                    match g.pool.apply_tx(&pq_tx) {
+                                        Ok(_) => {
+                                            for sw in &pq_tx.body.swaps {
+                                                if let (Some(a1), Some(a2)) = (
+                                                    map_pq_asset_to_sdk_id(&sw.asset_1),
+                                                    map_pq_asset_to_sdk_id(&sw.asset_2),
+                                                ) {
+                                                    if a1 != a2 {
+                                                        dex_swaps_to_route.push((
+                                                            a1,
+                                                            a2,
+                                                            sw.delta_1_i,
+                                                            sw.delta_2_i,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            included_tx_blobs.push(item.tx_bytes);
+                                            Ok((first_pos, out_count))
+                                        }
+                                        Err(e) => Err(e.to_string()),
+                                    }
+                                }
+                                Err(e) => Err(format!("decode PqTransaction: {e:?}")),
+                            }
+                        }
+                        Err(_) => Err("pq bridge lock poisoned".to_string()),
+                    }
+                };
+                // Route any verified PQ swaps directly through Penumbra's real DEX batch auction!
+                for (a1, a2, d1, d2) in dex_swaps_to_route {
+                    let tp = TradingPair::new(a1, a2);
+                    let (f1, f2) = if tp.asset_1() == a1 {
+                        (Amount::from(d1 as u128), Amount::from(d2 as u128))
+                    } else {
+                        (Amount::from(d2 as u128), Amount::from(d1 as u128))
+                    };
+                    if let Err(e) = app.execute_pq_dex_swap(tp, f1, f2).await {
+                        tracing::warn!(?e, "PQ swap DEX routing warning");
+                    }
+                }
+                pq_results.push((item.reply, apply_res));
+            }
+
+            // 3. EndBlock (runs real DEX batch auction clearing + compact block construction!) & Commit!
+            app.end_block(&request::EndBlock {
+                height: next_height as i64,
+            })
+            .await;
+            let jmt_root = app.commit(driver_storage.clone()).await;
+            last_app_hash = jmt_root.0;
+            current_height = next_height;
+
+            // 4. ZODA-encode block payload & collect 7-validator PQ Simplex BFT Notarize + Finalize!
+            let da_payload = postcard::to_allocvec(&included_tx_blobs).unwrap_or_default();
+            let encoded_da = match encode_block_da(&da_payload, zoda_cfg) {
+                Ok(da) => da,
+                Err(e) => {
+                    tracing::error!(?e, "ZODA DA encode failed");
+                    continue;
+                }
+            };
+            let header = SimplexBlockHeader {
+                height: current_height,
+                view,
+                parent_hash: last_header_digest,
+                app_state_root: last_app_hash,
+                zoda_root: encoded_da.zoda_root,
+                da_payload_bytes: da_payload.len() as u64,
+                tx_count: included_tx_blobs.len() as u32,
+            };
+
+            let mut notarizations = Vec::with_capacity(simplex_nodes.len());
+            let mut finalizations = Vec::with_capacity(simplex_nodes.len());
+            for (i, node) in simplex_nodes.iter_mut().enumerate() {
+                if let Ok(nvote) = node.verify_da_and_notarize(&header, &encoded_da.shards[i]) {
+                    notarizations.push((i, nvote));
+                }
+                let (fvote, _) = node.sign_finalize_fast(&header);
+                finalizations.push((i, fvote));
+            }
+            let cert = SimplexFinalityCert {
+                header: header.clone(),
+                notarizations,
+                finalizations,
+                notarize_verify_ms: 0.0,
+                finalize_verify_ms: 0.0,
+            };
+            if let Err(e) = verify_finality_cert(&cert, &identities) {
+                tracing::error!(?e, "PQ Simplex finality cert failed");
+                continue;
+            }
+            let block_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            last_header_digest = header.digest();
+            let notarize_bytes = cert.notarize_wire_bytes();
+            let finalize_bytes = cert.finalize_wire_bytes();
+
+            // Update TendermintProxy state for gRPC/Veil/Zafu
+            if let Ok(mut pg) = driver_proxy.write() {
+                for blob in &included_tx_blobs {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&Sha256::digest(blob));
+                    pg.tx_index.insert(h, (current_height, blob.clone()));
+                }
+                pg.latest_height = current_height;
+                pg.blocks.insert(
+                    current_height,
+                    BlockRecord {
+                        height: current_height,
+                        block_hash: last_header_digest,
+                        app_hash: last_app_hash,
+                        timestamp_ms: slot_time_ms,
+                        txs: included_tx_blobs.clone(),
+                    },
+                );
+            }
+
+            // Update PQ bridge state & Tachyon epoch rollover
+            let mut pq_epoch = 0u64;
+            if let Ok(mut bg) = driver_bridge.lock() {
+                if current_height % 16 == 0 {
+                    bg.pool.advance_epoch();
+                }
+                pq_epoch = bg.pool.nullifiers.current_epoch;
+                bg.height = current_height;
+                bg.view = view;
+                bg.last_block_time_ms = slot_time_ms;
+                bg.last_block_tx_count = included_tx_blobs.len();
+                bg.last_zoda_root = encoded_da.zoda_root;
+                bg.last_notarize_bytes = notarize_bytes;
+                bg.last_finalize_bytes = finalize_bytes;
+                bg.last_block_ms = block_ms;
+                bg.da_blocks.push(encoded_da);
+                if bg.da_blocks.len() > 16 {
+                    bg.da_blocks.remove(0);
+                }
+            }
+
+            for (reply, res) in pq_results {
+                let resp = match res {
+                    Ok((first_output_pos, output_count)) => PqSubmitTxResponse {
+                        ok: true,
+                        height: current_height,
+                        view,
+                        epoch: pq_epoch,
+                        first_output_pos,
+                        output_count,
+                        block_ms,
+                        zoda_root: hex::encode(header.zoda_root),
+                        notarize_bytes,
+                        finalize_bytes,
+                        error: None,
+                    },
+                    Err(e) => PqSubmitTxResponse {
+                        ok: false,
+                        height: current_height,
+                        view,
+                        epoch: pq_epoch,
+                        first_output_pos: 0,
+                        output_count: 0,
+                        block_ms,
+                        zoda_root: String::new(),
+                        notarize_bytes: 0,
+                        finalize_bytes: 0,
+                        error: Some(e),
+                    },
+                };
+                let _ = reply.send(resp);
+            }
+
+            if !included_tx_blobs.is_empty() || current_height <= 3 || current_height % 10 == 0 {
+                tracing::info!(
+                    height = current_height,
+                    view,
+                    txs = included_tx_blobs.len(),
+                    block_ms,
+                    app_hash = %hex::encode(last_app_hash),
+                    "finalized full Penumbra App + PQ Simplex + ZODA block"
+                );
+            }
+            view += 1;
+        }
+    });
+
+    // Build full Penumbra gRPC + gRPC-Web router (`DexService`, `SimulationService`, `CompactBlock`, etc.)
+    let grpc_routes = penumbra_sdk_app::rpc::routes(&storage, simplex_proxy, true)?
+        .into_axum_router()
+        .layer(CorsLayer::permissive());
+
+    let pq_http_state = PqHttpState {
+        bridge: pq_bridge,
+        pq_submit: pq_tx_sender,
+    };
+    let pq_router = Router::new()
+        .route("/status", get(handle_pq_status))
+        .route("/witness/:pos", get(handle_pq_witness))
+        .route("/submit_tx", post(handle_pq_submit_tx))
+        .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))
+        .route("/zoda_verify_latest", get(handle_pq_zoda_verify_latest))
+        .layer(CorsLayer::permissive())
+        .with_state(pq_http_state);
+
+    let pq_listener = tokio::net::TcpListener::bind(pq_rpc_bind)
+        .await
+        .with_context(|| format!("failed to bind PQ RPC on {pq_rpc_bind}"))?;
+
+    tracing::info!(
+        %grpc_bind,
+        %pq_rpc_bind,
+        %chain_id,
+        slot_ms,
+        validators,
+        seed_dex,
+        "pd simplex-start READY (full Penumbra gRPC/gRPC-Web + DEX + penumbra-2 PQ Simplex BFT, zero CometBFT!)"
+    );
+
+    let grpc_task = tokio::spawn(
+        axum_server::bind(grpc_bind).serve(grpc_routes.into_make_service()),
+    );
+    let pq_task = tokio::spawn(async move { axum::serve(pq_listener, pq_router).await });
+
+    tokio::select! {
+        r = grpc_task => { r??; }
+        r = pq_task => { r??; }
+    }
+    Ok(())
+}

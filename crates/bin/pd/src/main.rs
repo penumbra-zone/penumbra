@@ -614,6 +614,26 @@ async fn main() -> anyhow::Result<()> {
         RootCommand::CustodySigner { cmd } => {
             pd::pq::run_custody_signer(cmd).await?;
         }
+        RootCommand::SimplexStart {
+            home,
+            chain_id,
+            grpc_bind,
+            pq_rpc_bind,
+            slot_ms,
+            validators,
+            seed_dex,
+        } => {
+            pd::simplex_node::run_simplex_node(
+                home,
+                chain_id,
+                grpc_bind,
+                pq_rpc_bind,
+                slot_ms,
+                validators,
+                seed_dex,
+            )
+            .await?;
+        }
     }
     Ok(())
 }

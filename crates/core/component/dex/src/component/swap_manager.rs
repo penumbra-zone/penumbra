@@ -60,7 +60,7 @@ pub trait SwapDataRead: StateRead {
 
 impl<T: StateRead + ?Sized> SwapDataRead for T {}
 
-pub(crate) trait SwapDataWrite: StateWrite {
+pub trait SwapDataWrite: StateWrite {
     async fn accumulate_swap_flow(
         &mut self,
         trading_pair: &TradingPair,
