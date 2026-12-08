@@ -1,24 +1,28 @@
-//! Real multi-process TCP P2P Commonware-style Simplex BFT + ZODA DA validator networking.
+//! Real multi-process TCP P2P Commonware-style Simplex BFT + ZODA DA validator networking
+//! with JAM-style deterministic slot pacing, batched mempool, `144 B` `NullifyVote` leader
+//! fault recovery, and persistent pure-Rust QMDB (BLAKE3 MMR + active bitmap) storage.
 //!
-//! Each validator runs an independent `tokio` actor + TCP listener (`P2pNodeConfig`), exchanging
-//! length-prefixed `postcard` frames:
-//! - `TxGossip`: forwards client transactions to the current view's leader (`view % n`).
-//! - `Propose`: leader ZODA-encodes the block (`k-of-n`) and sends each validator `i` its unique
-//!   verified ZODA shard `da.shards[i]` + `SimplexBlockHeader` + block tx payload.
-//! - `Notarize`: every validator independently verifies its ZODA shard + Ligerito HVZK txs +
+//! Wire messages (length-prefixed `postcard` frames over TCP):
+//! - `TxGossip`: gossips client transactions to all validators' batched mempools (survives offline leaders).
+//! - `Propose`: slot leader (`view % n`) snapshots the batched mempool at `slot_open_ms(view)`,
+//!   ZODA-encodes the batch (`k-of-n`), and sends each validator `i` its unique shard `da.shards[i]`.
+//! - `Notarize`: every validator verifies slot timing + ZODA shard + Ligerito HVZK batch +
 //!   staged `app_state_root`, then broadcasts a `368 B` `ligerito-wots` `NotarizeVote`.
 //! - `Finalize`: once `>= 2f + 1` valid `NotarizeVote`s arrive, each validator broadcasts a
-//!   `144 B` `FinalizeFastVote`; once `>= 2f + 1` valid `FinalizeFastVote`s arrive, every node
-//!   deterministically commits the block and exposes its ZODA shard for `k-of-n` reconstruction.
+//!   `144 B` `FinalizeFastVote`; once `>= 2f + 1` arrive, every node commits atomically to QMDB.
+//! - `Nullify`: if a slot leader is offline/slow past `nullify_timeout_ms`, validators broadcast
+//!   a `144 B` `NullifyVote(view)` + upper path; `>= 2f + 1` advances to `view + 1` cleanly.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ligerito_wots::consensus::{
-    verify_finalize_fast, verify_notarize_batch, verify_upper_path, FinalizeFastVote, NotarizeVote,
-    FINALIZE_FAST_BYTES, NOTARIZE_VOTE_BYTES, VIEWS_PER_SUBTREE,
+    verify_finalize_fast, verify_notarize_batch, verify_nullify, verify_upper_path,
+    FinalizeFastVote, NotarizeVote, NullifyVote, FINALIZE_FAST_BYTES, NOTARIZE_VOTE_BYTES,
+    NULLIFY_VOTE_BYTES, VIEWS_PER_SUBTREE,
 };
 use ligerito_wots::Hash16;
 use penumbra_pq_pool::{
@@ -30,6 +34,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::qmdb::QmdbStore;
 use crate::simplex::{
     ConsensusApp, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexValidatorNode,
     ValidatorIdentity,
@@ -38,13 +43,14 @@ use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaShard};
 
 const MAX_P2P_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const EPOCH_UPPER_DEPTH: usize = 4; // 16 subtrees * 32 views = 512 views per epoch
+const MAX_CLOCK_SKEW_MS: u64 = 250;
 
 /// Length-prefixed TCP P2P Simplex BFT + ZODA wire message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum P2pMessage {
-    /// Forward a raw `PqTransaction` (postcard-encoded) to the current view's leader.
+    /// Gossip a raw `PqTransaction` (postcard-encoded) into every validator's batched mempool.
     TxGossip { tx_bytes: Vec<u8> },
-    /// Leader proposal delivering peer `i`'s unique ZODA shard + header + block tx payload.
+    /// Leader proposal delivering peer `i`'s unique ZODA shard + header + batched block tx payload.
     Propose {
         header: SimplexBlockHeader,
         tx_blobs: Vec<Vec<u8>>,
@@ -66,6 +72,14 @@ pub enum P2pMessage {
         header_digest: Hash32,
         vote_bytes: Vec<u8>,
     },
+    /// 144 B preimage-reveal PQ Nullify vote to skip an offline/slow slot leader cleanly.
+    Nullify {
+        view: u64,
+        validator_index: usize,
+        vote_bytes: Vec<u8>,
+        subtree_root: Hash16,
+        upper_path: Vec<Hash16>,
+    },
 }
 
 /// Configuration for one independent multi-process `pd pq-node` validator.
@@ -76,6 +90,16 @@ pub struct P2pNodeConfig {
     pub peers: Vec<SocketAddr>,
     pub zoda_k: usize,
     pub blocks_per_epoch: u64,
+    /// JAM-style deterministic slot length in ms (default `3000`; `0` = instant dev/test mode).
+    pub slot_ms: u64,
+    /// Shared JAM genesis epoch timestamp in Unix ms (`0` = current wall clock aligned to `slot_ms`).
+    pub genesis_unix_ms: u64,
+    /// Time in ms past slot open (with pending txs) before casting a `144 B` `NullifyVote`.
+    pub nullify_timeout_ms: u64,
+    /// Optional persistent QMDB data directory (zero RocksDB; survives crash/restart).
+    pub data_dir: Option<PathBuf>,
+    /// Number of recent ZODA DA shards retained on disk (bounded rolling window).
+    pub zoda_retain_blocks: usize,
     /// Optional deterministic validator seed override; defaults to `[0x10 + validator_index; 32]`.
     pub validator_seed: Option<Hash32>,
 }
@@ -86,6 +110,8 @@ pub struct P2pCommitInfo {
     pub height: u64,
     pub view: u64,
     pub epoch: u64,
+    pub slot_time_ms: u64,
+    pub block_tx_count: usize,
     pub first_output_pos: u64,
     pub output_count: usize,
     pub block_ms: f64,
@@ -101,12 +127,20 @@ pub struct P2pNodeSnapshot {
     pub height: u64,
     pub view: u64,
     pub epoch: u64,
+    pub slot_ms: u64,
+    pub genesis_unix_ms: u64,
+    pub last_block_time_ms: u64,
+    pub last_block_tx_count: usize,
+    pub nullified_slots: u64,
+    pub mempool_len: usize,
     pub validators: usize,
     pub frost_threshold: usize,
     pub zoda_k: usize,
     pub zoda_n: usize,
     pub anchor_root: Hash32,
     pub state_root: Hash32,
+    pub qmdb_root: Hash32,
+    pub qmdb_log_bytes: u64,
     pub last_zoda_root: Hash32,
     pub note_count: u64,
     pub active_nullifiers: usize,
@@ -116,6 +150,21 @@ pub struct P2pNodeSnapshot {
     pub last_block_ms: f64,
     pub pending_withdrawals: Vec<PendingFrostWithdrawal>,
     pub last_shard: Option<ZodaShard>,
+}
+
+/// Serializable validator checkpoint stored inside QMDB (`key = "checkpoint"`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedCheckpoint {
+    app: PqPoolApp,
+    height: u64,
+    view: u64,
+    last_header_digest: Hash32,
+    last_zoda_root: Hash32,
+    last_block_time_ms: u64,
+    last_block_tx_count: usize,
+    nullified_slots: u64,
+    last_notarize_bytes: usize,
+    last_finalize_bytes: usize,
 }
 
 enum ActorCmd {
@@ -180,9 +229,8 @@ struct StagedProposal {
     header_digest: Hash32,
     staged_app: PqPoolApp,
     my_shard: ZodaShard,
-    tx_hashes: Vec<Hash32>,
-    first_output_pos: u64,
-    output_count: usize,
+    /// Per-transaction `(tx_waiter_key, first_output_pos, output_count)` for batched blocks!
+    tx_placements: Vec<(Hash32, u64, usize)>,
     started_at: Instant,
 }
 
@@ -194,23 +242,29 @@ fn tx_waiter_key(tx_bytes: &[u8]) -> Hash32 {
     blake3_hash(b"penumbra2-p2p-tx-waiter-v1", tx_bytes)
 }
 
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 async fn write_frame(addr: SocketAddr, payload: Arc<Vec<u8>>) {
-    for attempt in 0..5u32 {
-        match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await {
-            Ok(Ok(mut stream)) => {
-                let len = (payload.len() as u32).to_le_bytes();
-                if stream.write_all(&len).await.is_ok()
-                    && stream.write_all(&payload).await.is_ok()
-                    && stream.flush().await.is_ok()
-                {
-                    return;
-                }
+    for attempt in 0..3u32 {
+        if let Ok(Ok(mut stream)) =
+            tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr)).await
+        {
+            let len = (payload.len() as u32).to_le_bytes();
+            if stream.write_all(&len).await.is_ok()
+                && stream.write_all(&payload).await.is_ok()
+                && stream.flush().await.is_ok()
+            {
+                return;
             }
-            _ => {}
         }
-        tokio::time::sleep(Duration::from_millis(25 * (attempt as u64 + 1))).await;
+        tokio::time::sleep(Duration::from_millis(20 * (attempt as u64 + 1))).await;
     }
-    tracing::warn!(%addr, "failed to deliver P2P Simplex frame after retries");
+    tracing::debug!(%addr, "peer unreachable for P2P Simplex frame");
 }
 
 fn send_msg_async(addr: SocketAddr, msg: &P2pMessage) {
@@ -237,7 +291,7 @@ fn broadcast_msg_async(peers: &[SocketAddr], my_index: usize, msg: &P2pMessage) 
     }
 }
 
-/// Spawn one independent TCP P2P Simplex BFT + ZODA validator node.
+/// Spawn one independent TCP P2P Simplex BFT + ZODA + QMDB validator node.
 pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHandle, String> {
     let n = cfg.peers.len();
     if n < 4 {
@@ -254,6 +308,15 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         n,
     };
     let quorum = (2 * n) / 3 + 1;
+
+    let genesis_unix_ms = if cfg.genesis_unix_ms > 0 {
+        cfg.genesis_unix_ms
+    } else if cfg.slot_ms > 0 {
+        let now = now_unix_ms();
+        now - (now % cfg.slot_ms)
+    } else {
+        now_unix_ms()
+    };
 
     // Derive deterministic epoch validator identities (matching all peers).
     let mut identities = Vec::with_capacity(n);
@@ -276,32 +339,124 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         identities.iter().map(|v| v.validator_id).collect(),
     );
 
-    let mut pool = PqShieldedPool::new();
-    pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
-    pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
-    pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
-    let app = PqPoolApp::new(pool, cfg.blocks_per_epoch);
+    // Initialize or reload persistent QMDB store!
+    let mut qmdb = match &cfg.data_dir {
+        Some(dir) => Some(QmdbStore::open(dir).map_err(|e| format!("open qmdb: {e}"))?),
+        None => None,
+    };
+
+    let (
+        app,
+        height,
+        view,
+        last_header_digest,
+        last_zoda_root,
+        last_block_time_ms,
+        last_block_tx_count,
+        nullified_slots,
+        last_notarize_bytes,
+        last_finalize_bytes,
+        last_shard,
+    ) = if let Some(ref db) = qmdb {
+        if let Some(raw_cp) = db.get(b"checkpoint") {
+            let cp: PersistedCheckpoint = postcard::from_bytes(raw_cp)
+                .map_err(|e| format!("decode QMDB checkpoint: {e:?}"))?;
+            let shard = if cp.height > 0 {
+                db.load_zoda_shard(cp.height).ok().flatten()
+            } else {
+                None
+            };
+            tracing::info!(
+                validator = cfg.validator_index,
+                height = cp.height,
+                view = cp.view,
+                qmdb_root = %hex::encode(db.root()),
+                qmdb_log_bytes = db.log_bytes(),
+                "recovered PQ Simplex validator state from QMDB on disk"
+            );
+            (
+                cp.app,
+                cp.height,
+                cp.view,
+                cp.last_header_digest,
+                cp.last_zoda_root,
+                cp.last_block_time_ms,
+                cp.last_block_tx_count,
+                cp.nullified_slots,
+                cp.last_notarize_bytes,
+                cp.last_finalize_bytes,
+                shard,
+            )
+        } else {
+            let mut pool = PqShieldedPool::new();
+            pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
+            pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
+            pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
+            (
+                PqPoolApp::new(pool, cfg.blocks_per_epoch),
+                0,
+                0,
+                [0u8; 32],
+                [0u8; 32],
+                genesis_unix_ms,
+                0,
+                0,
+                0,
+                0,
+                None,
+            )
+        }
+    } else {
+        let mut pool = PqShieldedPool::new();
+        pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
+        pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
+        pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
+        (
+            PqPoolApp::new(pool, cfg.blocks_per_epoch),
+            0,
+            0,
+            [0u8; 32],
+            [0u8; 32],
+            genesis_unix_ms,
+            0,
+            0,
+            0,
+            0,
+            None,
+        )
+    };
+
+    let qmdb_root = qmdb.as_mut().map(|d| d.root()).unwrap_or([0u8; 32]);
+    let qmdb_log_bytes = qmdb.as_ref().map(|d| d.log_bytes()).unwrap_or(0);
 
     let initial_snapshot = P2pNodeSnapshot {
         validator_index: cfg.validator_index,
-        height: 0,
-        view: 0,
-        epoch: 0,
+        height,
+        view,
+        epoch: app.pool.nullifiers.current_epoch,
+        slot_ms: cfg.slot_ms,
+        genesis_unix_ms,
+        last_block_time_ms,
+        last_block_tx_count,
+        nullified_slots,
+        mempool_len: 0,
         validators: n,
         frost_threshold: custody.frost_threshold,
         zoda_k: zoda_cfg.k,
         zoda_n: zoda_cfg.n,
         anchor_root: app.pool.state_tree.root(),
         state_root: app.pool.state_root(),
-        last_zoda_root: [0u8; 32],
-        note_count: 0,
-        active_nullifiers: 0,
-        pruned_nullifiers: 0,
-        last_notarize_bytes: 0,
-        last_finalize_bytes: 0,
+        qmdb_root,
+        qmdb_log_bytes,
+        last_zoda_root,
+        note_count: app.pool.state_tree.len(),
+        active_nullifiers: app.pool.nullifiers.active_len(),
+        pruned_nullifiers: app.pool.nullifiers.total_pruned_nullifiers,
+        last_notarize_bytes,
+        last_finalize_bytes,
         last_block_ms: 0.0,
-        pending_withdrawals: vec![],
-        last_shard: None,
+        pending_withdrawals: app.pool.pending_frost_withdrawals.clone(),
+        last_shard: last_shard.clone(),
     };
     let snapshot = Arc::new(RwLock::new(initial_snapshot));
 
@@ -314,6 +469,11 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         validators = n,
         quorum,
         zoda_k = zoda_cfg.k,
+        slot_ms = cfg.slot_ms,
+        genesis_unix_ms,
+        nullify_timeout_ms = cfg.nullify_timeout_ms,
+        height,
+        view,
         "PQ Simplex P2P validator listening"
     );
 
@@ -355,22 +515,35 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         peers: cfg.peers,
         zoda_cfg,
         quorum,
+        slot_ms: cfg.slot_ms,
+        genesis_unix_ms,
+        nullify_timeout_ms: cfg.nullify_timeout_ms.max(100),
+        zoda_retain_blocks: cfg.zoda_retain_blocks.max(4),
         node: my_node,
         identities,
         app,
-        height: 0,
-        view: 0,
-        last_header_digest: [0u8; 32],
-        last_zoda_root: [0u8; 32],
-        last_notarize_bytes: 0,
-        last_finalize_bytes: 0,
+        qmdb,
+        height,
+        view,
+        last_header_digest,
+        last_zoda_root,
+        last_block_time_ms,
+        last_block_tx_count,
+        nullified_slots,
+        last_notarize_bytes,
+        last_finalize_bytes,
         last_block_ms: 0.0,
-        last_shard: None,
+        last_shard,
+        mempool: Vec::new(),
+        mempool_seen: HashSet::new(),
+        view_tx_pending_since_ms: None,
         proposals: BTreeMap::new(),
         notarizes: BTreeMap::new(),
         finalizes: BTreeMap::new(),
+        nullifies: BTreeMap::new(),
         notarized_views: BTreeMap::new(),
         finalized_views: BTreeMap::new(),
+        nullified_views: BTreeMap::new(),
         proposed_views: BTreeMap::new(),
         tx_waiters: HashMap::new(),
         snapshot: snapshot.clone(),
@@ -390,22 +563,37 @@ struct SimplexP2pActor {
     peers: Vec<SocketAddr>,
     zoda_cfg: ZodaConfig,
     quorum: usize,
+    slot_ms: u64,
+    genesis_unix_ms: u64,
+    nullify_timeout_ms: u64,
+    zoda_retain_blocks: usize,
     node: SimplexValidatorNode,
     identities: Vec<ValidatorIdentity>,
     app: PqPoolApp,
+    qmdb: Option<QmdbStore>,
     height: u64,
     view: u64,
     last_header_digest: Hash32,
     last_zoda_root: Hash32,
+    last_block_time_ms: u64,
+    last_block_tx_count: usize,
+    nullified_slots: u64,
     last_notarize_bytes: usize,
     last_finalize_bytes: usize,
     last_block_ms: f64,
     last_shard: Option<ZodaShard>,
+    /// Ordered mempool batch `(tx_key, tx_bytes)` collected across the JAM slot window.
+    mempool: Vec<(Hash32, Vec<u8>)>,
+    mempool_seen: HashSet<Hash32>,
+    /// Wall-clock ms when the current view first had a pending tx (drives offline-leader timeout).
+    view_tx_pending_since_ms: Option<u64>,
     proposals: BTreeMap<u64, StagedProposal>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
     finalizes: BTreeMap<u64, BTreeMap<usize, (Hash32, FinalizeFastVote)>>,
+    nullifies: BTreeMap<u64, BTreeMap<usize, NullifyVote>>,
     notarized_views: BTreeMap<u64, bool>,
     finalized_views: BTreeMap<u64, bool>,
+    nullified_views: BTreeMap<u64, bool>,
     proposed_views: BTreeMap<u64, bool>,
     tx_waiters: HashMap<Hash32, Vec<oneshot::Sender<Result<P2pCommitInfo, String>>>>,
     snapshot: Arc<RwLock<P2pNodeSnapshot>>,
@@ -413,16 +601,26 @@ struct SimplexP2pActor {
 
 impl SimplexP2pActor {
     async fn run(&mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                ActorCmd::Witness { pos, reply } => {
-                    let _ = reply.send(self.app.pool.state_tree.witness(pos));
+        let mut ticker = tokio::time::interval(Duration::from_millis(50));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                maybe_cmd = rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break; };
+                    match cmd {
+                        ActorCmd::Witness { pos, reply } => {
+                            let _ = reply.send(self.app.pool.state_tree.witness(pos));
+                        }
+                        ActorCmd::SubmitTx { tx_bytes, reply } => {
+                            self.handle_submit_tx(tx_bytes, reply);
+                        }
+                        ActorCmd::Net(msg) => {
+                            self.handle_net(msg);
+                        }
+                    }
                 }
-                ActorCmd::SubmitTx { tx_bytes, reply } => {
-                    self.handle_submit_tx(tx_bytes, reply);
-                }
-                ActorCmd::Net(msg) => {
-                    self.handle_net(msg);
+                _ = ticker.tick() => {
+                    self.on_clock_tick();
                 }
             }
         }
@@ -432,12 +630,31 @@ impl SimplexP2pActor {
         (self.view as usize) % self.peers.len()
     }
 
+    /// JAM-style deterministic wall-clock open timestamp for `view`.
+    fn slot_open_ms(&self, view: u64) -> u64 {
+        self.genesis_unix_ms.saturating_add(view.saturating_mul(self.slot_ms))
+    }
+
+    fn enqueue_mempool(&mut self, tx_bytes: Vec<u8>) -> bool {
+        let key = tx_waiter_key(&tx_bytes);
+        if !self.mempool_seen.insert(key) {
+            return false;
+        }
+        self.mempool.push((key, tx_bytes));
+        if self.view_tx_pending_since_ms.is_none() {
+            self.view_tx_pending_since_ms = Some(now_unix_ms());
+        }
+        if let Ok(mut snap) = self.snapshot.write() {
+            snap.mempool_len = self.mempool.len();
+        }
+        true
+    }
+
     fn handle_submit_tx(
         &mut self,
         tx_bytes: Vec<u8>,
         reply: oneshot::Sender<Result<P2pCommitInfo, String>>,
     ) {
-        // Quick stateless sanity check before gossiping.
         if postcard::from_bytes::<PqTransaction>(&tx_bytes).is_err() {
             let _ = reply.send(Err("invalid postcard PqTransaction".to_string()));
             return;
@@ -445,22 +662,30 @@ impl SimplexP2pActor {
         let key = tx_waiter_key(&tx_bytes);
         self.tx_waiters.entry(key).or_default().push(reply);
 
-        let leader = self.current_leader();
-        if leader == self.my_index {
-            self.lead_proposal(vec![tx_bytes]);
-        } else {
-            send_msg_async(self.peers[leader], &P2pMessage::TxGossip { tx_bytes });
+        if self.enqueue_mempool(tx_bytes.clone()) {
+            // Gossip to ALL peers so if the current slot leader is offline, the next leader
+            // already holds the batched mempool after NullifyVote skips the dead slot!
+            broadcast_msg_async(
+                &self.peers,
+                self.my_index,
+                &P2pMessage::TxGossip { tx_bytes },
+            );
+        }
+
+        // In instant dev/test mode (`slot_ms == 0`), leader proposes immediately.
+        if self.slot_ms == 0 {
+            self.on_clock_tick();
         }
     }
 
     fn handle_net(&mut self, msg: P2pMessage) {
         match msg {
             P2pMessage::TxGossip { tx_bytes } => {
-                let leader = self.current_leader();
-                if leader == self.my_index {
-                    self.lead_proposal(vec![tx_bytes]);
-                } else {
-                    send_msg_async(self.peers[leader], &P2pMessage::TxGossip { tx_bytes });
+                if postcard::from_bytes::<PqTransaction>(&tx_bytes).is_ok() {
+                    self.enqueue_mempool(tx_bytes);
+                    if self.slot_ms == 0 {
+                        self.on_clock_tick();
+                    }
                 }
             }
             P2pMessage::Propose {
@@ -495,51 +720,158 @@ impl SimplexP2pActor {
             } => {
                 self.handle_finalize(view, validator_index, header_digest, vote_bytes);
             }
+            P2pMessage::Nullify {
+                view,
+                validator_index,
+                vote_bytes,
+                subtree_root,
+                upper_path,
+            } => {
+                self.handle_nullify(view, validator_index, vote_bytes, subtree_root, upper_path);
+            }
         }
+    }
+
+    /// Driven every 50 ms by the JAM-style deterministic slot clock:
+    /// 1. If our slot is open (`now >= slot_open_ms(view)`) and we are leader with queued txs,
+    ///    snapshot the entire mempool batch into ONE ZODA-encoded Simplex block!
+    /// 2. If `now >= deadline(view)` with pending txs and no proposal/finality from the leader,
+    ///    emit our `144 B` `NullifyVote(view)` so `>= 2f+1` peers cleanly skip the offline leader!
+    fn on_clock_tick(&mut self) {
+        if self.mempool.is_empty() {
+            return;
+        }
+        let now = now_unix_ms();
+        let slot_open = self.slot_open_ms(self.view);
+
+        // 1. Leader proposes the entire batched mempool once the JAM slot opens.
+        if self.current_leader() == self.my_index
+            && !self.proposed_views.contains_key(&self.view)
+            && !self.nullified_views.contains_key(&self.view)
+            && (self.slot_ms == 0 || now >= slot_open)
+        {
+            let batch: Vec<Vec<u8>> = self.mempool.iter().map(|(_, b)| b.clone()).collect();
+            self.lead_proposal(batch);
+            return;
+        }
+
+        // 2. Offline / slow leader detection -> cast 144 B PQ NullifyVote(view)!
+        if !self.proposals.contains_key(&self.view) && !self.nullified_views.contains_key(&self.view) {
+            let pending_since = self.view_tx_pending_since_ms.unwrap_or(now);
+            let wait_anchor = if self.slot_ms == 0 {
+                pending_since
+            } else {
+                slot_open.max(pending_since)
+            };
+            if now >= wait_anchor.saturating_add(self.nullify_timeout_ms) {
+                self.cast_nullify(self.view);
+            }
+        }
+    }
+
+    fn cast_nullify(&mut self, view: u64) {
+        if self.nullified_views.contains_key(&view) {
+            return;
+        }
+        let nvote = self.node.sign_nullify(view);
+        let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
+        let my_id = self.node.public_identity();
+        if self.identities[self.my_index].cached_base_view != base_view {
+            self.identities[self.my_index].cached_base_view = my_id.cached_base_view;
+            self.identities[self.my_index].cached_subtree_root = my_id.cached_subtree_root;
+        }
+        let subtree_root = my_id.cached_subtree_root;
+        let upper_path = self.node.upper_path_for_view(view);
+
+        self.nullified_views.insert(view, true);
+        self.nullifies
+            .entry(view)
+            .or_default()
+            .insert(self.my_index, nvote);
+
+        tracing::warn!(
+            validator = self.my_index,
+            view,
+            leader = (view as usize) % self.peers.len(),
+            "slot leader timed out -> broadcasting 144 B PQ NullifyVote"
+        );
+        broadcast_msg_async(
+            &self.peers,
+            self.my_index,
+            &P2pMessage::Nullify {
+                view,
+                validator_index: self.my_index,
+                vote_bytes: nvote.to_bytes().to_vec(),
+                subtree_root,
+                upper_path,
+            },
+        );
+        self.try_advance_nullify(view);
     }
 
     fn lead_proposal(&mut self, tx_blobs: Vec<Vec<u8>>) {
         let view = self.view;
-        if self.proposed_views.contains_key(&view) {
+        if self.proposed_views.contains_key(&view) || tx_blobs.is_empty() {
             return;
         }
         let next_h = self.height + 1;
 
-        // Stage execution on a cloned app to verify txs before proposing.
+        // Filter/stage valid txs into ONE batched block so one invalid tx cannot poison valid peers.
         let mut staged = self.app.clone();
         if let Err(e) = staged.begin_block(next_h, view) {
             self.fail_txs(&tx_blobs, e);
             return;
         }
-        for blob in &tx_blobs {
-            if let Err(e) = staged.deliver_tx(blob) {
-                self.fail_txs(&tx_blobs, e);
-                return;
+        let mut valid_blobs = Vec::with_capacity(tx_blobs.len());
+        let mut rejected_blobs = Vec::new();
+        for blob in tx_blobs {
+            let mut trial = staged.clone();
+            match trial.deliver_tx(&blob) {
+                Ok(()) => {
+                    staged = trial;
+                    valid_blobs.push(blob);
+                }
+                Err(e) => {
+                    rejected_blobs.push((blob, e));
+                }
             }
         }
+        for (bad_blob, err) in rejected_blobs {
+            let k = tx_waiter_key(&bad_blob);
+            self.mempool.retain(|(mk, _)| *mk != k);
+            self.mempool_seen.remove(&k);
+            if let Some(waiters) = self.tx_waiters.remove(&k) {
+                for w in waiters {
+                    let _ = w.send(Err(err.clone()));
+                }
+            }
+        }
+        if valid_blobs.is_empty() {
+            return;
+        }
         if let Err(e) = staged.end_block(next_h) {
-            self.fail_txs(&tx_blobs, e);
+            self.fail_txs(&valid_blobs, e);
             return;
         }
         let app_state_root = match staged.commit() {
             Ok(r) => r,
             Err(e) => {
-                self.fail_txs(&tx_blobs, e);
+                self.fail_txs(&valid_blobs, e);
                 return;
             }
         };
 
-        let da_payload = match postcard::to_allocvec(&tx_blobs) {
+        let da_payload = match postcard::to_allocvec(&valid_blobs) {
             Ok(b) => b,
             Err(e) => {
-                self.fail_txs(&tx_blobs, format!("encode da: {e:?}"));
+                self.fail_txs(&valid_blobs, format!("encode da: {e:?}"));
                 return;
             }
         };
         let encoded_da = match encode_block_da(&da_payload, self.zoda_cfg) {
             Ok(d) => d,
             Err(e) => {
-                self.fail_txs(&tx_blobs, format!("zoda encode: {e}"));
+                self.fail_txs(&valid_blobs, format!("zoda encode: {e}"));
                 return;
             }
         };
@@ -550,32 +882,32 @@ impl SimplexP2pActor {
             app_state_root,
             zoda_root: encoded_da.zoda_root,
             da_payload_bytes: da_payload.len() as u64,
-            tx_count: tx_blobs.len() as u32,
+            tx_count: valid_blobs.len() as u32,
         };
 
         self.proposed_views.insert(view, true);
 
-        // Send each peer i its unique ZODA shard i + header + tx payload!
         for (i, &peer_addr) in self.peers.iter().enumerate() {
             if i == self.my_index {
                 continue;
             }
             let msg = P2pMessage::Propose {
                 header: header.clone(),
-                tx_blobs: tx_blobs.clone(),
+                tx_blobs: valid_blobs.clone(),
                 shard: encoded_da.shards[i].clone(),
             };
             send_msg_async(peer_addr, &msg);
         }
 
-        // Process our own proposal locally (ZODA-verify our own shard & cast NotarizeVote).
         let my_shard = encoded_da.shards[self.my_index].clone();
-        self.handle_propose(header, tx_blobs, my_shard);
+        self.handle_propose(header, valid_blobs, my_shard);
     }
 
     fn fail_txs(&mut self, tx_blobs: &[Vec<u8>], err: String) {
         for blob in tx_blobs {
             let key = tx_waiter_key(blob);
+            self.mempool.retain(|(mk, _)| *mk != key);
+            self.mempool_seen.remove(&key);
             if let Some(waiters) = self.tx_waiters.remove(&key) {
                 for w in waiters {
                     let _ = w.send(Err(err.clone()));
@@ -603,6 +935,18 @@ impl SimplexP2pActor {
         }
         if self.proposals.contains_key(&header.view) {
             return;
+        }
+        // JAM deterministic clock guard: reject proposals arriving early beyond MAX_CLOCK_SKEW_MS!
+        if self.slot_ms > 0 {
+            let open_ms = self.slot_open_ms(header.view);
+            if now_unix_ms().saturating_add(MAX_CLOCK_SKEW_MS) < open_ms {
+                tracing::warn!(
+                    validator = self.my_index,
+                    view = header.view,
+                    "rejecting early proposal before JAM slot open"
+                );
+                return;
+            }
         }
 
         let t0 = Instant::now();
@@ -633,18 +977,17 @@ impl SimplexP2pActor {
             return;
         }
 
-        // 3. Deterministically stage & verify all Ligerito HVZK + WOTS+C transactions!
-        let first_output_pos = self.app.pool.state_tree.len();
-        let mut output_count = 0usize;
-        let mut tx_hashes = Vec::with_capacity(tx_blobs.len());
+        // 3. Deterministically stage & verify all Ligerito HVZK + WOTS+C transactions in the batch!
+        let mut tx_placements = Vec::with_capacity(tx_blobs.len());
         let mut staged = self.app.clone();
         if staged.begin_block(header.height, header.view).is_err() {
             return;
         }
         for blob in &tx_blobs {
-            if let Ok(tx) = postcard::from_bytes::<PqTransaction>(blob) {
-                output_count += tx.body.output_commitments.len();
-            }
+            let tx_first_pos = staged.pool.state_tree.len();
+            let out_count = postcard::from_bytes::<PqTransaction>(blob)
+                .map(|tx| tx.body.output_commitments.len())
+                .unwrap_or(0);
             if staged.deliver_tx(blob).is_err() {
                 tracing::warn!(
                     validator = self.my_index,
@@ -653,7 +996,7 @@ impl SimplexP2pActor {
                 );
                 return;
             }
-            tx_hashes.push(tx_waiter_key(blob));
+            tx_placements.push((tx_waiter_key(blob), tx_first_pos, out_count));
         }
         if staged.end_block(header.height).is_err() {
             return;
@@ -695,9 +1038,7 @@ impl SimplexP2pActor {
                 header_digest,
                 staged_app: staged,
                 my_shard: shard,
-                tx_hashes,
-                first_output_pos,
-                output_count,
+                tx_placements,
                 started_at: t0,
             },
         );
@@ -723,6 +1064,32 @@ impl SimplexP2pActor {
         self.try_advance_view(header.view);
     }
 
+    fn refresh_peer_subtree(
+        &mut self,
+        validator_index: usize,
+        view: u64,
+        subtree_root: Hash16,
+        upper_path: &[Hash16],
+    ) -> bool {
+        let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
+        let subtree_idx = view / VIEWS_PER_SUBTREE as u64;
+        let peer_id = &mut self.identities[validator_index];
+        if peer_id.cached_base_view != base_view {
+            if !verify_upper_path(
+                &peer_id.validator_id,
+                subtree_idx,
+                &subtree_root,
+                upper_path,
+                &peer_id.epoch_root,
+            ) {
+                return false;
+            }
+            peer_id.cached_base_view = base_view;
+            peer_id.cached_subtree_root = subtree_root;
+        }
+        true
+    }
+
     fn handle_notarize(
         &mut self,
         view: u64,
@@ -739,41 +1106,13 @@ impl SimplexP2pActor {
             return;
         };
         let vote = NotarizeVote::from_bytes(&arr);
-        let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
-        let subtree_idx = view / VIEWS_PER_SUBTREE as u64;
-
-        // Refresh cached subtree_root if peer crossed a 32-view boundary, anchored in epoch_root!
-        let peer_id = &mut self.identities[validator_index];
-        if peer_id.cached_base_view != base_view {
-            if !verify_upper_path(
-                &peer_id.validator_id,
-                subtree_idx,
-                &subtree_root,
-                &upper_path,
-                &peer_id.epoch_root,
-            ) {
-                tracing::warn!(
-                    validator = self.my_index,
-                    from = validator_index,
-                    view,
-                    "rejecting Notarize: invalid upper subtree Merkle path"
-                );
-                return;
-            }
-            peer_id.cached_base_view = base_view;
-            peer_id.cached_subtree_root = subtree_root;
+        if !self.refresh_peer_subtree(validator_index, view, subtree_root, &upper_path) {
+            return;
         }
-
-        // Verify 368 B WOTS+C NotarizeVote!
+        let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
         let v = &self.identities[validator_index];
         let items = [(&v.validator_id, &vote, &v.cached_subtree_root)];
         if !verify_notarize_batch(base_view, view, &header_digest, &items) {
-            tracing::warn!(
-                validator = self.my_index,
-                from = validator_index,
-                view,
-                "rejecting invalid PQ NotarizeVote"
-            );
             return;
         }
 
@@ -802,16 +1141,9 @@ impl SimplexP2pActor {
         let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
         let v = &self.identities[validator_index];
         if v.cached_base_view != base_view {
-            // Wait until Notarize updates cached_subtree_root if needed; ignore stale base_view.
             return;
         }
         if !verify_finalize_fast(&v.validator_id, base_view, view, &fvote, &v.cached_subtree_root) {
-            tracing::warn!(
-                validator = self.my_index,
-                from = validator_index,
-                view,
-                "rejecting invalid 144 B PQ FinalizeFastVote"
-            );
             return;
         }
 
@@ -821,6 +1153,139 @@ impl SimplexP2pActor {
             .insert(validator_index, (header_digest, fvote));
 
         self.try_advance_view(view);
+    }
+
+    fn handle_nullify(
+        &mut self,
+        view: u64,
+        validator_index: usize,
+        vote_bytes: Vec<u8>,
+        subtree_root: Hash16,
+        upper_path: Vec<Hash16>,
+    ) {
+        if view < self.view || validator_index >= self.identities.len() {
+            return;
+        }
+        let Ok(arr): Result<[u8; NULLIFY_VOTE_BYTES], _> = vote_bytes.try_into() else {
+            return;
+        };
+        let nvote = NullifyVote::from_bytes(&arr);
+        if !self.refresh_peer_subtree(validator_index, view, subtree_root, &upper_path) {
+            return;
+        }
+        let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
+        let v = &self.identities[validator_index];
+        if !verify_nullify(&v.validator_id, base_view, view, &nvote, &v.cached_subtree_root) {
+            tracing::warn!(
+                validator = self.my_index,
+                from = validator_index,
+                view,
+                "rejecting invalid 144 B PQ NullifyVote"
+            );
+            return;
+        }
+        self.nullifies
+            .entry(view)
+            .or_default()
+            .insert(validator_index, nvote);
+        self.try_advance_nullify(view);
+    }
+
+    fn try_advance_nullify(&mut self, view: u64) {
+        if view != self.view {
+            return;
+        }
+        let count = self.nullifies.get(&view).map(|m| m.len()).unwrap_or(0);
+        if count >= self.quorum {
+            self.view += 1;
+            self.nullified_slots += 1;
+            self.view_tx_pending_since_ms = if self.mempool.is_empty() {
+                None
+            } else {
+                Some(now_unix_ms())
+            };
+            self.prune_old_views();
+            self.persist_checkpoint_if_configured(None);
+            self.refresh_snapshot();
+            tracing::info!(
+                validator = self.my_index,
+                nullified_view = view,
+                next_view = self.view,
+                nullify_quorum = count,
+                "advanced past offline leader via 2f+1 PQ NullifyVotes"
+            );
+            // If we are now the leader for the new view and slot is open (or instant mode), lead right away!
+            self.on_clock_tick();
+        }
+    }
+
+    fn prune_old_views(&mut self) {
+        self.proposals.retain(|&v, _| v >= self.view);
+        self.notarizes.retain(|&v, _| v >= self.view);
+        self.finalizes.retain(|&v, _| v >= self.view);
+        self.nullifies.retain(|&v, _| v >= self.view);
+        self.notarized_views.retain(|&v, _| v >= self.view);
+        self.finalized_views.retain(|&v, _| v >= self.view);
+        self.nullified_views.retain(|&v, _| v >= self.view);
+        self.proposed_views.retain(|&v, _| v >= self.view);
+    }
+
+    fn persist_checkpoint_if_configured(&mut self, new_shard: Option<(u64, &ZodaShard)>) {
+        let Some(ref mut db) = self.qmdb else {
+            return;
+        };
+        let cp = PersistedCheckpoint {
+            app: self.app.clone(),
+            height: self.height,
+            view: self.view,
+            last_header_digest: self.last_header_digest,
+            last_zoda_root: self.last_zoda_root,
+            last_block_time_ms: self.last_block_time_ms,
+            last_block_tx_count: self.last_block_tx_count,
+            nullified_slots: self.nullified_slots,
+            last_notarize_bytes: self.last_notarize_bytes,
+            last_finalize_bytes: self.last_finalize_bytes,
+        };
+        if let Ok(cp_bytes) = postcard::to_allocvec(&cp) {
+            let _ = db.put(b"checkpoint".to_vec(), cp_bytes);
+            let _ = db.put(b"state_root".to_vec(), self.app.pool.state_root().to_vec());
+            let _ = db.put(b"zoda_root".to_vec(), self.last_zoda_root.to_vec());
+            let _ = db.commit();
+            // Auto-compact superseded QMDB records on epoch boundaries so disk stays bounded!
+            if self.height > 0 && self.height % self.app.blocks_per_epoch == 0 {
+                let _ = db.prune_inactive();
+            }
+        }
+        if let Some((h, shard)) = new_shard {
+            let _ = db.save_zoda_shard(h, shard, self.zoda_retain_blocks);
+        }
+    }
+
+    fn refresh_snapshot(&self) {
+        let qmdb_root = self.qmdb.as_ref().map(|d| d.root()).unwrap_or([0u8; 32]);
+        let qmdb_log_bytes = self.qmdb.as_ref().map(|d| d.log_bytes()).unwrap_or(0);
+        if let Ok(mut snap) = self.snapshot.write() {
+            snap.height = self.height;
+            snap.view = self.view;
+            snap.epoch = self.app.pool.nullifiers.current_epoch;
+            snap.last_block_time_ms = self.last_block_time_ms;
+            snap.last_block_tx_count = self.last_block_tx_count;
+            snap.nullified_slots = self.nullified_slots;
+            snap.mempool_len = self.mempool.len();
+            snap.anchor_root = self.app.pool.state_tree.root();
+            snap.state_root = self.app.pool.state_root();
+            snap.qmdb_root = qmdb_root;
+            snap.qmdb_log_bytes = qmdb_log_bytes;
+            snap.last_zoda_root = self.last_zoda_root;
+            snap.note_count = self.app.pool.state_tree.len();
+            snap.active_nullifiers = self.app.pool.nullifiers.active_len();
+            snap.pruned_nullifiers = self.app.pool.nullifiers.total_pruned_nullifiers;
+            snap.last_notarize_bytes = self.last_notarize_bytes;
+            snap.last_finalize_bytes = self.last_finalize_bytes;
+            snap.last_block_ms = self.last_block_ms;
+            snap.pending_withdrawals = self.app.pool.pending_frost_withdrawals.clone();
+            snap.last_shard = self.last_shard.clone();
+        }
     }
 
     fn try_advance_view(&mut self, view: u64) {
@@ -860,7 +1325,7 @@ impl SimplexP2pActor {
             );
         }
 
-        // Phase 2: Check >= 2f+1 matching FinalizeFastVotes -> atomic COMMIT!
+        // Phase 2: Check >= 2f+1 matching FinalizeFastVotes -> atomic COMMIT + QMDB persist!
         let finalize_count = self
             .finalizes
             .get(&view)
@@ -869,69 +1334,70 @@ impl SimplexP2pActor {
         if finalize_count >= self.quorum {
             if let Some(staged) = self.proposals.remove(&view) {
                 let block_ms = staged.started_at.elapsed().as_secs_f64() * 1000.0;
+                let slot_time_ms = self.slot_open_ms(view);
+                let block_tx_count = staged.tx_placements.len();
+
                 self.app = staged.staged_app;
                 self.height = staged.header.height;
                 self.view += 1;
                 self.last_header_digest = staged.header_digest;
                 self.last_zoda_root = staged.header.zoda_root;
+                self.last_block_time_ms = slot_time_ms;
+                self.last_block_tx_count = block_tx_count;
                 self.last_notarize_bytes = notarize_count * NOTARIZE_VOTE_BYTES;
                 self.last_finalize_bytes = finalize_count * FINALIZE_FAST_BYTES;
                 self.last_block_ms = block_ms;
-                self.last_shard = Some(staged.my_shard);
+                let committed_shard = staged.my_shard;
+                self.last_shard = Some(committed_shard.clone());
 
-                // Prune older views.
-                self.notarizes.retain(|&v, _| v >= self.view);
-                self.finalizes.retain(|&v, _| v >= self.view);
-                self.notarized_views.retain(|&v, _| v >= self.view);
-                self.finalized_views.retain(|&v, _| v >= self.view);
-                self.proposed_views.retain(|&v, _| v >= self.view);
-
-                let commit_info = P2pCommitInfo {
-                    height: self.height,
-                    view,
-                    epoch: self.app.pool.nullifiers.current_epoch,
-                    first_output_pos: staged.first_output_pos,
-                    output_count: staged.output_count,
-                    block_ms,
-                    zoda_root: self.last_zoda_root,
-                    notarize_bytes: self.last_notarize_bytes,
-                    finalize_bytes: self.last_finalize_bytes,
+                // Remove committed txs from mempool; keep any newly queued txs for next slot.
+                let committed_keys: HashSet<Hash32> =
+                    staged.tx_placements.iter().map(|(k, _, _)| *k).collect();
+                self.mempool.retain(|(k, _)| !committed_keys.contains(k));
+                for k in &committed_keys {
+                    self.mempool_seen.remove(k);
+                }
+                self.view_tx_pending_since_ms = if self.mempool.is_empty() {
+                    None
+                } else {
+                    Some(now_unix_ms())
                 };
 
-                // Refresh lock-free RPC snapshot.
-                if let Ok(mut snap) = self.snapshot.write() {
-                    snap.height = self.height;
-                    snap.view = self.view;
-                    snap.epoch = self.app.pool.nullifiers.current_epoch;
-                    snap.anchor_root = self.app.pool.state_tree.root();
-                    snap.state_root = self.app.pool.state_root();
-                    snap.last_zoda_root = self.last_zoda_root;
-                    snap.note_count = self.app.pool.state_tree.len();
-                    snap.active_nullifiers = self.app.pool.nullifiers.active_len();
-                    snap.pruned_nullifiers = self.app.pool.nullifiers.total_pruned_nullifiers;
-                    snap.last_notarize_bytes = self.last_notarize_bytes;
-                    snap.last_finalize_bytes = self.last_finalize_bytes;
-                    snap.last_block_ms = self.last_block_ms;
-                    snap.pending_withdrawals = self.app.pool.pending_frost_withdrawals.clone();
-                    snap.last_shard = self.last_shard.clone();
-                }
+                self.prune_old_views();
+                self.persist_checkpoint_if_configured(Some((self.height, &committed_shard)));
+                self.refresh_snapshot();
 
                 tracing::info!(
                     validator = self.my_index,
                     height = self.height,
                     view,
+                    slot_time_ms,
+                    txs = block_tx_count,
                     epoch = self.app.pool.nullifiers.current_epoch,
                     notarizes = notarize_count,
                     finalizes = finalize_count,
                     block_ms,
-                    "committed PQ Simplex + ZODA block over TCP P2P"
+                    "committed batched PQ Simplex + ZODA block to QMDB"
                 );
 
-                // Resolve all RPC waiters for committed txs.
-                for tx_key in staged.tx_hashes {
+                // Resolve all RPC waiters with each tx's exact output position in the batch!
+                for (tx_key, first_output_pos, output_count) in staged.tx_placements {
+                    let info = P2pCommitInfo {
+                        height: self.height,
+                        view,
+                        epoch: self.app.pool.nullifiers.current_epoch,
+                        slot_time_ms,
+                        block_tx_count,
+                        first_output_pos,
+                        output_count,
+                        block_ms,
+                        zoda_root: self.last_zoda_root,
+                        notarize_bytes: self.last_notarize_bytes,
+                        finalize_bytes: self.last_finalize_bytes,
+                    };
                     if let Some(waiters) = self.tx_waiters.remove(&tx_key) {
                         for w in waiters {
-                            let _ = w.send(Ok(commit_info.clone()));
+                            let _ = w.send(Ok(info.clone()));
                         }
                     }
                 }
@@ -948,7 +1414,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_7_node_tcp_p2p_simplex_zoda_consensus() {
-        // Reserve 7 free loopback ports via ephemeral bind then drop, or pick high test ports.
         let mut ports = Vec::new();
         for _ in 0..7 {
             let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -964,6 +1429,11 @@ mod tests {
                 peers: ports.clone(),
                 zoda_k: 3,
                 blocks_per_epoch: 4,
+                slot_ms: 0,
+                genesis_unix_ms: 0,
+                nullify_timeout_ms: 500,
+                data_dir: None,
+                zoda_retain_blocks: 16,
                 validator_seed: None,
             })
             .await
@@ -971,7 +1441,6 @@ mod tests {
             handles.push(h);
         }
 
-        // Build a real penumbra-2 PoolMigrate transaction and submit to FOLLOWER node #3!
         let um = asset_id_from_denom("upenumbra");
         let alice = PqSpendKey::from_seed([0xCCu8; 32]);
         let prover = PqTxProver::new();
@@ -995,7 +1464,6 @@ mod tests {
             .expect("prove");
         let tx_bytes = postcard::to_allocvec(&tx).expect("encode");
 
-        // Submit to follower #3 -> gossips to leader #0 -> ZODA 3-of-7 Propose -> 7x Notarize -> 7x Finalize!
         let commit = handles[3]
             .submit_tx(tx_bytes.clone())
             .await
@@ -1003,7 +1471,6 @@ mod tests {
         assert_eq!(commit.height, 1);
         assert_eq!(commit.view, 0);
 
-        // Give all 7 peers a moment to finish writing their snapshots and verify identical state_root!
         tokio::time::sleep(Duration::from_millis(100)).await;
         let expected_state_root = handles[0].snapshot().expect("snap0").state_root;
         let expected_zoda_root = handles[0].snapshot().expect("snap0").last_zoda_root;
@@ -1014,8 +1481,6 @@ mod tests {
             assert_eq!(s.last_zoda_root, expected_zoda_root, "validator {i} zoda_root");
         }
 
-        // Pull ONLY 3 non-consecutive ZODA shards from 3 DIFFERENT validator nodes (1, 4, 6)
-        // and reconstruct 100% of the block tx payload!
         let subset = vec![
             handles[1].snapshot().expect("s1").last_shard.expect("sh1"),
             handles[4].snapshot().expect("s4").last_shard.expect("sh4"),
@@ -1024,5 +1489,104 @@ mod tests {
         let recovered = reconstruct_and_verify(&expected_zoda_root, &subset).expect("zoda recover");
         let recovered_txs: Vec<Vec<u8>> = postcard::from_bytes(&recovered).expect("decode txs");
         assert_eq!(recovered_txs, vec![tx_bytes]);
+    }
+
+    #[tokio::test]
+    async fn test_jam_slot_batching_and_offline_leader_nullify() {
+        // Spawn ONLY 6 of 7 validators (validator 0 — the view 0 leader — is OFFLINE!).
+        let mut ports = Vec::new();
+        for _ in 0..7 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+        let genesis = now_unix_ms() + 300; // slot 0 opens in 300ms
+        let mut handles = Vec::new();
+        for i in 1..7 {
+            let h = spawn_p2p_simplex_node(P2pNodeConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 3,
+                blocks_per_epoch: 4,
+                slot_ms: 400,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: 250,
+                data_dir: None,
+                zoda_retain_blocks: 16,
+                validator_seed: None,
+            })
+            .await
+            .expect("spawn p2p node");
+            handles.push(h);
+        }
+
+        // Submit TWO txs concurrently before slot 0 opens -> leader 0 is OFFLINE ->
+        // 6 honest peers cast 144 B NullifyVote(0) -> skip to slot 1 -> leader 1 batches BOTH txs!
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0xAAu8; 32]);
+        let bob = PqSpendKey::from_seed([0xBBu8; 32]);
+        let prover = PqTxProver::new();
+        let tmp_pool = PqShieldedPool::new();
+
+        let (tx1, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(um, 10_000, alice.address(0), [1u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: um,
+                        amount: 10_000,
+                        penumbra1_nullifier: [0x11u8; 32],
+                    }],
+                },
+                &tmp_pool.state_tree,
+                &alice,
+            )
+            .expect("prove1");
+        let (tx2, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(um, 20_000, bob.address(0), [2u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: um,
+                        amount: 20_000,
+                        penumbra1_nullifier: [0x22u8; 32],
+                    }],
+                },
+                &tmp_pool.state_tree,
+                &bob,
+            )
+            .expect("prove2");
+
+        let b1 = postcard::to_allocvec(&tx1).expect("enc1");
+        let b2 = postcard::to_allocvec(&tx2).expect("enc2");
+
+        let (r1, r2) = tokio::join!(handles[1].submit_tx(b1), handles[4].submit_tx(b2));
+        let c1 = r1.expect("tx1 committed");
+        let c2 = r2.expect("tx2 committed");
+
+        // Both txs landed in ONE batched block at view=1 (skipping offline leader 0 via NullifyVote)!
+        assert_eq!(c1.height, 1);
+        assert_eq!(c2.height, 1);
+        assert_eq!(c1.view, 1);
+        assert_eq!(c2.view, 1);
+        assert_eq!(c1.block_tx_count, 2);
+        assert_eq!(c2.block_tx_count, 2);
+        assert_eq!(c1.slot_time_ms, genesis + 400);
+        assert_ne!(c1.first_output_pos, c2.first_output_pos);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        for h in &handles {
+            let s = h.snapshot().expect("snap");
+            assert_eq!(s.height, 1);
+            assert_eq!(s.nullified_slots, 1);
+            assert_eq!(s.last_block_tx_count, 2);
+        }
     }
 }

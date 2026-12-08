@@ -10,6 +10,7 @@ blake2b_simd = { workspace = true }
 frost-core = { workspace = true }
 frost-secp256k1-tr = { workspace = true }
 frostito = { workspace = true }
+hex = { workspace = true }
 ligerito = { workspace = true }
 ligerito-binary-fields = { workspace = true }
 ligerito-wots = { workspace = true }

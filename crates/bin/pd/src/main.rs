@@ -589,6 +589,11 @@ async fn main() -> anyhow::Result<()> {
             peers,
             zoda_k,
             blocks_per_epoch,
+            slot_ms,
+            genesis_unix_ms,
+            nullify_timeout_ms,
+            data_dir,
+            zoda_retain_blocks,
             rpc_bind,
         } => {
             pd::pq::run_pq_node(
@@ -597,6 +602,11 @@ async fn main() -> anyhow::Result<()> {
                 peers,
                 zoda_k,
                 blocks_per_epoch,
+                slot_ms,
+                genesis_unix_ms,
+                nullify_timeout_ms,
+                data_dir,
+                zoda_retain_blocks,
                 rpc_bind,
             )
             .await?;

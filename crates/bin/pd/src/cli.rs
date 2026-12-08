@@ -164,7 +164,7 @@ pub enum RootCommand {
         rpc_bind: SocketAddr,
     },
 
-    /// Run one independent multi-process TCP P2P Simplex BFT + ZODA validator node.
+    /// Run one independent multi-process TCP P2P Simplex BFT + ZODA + QMDB validator node.
     PqNode {
         /// Zero-based validator index in `--peers` (0..n-1).
         #[clap(long)]
@@ -181,6 +181,21 @@ pub enum RootCommand {
         /// Blocks per Tachyon nullifier pruning epoch.
         #[clap(long, default_value_t = 4)]
         blocks_per_epoch: u64,
+        /// JAM-style deterministic slot duration in milliseconds (default 3000 = 3s blocks; 0 = instant).
+        #[clap(long, default_value_t = 3000)]
+        slot_ms: u64,
+        /// Shared JAM genesis Unix timestamp in milliseconds (0 = align to current wall clock).
+        #[clap(long, default_value_t = 0)]
+        genesis_unix_ms: u64,
+        /// Timeout in ms past slot open before casting a `144 B` PQ `NullifyVote` to skip an offline leader.
+        #[clap(long, default_value_t = 2000)]
+        nullify_timeout_ms: u64,
+        /// Optional persistent QMDB data directory (pure-Rust BLAKE3 MMR + rolling ZODA shards; zero RocksDB).
+        #[clap(long)]
+        data_dir: Option<PathBuf>,
+        /// Number of recent ZODA DA shards retained on disk before rolling pruning.
+        #[clap(long, default_value_t = 64)]
+        zoda_retain_blocks: usize,
         /// HTTP RPC bind address for `pcli pq` and ZODA shard queries.
         #[clap(long)]
         rpc_bind: SocketAddr,

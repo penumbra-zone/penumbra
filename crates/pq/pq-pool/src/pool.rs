@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::keys::{blake3_hash, AssetId, Hash32, Nullifier};
 use crate::tree::{BatchSwapOutputAccumulator, BatchSwapOutputData, PqStateTree, TachyonNullifierAccumulator};
 use crate::tx::{verify_tx_independent, ExternalValueFlow, PqPoolError, PqTransaction, TxVerifyMetrics};
 
 /// Finalized withdrawal instruction queued for the validator set's `pd custody-signer` FROST session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingFrostWithdrawal {
     pub chain_tag: String,
     pub asset_id: AssetId,
@@ -20,7 +22,7 @@ pub struct PendingFrostWithdrawal {
 }
 
 /// Live `penumbra-2` post-quantum shielded pool state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqShieldedPool {
     pub state_tree: PqStateTree,
     pub nullifiers: TachyonNullifierAccumulator,

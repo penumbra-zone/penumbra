@@ -3,6 +3,7 @@
 
 pub mod custody;
 pub mod p2p;
+pub mod qmdb;
 pub mod simplex;
 pub mod zoda;
 
@@ -13,6 +14,7 @@ pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
     spawn_p2p_simplex_node,
 };
+pub use qmdb::{QmdbError, QmdbOp, QmdbStore};
 pub use simplex::{
     detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
     ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,

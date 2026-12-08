@@ -5239,6 +5239,7 @@ dependencies = [
  "frost-core 3.0.0",
  "frost-secp256k1-tr",
  "frostito",
+ "hex",
  "ligerito",
  "ligerito-binary-fields",
  "ligerito-wots",

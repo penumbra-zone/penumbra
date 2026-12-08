@@ -2,6 +2,7 @@
 //! integrated directly into the single `pd` binary.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -61,6 +62,12 @@ pub struct PqStatusResponse {
     pub last_notarize_bytes: usize,
     pub last_finalize_bytes: usize,
     pub last_block_ms: f64,
+    pub slot_ms: u64,
+    pub last_block_time_ms: u64,
+    pub last_block_tx_count: usize,
+    pub nullified_slots: u64,
+    pub qmdb_root: String,
+    pub qmdb_log_bytes: u64,
     pub pending_withdrawals: Vec<PqWithdrawalDto>,
     pub zcash_escrow_pk: String,
     pub bitcoin_escrow_pk: String,
@@ -198,6 +205,12 @@ impl DevnetState {
             last_notarize_bytes: self.last_notarize_bytes,
             last_finalize_bytes: self.last_finalize_bytes,
             last_block_ms: self.last_block_ms,
+            slot_ms: 0,
+            last_block_time_ms: 0,
+            last_block_tx_count: 1,
+            nullified_slots: 0,
+            qmdb_root: String::new(),
+            qmdb_log_bytes: 0,
             pending_withdrawals: self
                 .app
                 .pool
@@ -478,6 +491,12 @@ async fn handle_p2p_status(
         last_notarize_bytes: snap.last_notarize_bytes,
         last_finalize_bytes: snap.last_finalize_bytes,
         last_block_ms: snap.last_block_ms,
+        slot_ms: snap.slot_ms,
+        last_block_time_ms: snap.last_block_time_ms,
+        last_block_tx_count: snap.last_block_tx_count,
+        nullified_slots: snap.nullified_slots,
+        qmdb_root: hex::encode(snap.qmdb_root),
+        qmdb_log_bytes: snap.qmdb_log_bytes,
         pending_withdrawals: snap
             .pending_withdrawals
             .iter()
@@ -579,13 +598,19 @@ async fn handle_p2p_zoda_shard(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "no finalized ZODA shard yet".to_string()))
 }
 
-/// Start one independent multi-process TCP P2P PQ Simplex BFT + ZODA validator node (`pd pq-node`).
+/// Start one independent multi-process TCP P2P PQ Simplex BFT + ZODA + QMDB validator (`pd pq-node`).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_pq_node(
     validator_id: usize,
     p2p_bind: SocketAddr,
     peers: Vec<SocketAddr>,
     zoda_k: usize,
     blocks_per_epoch: u64,
+    slot_ms: u64,
+    genesis_unix_ms: u64,
+    nullify_timeout_ms: u64,
+    data_dir: Option<PathBuf>,
+    zoda_retain_blocks: usize,
     rpc_bind: SocketAddr,
 ) -> Result<()> {
     let handle = spawn_p2p_simplex_node(P2pNodeConfig {
@@ -594,6 +619,11 @@ pub async fn run_pq_node(
         peers,
         zoda_k,
         blocks_per_epoch,
+        slot_ms,
+        genesis_unix_ms,
+        nullify_timeout_ms,
+        data_dir,
+        zoda_retain_blocks,
         validator_seed: None,
     })
     .await

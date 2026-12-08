@@ -54,7 +54,7 @@ impl MerklePath {
 }
 
 /// Sparse append-only 24-level BLAKE3 Merkle tree (`pq-tct`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqStateTree {
     leaves: Vec<NoteCommitment>,
     zeros: [Hash32; TREE_DEPTH + 1],
@@ -142,7 +142,7 @@ impl PqStateTree {
 ///   accumulator root committing all pruned historical epochs!
 /// - At `seal_epoch()`, raw nullifiers from the finished epoch are sorted, folded into a
 ///   compact epoch root, chained into `historical_accumulator_root`, and PRUNED from RAM.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TachyonNullifierAccumulator {
     pub current_epoch: u64,
     active_nullifiers: HashSet<Nullifier>,
@@ -225,7 +225,7 @@ impl BatchSwapOutputData {
 }
 
 /// Prunable accumulator over historical DEX `BatchSwapOutputData` records.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BatchSwapOutputAccumulator {
     tree: PqStateTree,
     pub pruned_records: u64,
