@@ -6,6 +6,7 @@ pub mod p2p;
 pub mod pq_transport;
 pub mod qmdb;
 pub mod simplex;
+pub mod watcher;
 pub mod zoda;
 
 pub use custody::{
@@ -16,6 +17,10 @@ pub use p2p::{
     spawn_p2p_simplex_node,
 };
 pub use qmdb::{verify_qmdb_inclusion, QmdbError, QmdbInclusionProof, QmdbOp, QmdbStore};
+pub use watcher::{
+    verify_bitcoin_deposit, verify_deposit_quorum, verify_zcash_deposit, BitcoinChainSpec,
+    DepositAttestation, DepositQuorumCert, WatcherError, ZcashChainSpec,
+};
 pub use simplex::{
     detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
     ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,

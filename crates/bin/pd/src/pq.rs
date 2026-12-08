@@ -15,9 +15,10 @@ use axum::{
 };
 use penumbra_consensus_simplex::{
     reconstruct_and_verify, run_simplex_block_round, spawn_p2p_simplex_node,
-    BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo, FrostCustodySignature,
-    P2pConsensusHandle, P2pNodeConfig, PqPoolApp, SimplexValidatorNode, ValidatorIdentity,
-    ZcashFrostCommittee, ZodaConfig, ZodaEncodedBlock, ZodaShard,
+    verify_bitcoin_deposit, verify_zcash_deposit, BitcoinChainSpec, BitcoinTaprootCommittee,
+    CustodyChain, CustodyEpochInfo, FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig,
+    PqPoolApp, SimplexValidatorNode, ValidatorIdentity, ZcashChainSpec, ZcashFrostCommittee,
+    ZodaConfig, ZodaEncodedBlock, ZodaShard,
 };
 use penumbra_pq_pool::{asset_id_from_denom, Hash32, PqShieldedPool, PqTransaction};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,42 @@ pub enum CustodySignerCommand {
         rpc: String,
         #[clap(long, default_value_t = 0)]
         index: usize,
+    },
+    /// Verify a Zcash Mainnet deposit against the validator's local `zebrad` JSON-RPC (fail-closed).
+    VerifyZcash {
+        #[clap(long, default_value = "http://127.0.0.1:8232")]
+        zebrad_rpc: String,
+        #[clap(long)]
+        rpc_user: Option<String>,
+        #[clap(long)]
+        rpc_pass: Option<String>,
+        #[clap(long)]
+        txid: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long)]
+        recipient: String,
+        #[clap(long, default_value_t = 24)]
+        min_confirmations: i64,
+    },
+    /// Verify a Bitcoin Mainnet Taproot (P2TR) deposit against the validator's local `bitcoind` JSON-RPC (fail-closed).
+    VerifyBitcoin {
+        #[clap(long, default_value = "http://127.0.0.1:8332")]
+        bitcoind_rpc: String,
+        #[clap(long)]
+        rpc_user: Option<String>,
+        #[clap(long)]
+        rpc_pass: Option<String>,
+        #[clap(long)]
+        txid: String,
+        #[clap(long)]
+        p2tr_spk: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long)]
+        recipient: String,
+        #[clap(long, default_value_t = 6)]
+        min_confirmations: i64,
     },
 }
 
@@ -715,6 +752,61 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
                 .await
                 .context("decode FrostCustodySignature")?;
             println!("{}", serde_json::to_string_pretty(&sig)?);
+            Ok(())
+        }
+        CustodySignerCommand::VerifyZcash {
+            zebrad_rpc,
+            rpc_user,
+            rpc_pass,
+            txid,
+            amount,
+            recipient,
+            min_confirmations,
+        } => {
+            let auth = rpc_user
+                .as_deref()
+                .map(|u| (u, rpc_pass.as_deref().unwrap_or("")));
+            let spec = ZcashChainSpec::mainnet(min_confirmations);
+            let att = verify_zcash_deposit(&zebrad_rpc, auth, &spec, &txid, amount, &recipient)
+                .await
+                .map_err(|e| anyhow!("fail-closed Zcash mainnet verification rejected: {e}"))?;
+            let out = serde_json::json!({
+                "attestation": att,
+                "attestation_digest": hex::encode(att.digest()),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        CustodySignerCommand::VerifyBitcoin {
+            bitcoind_rpc,
+            rpc_user,
+            rpc_pass,
+            txid,
+            p2tr_spk,
+            amount,
+            recipient,
+            min_confirmations,
+        } => {
+            let auth = rpc_user
+                .as_deref()
+                .map(|u| (u, rpc_pass.as_deref().unwrap_or("")));
+            let spec = BitcoinChainSpec::mainnet(min_confirmations);
+            let att = verify_bitcoin_deposit(
+                &bitcoind_rpc,
+                auth,
+                &spec,
+                &txid,
+                &p2tr_spk,
+                amount,
+                &recipient,
+            )
+            .await
+            .map_err(|e| anyhow!("fail-closed Bitcoin mainnet verification rejected: {e}"))?;
+            let out = serde_json::json!({
+                "attestation": att,
+                "attestation_digest": hex::encode(att.digest()),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
     }
