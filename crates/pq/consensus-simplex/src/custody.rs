@@ -93,7 +93,10 @@ impl StakeWeightedAllocation {
         let mut stake_map = BTreeMap::new();
         for &(val_id, stake) in stakes {
             if stake > 0 {
-                *stake_map.entry(val_id).or_insert(0u64) += stake;
+                let entry = stake_map.entry(val_id).or_insert(0u64);
+                *entry = entry.checked_add(stake).ok_or_else(|| {
+                    CustodyError::InvalidAllocation(format!("stake overflow for validator {val_id}"))
+                })?;
             }
         }
         let total_stake: u128 = stake_map.values().map(|&s| s as u128).sum();
@@ -190,11 +193,14 @@ impl StakeWeightedAllocation {
         unique
             .into_iter()
             .filter_map(|v| self.validator_stakes.get(&v).copied())
-            .sum()
+            .fold(0u64, |acc, s| acc.saturating_add(s))
     }
 
     pub fn total_stake(&self) -> u64 {
-        self.validator_stakes.values().copied().sum()
+        self.validator_stakes
+            .values()
+            .copied()
+            .fold(0u64, |acc, s| acc.saturating_add(s))
     }
 }
 
@@ -397,7 +403,10 @@ impl ZcashFrostCommittee {
         let new_n = new_allocation.total_shares;
         let mut dealers = BTreeMap::new();
         for &i in dealer_set {
-            let d = ReshareDealer::<PallasP>::new(i, self.shares[&i].clone(), new_t, &mut rng)
+            let share = self.shares.get(&i).ok_or_else(|| {
+                CustodyError::InvalidAllocation(format!("unknown Zcash dealer share index {i}"))
+            })?;
+            let d = ReshareDealer::<PallasP>::new(i, share.clone(), new_t, &mut rng)
                 .map_err(|e| CustodyError::Frostito(format!("{e:?}")))?;
             dealers.insert(i, d);
         }
@@ -466,13 +475,23 @@ impl ZcashFrostCommittee {
         signers: &[u32],
         sighash: &[u8],
     ) -> Result<FrostCustodySignature, CustodyError> {
-        if signers.len() < self.threshold as usize {
+        let mut unique_set = BTreeSet::new();
+        for &idx in signers {
+            if !self.shares.contains_key(&idx) {
+                return Err(CustodyError::InvalidAllocation(format!(
+                    "unknown Zcash share index {idx}"
+                )));
+            }
+            unique_set.insert(idx);
+        }
+        let unique: Vec<u32> = unique_set.into_iter().collect();
+        if unique.len() < self.threshold as usize {
             return Err(CustodyError::InsufficientSigners {
                 needed: self.threshold as usize,
-                got: signers.len(),
+                got: unique.len(),
             });
         }
-        let active = &signers[..self.threshold as usize];
+        let active = &unique[..self.threshold as usize];
         let mut rng = OsRng;
         let lambdas = compute_lagrange_coefficients::<PallasS>(active)
             .map_err(|e| CustodyError::Frostito(format!("{e:?}")))?;
@@ -491,7 +510,9 @@ impl ZcashFrostCommittee {
         let c = redpallas_challenge(&r_agg, &self.group_key, sighash);
         let mut s_agg = PallasS::zero();
         for ((&idx, lam), k_i) in active.iter().zip(lambdas.iter()).zip(nonces.iter()) {
-            let x_i = &self.shares[&idx];
+            let x_i = self.shares.get(&idx).ok_or_else(|| {
+                CustodyError::InvalidAllocation(format!("missing Zcash share index {idx}"))
+            })?;
             // s_i = k_i + c * lambda_i * x_i
             let s_i = k_i.add(&c.mul(&lam.mul(x_i)));
             s_agg = s_agg.add(&s_i);
@@ -672,7 +693,10 @@ impl BitcoinTaprootCommittee {
 
         let mut dealers = BTreeMap::new();
         for &i in dealer_set {
-            let d = ReshareDealer::<SecpP>::new(i, self.shares[&i], new_t, &mut rng)
+            let share = *self.shares.get(&i).ok_or_else(|| {
+                CustodyError::InvalidAllocation(format!("unknown Bitcoin dealer share index {i}"))
+            })?;
+            let d = ReshareDealer::<SecpP>::new(i, share, new_t, &mut rng)
                 .map_err(|e| CustodyError::Frostito(format!("{e:?}")))?;
             dealers.insert(i, d);
         }
@@ -767,19 +791,31 @@ impl BitcoinTaprootCommittee {
         sighash: &[u8],
     ) -> Result<FrostCustodySignature, CustodyError> {
         use frost_secp256k1_tr as tr;
-        if signers.len() < self.threshold as usize {
+        let mut unique_set = BTreeSet::new();
+        for &idx in signers {
+            if !self.key_packages.contains_key(&idx) {
+                return Err(CustodyError::InvalidAllocation(format!(
+                    "unknown Bitcoin share index {idx}"
+                )));
+            }
+            unique_set.insert(idx);
+        }
+        let unique: Vec<u32> = unique_set.into_iter().collect();
+        if unique.len() < self.threshold as usize {
             return Err(CustodyError::InsufficientSigners {
                 needed: self.threshold as usize,
-                got: signers.len(),
+                got: unique.len(),
             });
         }
-        let active = &signers[..self.threshold as usize];
+        let active = &unique[..self.threshold as usize];
         let mut rng = OsRng;
         let mut nonces = BTreeMap::new();
         let mut commitments = BTreeMap::new();
 
         for &idx in active {
-            let kp = &self.key_packages[&idx];
+            let kp = self.key_packages.get(&idx).ok_or_else(|| {
+                CustodyError::InvalidAllocation(format!("missing Bitcoin key package {idx}"))
+            })?;
             let id = *kp.identifier();
             let (n, c) = tr::round1::commit(kp.signing_share(), &mut rng);
             nonces.insert(id, n);
@@ -789,7 +825,9 @@ impl BitcoinTaprootCommittee {
         let signing_package = tr::SigningPackage::new(commitments, sighash);
         let mut sig_shares = BTreeMap::new();
         for &idx in active {
-            let kp = &self.key_packages[&idx];
+            let kp = self.key_packages.get(&idx).ok_or_else(|| {
+                CustodyError::InvalidAllocation(format!("missing Bitcoin key package {idx}"))
+            })?;
             let id = *kp.identifier();
             let share = tr::round2::sign_with_tweak(&signing_package, &nonces[&id], kp, None)
                 .map_err(|e| CustodyError::ZfFrost(format!("{e:?}")))?;

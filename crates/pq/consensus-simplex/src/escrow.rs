@@ -72,6 +72,12 @@ pub enum EscrowError {
     InvalidSeat(u32),
     #[error("payout sighash mismatch: validators approved a different L1 transaction")]
     MessageMismatch,
+    #[error("dispute verdict room_id mismatch: cross-room replay rejected")]
+    RoomMismatch,
+    #[error("dispute verdict chain mismatch: cross-chain replay rejected")]
+    ChainMismatch,
+    #[error("invalid escrow fee bps {0} (must be <= 10000)")]
+    InvalidFeeBps(u16),
     #[error("insufficient PQ validator dispute verdict power: need {needed}, got {got}")]
     InsufficientVerdictPower { needed: u64, got: u64 },
     #[error("invalid PQ validator dispute verdict signature")]
@@ -130,28 +136,31 @@ pub fn verify_dispute_verdict(
     cert: &DisputeVerdictCert,
     validators: &[ValidatorIdentity],
 ) -> Result<(), EscrowError> {
+    if cert.claim.escrow_fee_bps > 10_000 {
+        return Err(EscrowError::InvalidFeeBps(cert.claim.escrow_fee_bps));
+    }
     let n = validators.len();
     let total_power: u128 = validators.iter().map(|v| v.voting_power as u128).sum();
     if total_power == 0 {
         return Err(EscrowError::InsufficientVerdictPower { needed: 1, got: 0 });
     }
     let quorum_power: u128 = (total_power * 2) / 3 + 1;
+    let base_view = (cert.view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
     let mut seen = HashSet::new();
     let mut signed_power: u128 = 0;
     for (idx, _) in &cert.signatures {
-        if *idx >= n || !seen.insert(*idx) {
+        if *idx >= n || !seen.insert(*idx) || validators[*idx].cached_base_view != base_view {
             return Err(EscrowError::InvalidVerdictSignature);
         }
         signed_power += validators[*idx].voting_power as u128;
     }
     if signed_power < quorum_power {
         return Err(EscrowError::InsufficientVerdictPower {
-            needed: quorum_power as u64,
-            got: signed_power as u64,
+            needed: quorum_power.min(u64::MAX as u128) as u64,
+            got: signed_power.min(u64::MAX as u128) as u64,
         });
     }
     let digest = cert.claim.verdict_digest();
-    let base_view = (cert.view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
     let items: Vec<(&Hash16, &NotarizeVote, &Hash16)> = cert
         .signatures
         .iter()
@@ -527,6 +536,12 @@ impl ZcashNestedEscrowRoom {
         signing_validators: &[usize],
         presented_sighash: &[u8],
     ) -> Result<EscrowSettlementSignature, EscrowError> {
+        if verdict.claim.room_id != self.room_id {
+            return Err(EscrowError::RoomMismatch);
+        }
+        if verdict.claim.chain != CustodyChain::ZcashOrchard {
+            return Err(EscrowError::ChainMismatch);
+        }
         verify_dispute_verdict(verdict, validators)?;
         if presented_sighash != verdict.claim.payout_sighash.as_slice() {
             return Err(EscrowError::MessageMismatch);
@@ -603,14 +618,21 @@ impl ZcashNestedEscrowRoom {
         let mut inner_pubs = Vec::with_capacity(quorum.len());
 
         for ((k, dk, ek), mu_k) in raw_nonces.into_iter().zip(inner_lambdas.iter()) {
-            let sigma_k = &self.inner_shares[&k];
+            let sigma_k = self
+                .inner_shares
+                .get(&k)
+                .ok_or_else(|| EscrowError::Nested(format!("missing ZEC inner share {k}")))?;
+            let pub_k = self
+                .inner_public_shares
+                .get(&k)
+                .ok_or_else(|| EscrowError::Nested(format!("missing ZEC inner pub {k}")))?;
             let coeff = outer_lambdas[1].mul(&c2).mul(mu_k);
             let resp = dk.add(&rho_32.mul(&ek)).add(&coeff.mul(sigma_k));
             inner_sig_shares.push(InnerSignatureShare {
                 holder_index: k,
                 response: resp,
             });
-            inner_pubs.push((k, self.inner_public_shares[&k].clone()));
+            inner_pubs.push((k, pub_k.clone()));
         }
 
         let z_nested = aggregate_inner_shares_verified::<PallasP>(
@@ -804,6 +826,12 @@ impl BitcoinNestedEscrowRoom {
         signing_validators: &[usize],
         presented_sighash: &[u8],
     ) -> Result<EscrowSettlementSignature, EscrowError> {
+        if verdict.claim.room_id != self.room_id {
+            return Err(EscrowError::RoomMismatch);
+        }
+        if verdict.claim.chain != CustodyChain::BitcoinTaproot {
+            return Err(EscrowError::ChainMismatch);
+        }
         verify_dispute_verdict(verdict, validators)?;
         if presented_sighash != verdict.claim.payout_sighash.as_slice() {
             return Err(EscrowError::MessageMismatch);
@@ -900,8 +928,14 @@ impl BitcoinNestedEscrowRoom {
             .zip(inner_lambdas.iter())
             .zip(inner_commits.into_iter())
         {
-            let mut sigma_k = self.inner_shares[&k];
-            let mut pub_k = self.inner_public_shares[&k];
+            let mut sigma_k = *self
+                .inner_shares
+                .get(&k)
+                .ok_or_else(|| EscrowError::Nested(format!("missing BTC inner share {k}")))?;
+            let mut pub_k = *self
+                .inner_public_shares
+                .get(&k)
+                .ok_or_else(|| EscrowError::Nested(format!("missing BTC inner pub {k}")))?;
             let mut h_com = com.hiding;
             let mut b_com = com.binding;
             if key_odd {

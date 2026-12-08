@@ -43,6 +43,10 @@ pub enum ProxyError {
     MintingPaused,
     #[error("escrow TVL cap exceeded: requested risk-weighted TVL {requested_cents} cents > max {max_cents} cents backed by 67% staked UM")]
     SecurityBudgetExceeded { requested_cents: u128, max_cents: u128 },
+    #[error("invalid zero or overflowing escrow amount")]
+    InvalidAmount,
+    #[error("duplicate slash rejected for validator #{0} generation {1}")]
+    DuplicateSlash(usize, u64),
 }
 
 /// Cryptoeconomic accountability & dynamic TVL cap tying ZEC/BTC escrow capacity directly to
@@ -113,29 +117,47 @@ impl EscrowSecurityBudget {
         self.slashable_67pct_usd_cents() * 10_000 / ratio
     }
 
-    fn zec_usd_cents(&self, zat: u64) -> u128 {
-        (zat as u128) * (self.zec_price_micro_usdc as u128) / 1_000_000_000_000
+    fn zec_usd_cents_ceil(&self, zat: u64) -> u128 {
+        ((zat as u128) * (self.zec_price_micro_usdc as u128)).div_ceil(1_000_000_000_000)
     }
 
-    fn btc_usd_cents(&self, sat: u64) -> u128 {
-        (sat as u128) * (self.btc_price_micro_usdc as u128) / 1_000_000_000_000
+    fn btc_usd_cents_ceil(&self, sat: u64) -> u128 {
+        ((sat as u128) * (self.btc_price_micro_usdc as u128)).div_ceil(1_000_000_000_000)
     }
 
-    /// Gross USD value of all escrowed pooled pZEC + pBTC + open 2-of-3 rooms (in USD cents).
+    fn risk_weighted_tvl_for(
+        &self,
+        pzec_zat: u64,
+        pbtc_sat: u64,
+        nested_zec_zat: u64,
+        nested_btc_sat: u64,
+    ) -> u128 {
+        let pooled = self
+            .zec_usd_cents_ceil(pzec_zat)
+            .saturating_add(self.btc_usd_cents_ceil(pbtc_sat));
+        let nested = self
+            .zec_usd_cents_ceil(nested_zec_zat)
+            .saturating_add(self.btc_usd_cents_ceil(nested_btc_sat));
+        let nested_weighted = (nested * (self.nested_room_weight_bps as u128)).div_ceil(10_000);
+        pooled.saturating_add(nested_weighted)
+    }
+
+    /// Gross USD value of all escrowed pooled pZEC + pBTC + open 2-of-3 rooms (in USD cents, rounded UP).
     pub fn gross_escrow_tvl_usd_cents(&self) -> u128 {
-        self.zec_usd_cents(self.escrowed_pzec_zat)
-            + self.btc_usd_cents(self.escrowed_pbtc_sat)
-            + self.zec_usd_cents(self.open_nested_zec_zat)
-            + self.btc_usd_cents(self.open_nested_btc_sat)
+        self.zec_usd_cents_ceil(self.escrowed_pzec_zat)
+            .saturating_add(self.btc_usd_cents_ceil(self.escrowed_pbtc_sat))
+            .saturating_add(self.zec_usd_cents_ceil(self.open_nested_zec_zat))
+            .saturating_add(self.btc_usd_cents_ceil(self.open_nested_btc_sat))
     }
 
-    /// Risk-weighted USD TVL (1.0x pooled bridge custody + `nested_room_weight_bps` for 2-of-3 rooms).
+    /// Risk-weighted USD TVL (1.0x pooled bridge custody + `nested_room_weight_bps` for 2-of-3 rooms, rounded UP).
     pub fn risk_weighted_tvl_usd_cents(&self) -> u128 {
-        let pooled =
-            self.zec_usd_cents(self.escrowed_pzec_zat) + self.btc_usd_cents(self.escrowed_pbtc_sat);
-        let nested = self.zec_usd_cents(self.open_nested_zec_zat)
-            + self.btc_usd_cents(self.open_nested_btc_sat);
-        pooled + (nested * (self.nested_room_weight_bps as u128) / 10_000)
+        self.risk_weighted_tvl_for(
+            self.escrowed_pzec_zat,
+            self.escrowed_pbtc_sat,
+            self.open_nested_zec_zat,
+            self.open_nested_btc_sat,
+        )
     }
 
     /// Collateralization ratio of slashable 67% UM over active risk-weighted TVL (`None` when TVL == 0).
@@ -148,17 +170,34 @@ impl EscrowSecurityBudget {
         }
     }
 
-    /// Enforce kill-switch & dynamic staked-UM cap, then advance `MintCapability(seq)` on inbound deposit!
+    /// Enforce kill-switch & dynamic staked-UM cap (evaluated on cumulative post-mint supply,
+    /// rounded UP so dust splitting can NEVER bypass the TVL cap!), then advance `MintCapability(seq)`!
     pub fn check_and_record_mint(&mut self, is_btc: bool, amount: u64) -> Result<u64, ProxyError> {
         if !self.mintable_enabled {
             return Err(ProxyError::MintingPaused);
         }
-        let add_cents = if is_btc {
-            self.btc_usd_cents(amount)
+        if amount == 0 {
+            return Err(ProxyError::InvalidAmount);
+        }
+        let (new_pzec, new_pbtc) = if is_btc {
+            let next = self
+                .escrowed_pbtc_sat
+                .checked_add(amount)
+                .ok_or(ProxyError::InvalidAmount)?;
+            (self.escrowed_pzec_zat, next)
         } else {
-            self.zec_usd_cents(amount)
+            let next = self
+                .escrowed_pzec_zat
+                .checked_add(amount)
+                .ok_or(ProxyError::InvalidAmount)?;
+            (next, self.escrowed_pbtc_sat)
         };
-        let new_tvl = self.risk_weighted_tvl_usd_cents() + add_cents;
+        let new_tvl = self.risk_weighted_tvl_for(
+            new_pzec,
+            new_pbtc,
+            self.open_nested_zec_zat,
+            self.open_nested_btc_sat,
+        );
         let max_tvl = self.max_escrow_tvl_usd_cents();
         if new_tvl > max_tvl {
             return Err(ProxyError::SecurityBudgetExceeded {
@@ -166,13 +205,13 @@ impl EscrowSecurityBudget {
                 max_cents: max_tvl,
             });
         }
+        self.escrowed_pzec_zat = new_pzec;
+        self.escrowed_pbtc_sat = new_pbtc;
         if is_btc {
-            self.escrowed_pbtc_sat = self.escrowed_pbtc_sat.saturating_add(amount);
-            self.pbtc_mint_seq += 1;
+            self.pbtc_mint_seq = self.pbtc_mint_seq.saturating_add(1);
             Ok(self.pbtc_mint_seq)
         } else {
-            self.escrowed_pzec_zat = self.escrowed_pzec_zat.saturating_add(amount);
-            self.pzec_mint_seq += 1;
+            self.pzec_mint_seq = self.pzec_mint_seq.saturating_add(1);
             Ok(self.pzec_mint_seq)
         }
     }
@@ -186,18 +225,33 @@ impl EscrowSecurityBudget {
         }
     }
 
-    /// Check dynamic cap (at 0.5x nested risk weight) and record an open 2-of-3 nested escrow room.
+    /// Check dynamic cap (at 0.5x nested risk weight, rounded UP on cumulative total) and record an open 2-of-3 nested escrow room.
     pub fn check_and_record_room_open(&mut self, is_btc: bool, pot_amount: u64) -> Result<(), ProxyError> {
         if !self.mintable_enabled {
             return Err(ProxyError::MintingPaused);
         }
-        let raw_cents = if is_btc {
-            self.btc_usd_cents(pot_amount)
+        if pot_amount == 0 {
+            return Err(ProxyError::InvalidAmount);
+        }
+        let (new_room_zec, new_room_btc) = if is_btc {
+            let next = self
+                .open_nested_btc_sat
+                .checked_add(pot_amount)
+                .ok_or(ProxyError::InvalidAmount)?;
+            (self.open_nested_zec_zat, next)
         } else {
-            self.zec_usd_cents(pot_amount)
+            let next = self
+                .open_nested_zec_zat
+                .checked_add(pot_amount)
+                .ok_or(ProxyError::InvalidAmount)?;
+            (next, self.open_nested_btc_sat)
         };
-        let weighted_add = raw_cents * (self.nested_room_weight_bps as u128) / 10_000;
-        let new_tvl = self.risk_weighted_tvl_usd_cents() + weighted_add;
+        let new_tvl = self.risk_weighted_tvl_for(
+            self.escrowed_pzec_zat,
+            self.escrowed_pbtc_sat,
+            new_room_zec,
+            new_room_btc,
+        );
         let max_tvl = self.max_escrow_tvl_usd_cents();
         if new_tvl > max_tvl {
             return Err(ProxyError::SecurityBudgetExceeded {
@@ -205,11 +259,8 @@ impl EscrowSecurityBudget {
                 max_cents: max_tvl,
             });
         }
-        if is_btc {
-            self.open_nested_btc_sat = self.open_nested_btc_sat.saturating_add(pot_amount);
-        } else {
-            self.open_nested_zec_zat = self.open_nested_zec_zat.saturating_add(pot_amount);
-        }
+        self.open_nested_zec_zat = new_room_zec;
+        self.open_nested_btc_sat = new_room_btc;
         Ok(())
     }
 
@@ -482,6 +533,18 @@ impl EscrowProxyRegistry {
             .get_mut(&validator_index)
             .ok_or(ProxyError::VaultNotFound(validator_index))?;
 
+        // Prune expired unbonding NFTs and block duplicate slashing of the same (generation, fault)!
+        vault
+            .unbonding_nfts
+            .retain(|u| current_epoch <= u.slashable_until_epoch);
+        if vault
+            .slash_history
+            .iter()
+            .any(|r| r.blamed_generation == blamed_generation && r.fault == fault)
+        {
+            return Err(ProxyError::DuplicateSlash(validator_index, blamed_generation));
+        }
+
         let is_active = vault
             .active_nft
             .as_ref()
@@ -507,6 +570,9 @@ impl EscrowProxyRegistry {
             vault.current_generation += 1;
             vault.active_nft = None;
             vault.pending_announcement = None;
+            vault
+                .unbonding_nfts
+                .retain(|u| u.nft.generation != blamed_generation);
         } else if let Some(active) = vault.active_nft.as_mut() {
             active.proxy_identity.voting_power = stake_after;
         }
@@ -587,16 +653,36 @@ impl EscrowProxyRegistry {
     }
 
     /// Cold-key emergency kill-switch: immediately revoke the active `EscrowOperatorNFT`
-    /// without touching the validator's consensus key or staking state!
-    pub fn revoke_operator_nft(&mut self, validator_index: usize) -> Result<u64, ProxyError> {
+    /// while moving it into the unbonding-slash window (prevents revoke-and-steal!).
+    pub fn revoke_operator_nft_at_epoch(
+        &mut self,
+        validator_index: usize,
+        current_epoch: u64,
+    ) -> Result<u64, ProxyError> {
         let vault = self
             .vaults
             .get_mut(&validator_index)
             .ok_or(ProxyError::VaultNotFound(validator_index))?;
         vault.current_generation += 1;
-        vault.active_nft = None;
+        if let Some(prev) = vault.active_nft.take() {
+            let until = prev.issued_epoch.max(current_epoch).saturating_add(1);
+            vault.unbonding_nfts.push(UnbondingOperatorNft {
+                nft: prev,
+                slashable_until_epoch: until,
+            });
+        }
         vault.pending_announcement = None;
         Ok(vault.current_generation)
+    }
+
+    /// Cold-key emergency kill-switch (convenience wrapper preserving unbonding slash window).
+    pub fn revoke_operator_nft(&mut self, validator_index: usize) -> Result<u64, ProxyError> {
+        let issued = self
+            .vaults
+            .get(&validator_index)
+            .and_then(|v| v.active_nft.as_ref().map(|n| n.issued_epoch))
+            .unwrap_or(0);
+        self.revoke_operator_nft_at_epoch(validator_index, issued)
     }
 
     /// Verify a presented `EscrowOperatorNft` capability for `required_scope` at `current_epoch`.
@@ -689,7 +775,7 @@ impl EscrowProxyRegistry {
                     index: idx,
                     validator_id: [0u8; 16],
                     epoch_root: [0u8; 16],
-                    cached_base_view: 0,
+                    cached_base_view: u64::MAX,
                     cached_subtree_root: [0u8; 16],
                     voting_power: vault.voting_power,
                 });
@@ -698,7 +784,7 @@ impl EscrowProxyRegistry {
                     index: idx,
                     validator_id: [0u8; 16],
                     epoch_root: [0u8; 16],
-                    cached_base_view: 0,
+                    cached_base_view: u64::MAX,
                     cached_subtree_root: [0u8; 16],
                     voting_power: 0,
                 });

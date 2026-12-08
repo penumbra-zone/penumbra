@@ -381,6 +381,15 @@ impl TokenLaunchpad {
 
         // 1. Aggregate all buys in the slot -> sweep tranches once -> split output pro-rata (ZERO sniper edge!)
         let buys: Vec<&BatchOrder> = orders.iter().filter(|o| o.is_buy && o.amount_in > 0).collect();
+        let sells: Vec<&BatchOrder> = orders
+            .iter()
+            .filter(|o| !o.is_buy && o.amount_in > 0)
+            .collect();
+        if buys.is_empty() && sells.is_empty() {
+            return Err(LaunchpadError::InvalidParams(
+                "at least one non-zero buy or sell order required".into(),
+            ));
+        }
         if !buys.is_empty() {
             let mut net_per_buyer = Vec::with_capacity(buys.len());
             let mut total_net_quote: u128 = 0;
@@ -395,7 +404,8 @@ impl TokenLaunchpad {
 
             let mut remaining_quote = total_net_quote;
             let mut total_tokens_out: u128 = 0;
-            for tr in &mut token.tranches {
+            let mut last_swept_idx: Option<usize> = None;
+            for (idx, tr) in token.tranches.iter_mut().enumerate() {
                 if remaining_quote == 0 || tr.token_reserve == 0 {
                     continue;
                 }
@@ -405,10 +415,12 @@ impl TokenLaunchpad {
                 }
                 let take = max_affordable.min(tr.token_reserve as u128) as u64;
                 let cost = (take as u128) * (tr.price_micro_quote as u128);
+                let cost_u64 = cost.min(u64::MAX as u128) as u64;
                 tr.token_reserve -= take;
-                tr.quote_reserve = tr.quote_reserve.saturating_add(cost as u64);
+                tr.quote_reserve = tr.quote_reserve.saturating_add(cost_u64);
                 remaining_quote -= cost;
                 total_tokens_out += take as u128;
+                last_swept_idx = Some(idx);
                 slot_high = slot_high.max(tr.price_micro_quote);
                 slot_low = slot_low.min(tr.price_micro_quote);
             }
@@ -420,17 +432,53 @@ impl TokenLaunchpad {
             slot_high = slot_high.max(uniform_price);
             slot_low = slot_low.min(uniform_price);
 
-            for ((b, &net), &fee) in buys.iter().zip(net_per_buyer.iter()).zip(fees.iter()) {
-                let buyer_tokens = ((net as u128) * total_tokens_out / total_net_quote) as u64;
-                token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(fee);
-                token.volume_quote = token.volume_quote.saturating_add(b.amount_in);
-                slot_volume_quote = slot_volume_quote.saturating_add(b.amount_in);
+            // Distribute pro-rata preserving exact equal-buyer symmetry; return any integer-division
+            // remainder (< buys.len()) to the last swept tranche so circulating_supply == Σ fills!
+            let allocations: Vec<u64> = net_per_buyer
+                .iter()
+                .map(|&net| ((net as u128) * total_tokens_out / total_net_quote) as u64)
+                .collect();
+            let allocated_sum: u128 = allocations.iter().map(|&a| a as u128).sum();
+            let dust = total_tokens_out.saturating_sub(allocated_sum) as u64;
+            if dust > 0 {
+                if let Some(li) = last_swept_idx {
+                    let tr = &mut token.tranches[li];
+                    tr.token_reserve = tr.token_reserve.saturating_add(dust);
+                    let refund = (dust as u128)
+                        .saturating_mul(tr.price_micro_quote as u128)
+                        .min(u64::MAX as u128) as u64;
+                    tr.quote_reserve = tr.quote_reserve.saturating_sub(refund);
+                }
+            }
+
+            let curve_exhausted = token.tranches.iter().all(|t| t.token_reserve == 0);
+            for (((b, &buyer_tokens), &net), &raw_fee) in buys
+                .iter()
+                .zip(allocations.iter())
+                .zip(net_per_buyer.iter())
+                .zip(fees.iter())
+            {
+                // Only scale fee down when the curve actually ran out of liquidity (partial fill)!
+                let filled_ratio_fee = if curve_exhausted && spent_net_quote < total_net_quote {
+                    ((raw_fee as u128) * spent_net_quote / total_net_quote) as u64
+                } else {
+                    raw_fee
+                };
+                let filled_quote = if curve_exhausted && spent_net_quote < total_net_quote {
+                    ((net as u128) * spent_net_quote / total_net_quote) as u64 + filled_ratio_fee
+                } else {
+                    b.amount_in
+                };
+                token.treasury_quote_balance =
+                    token.treasury_quote_balance.saturating_add(filled_ratio_fee);
+                token.volume_quote = token.volume_quote.saturating_add(filled_quote);
+                slot_volume_quote = slot_volume_quote.saturating_add(filled_quote);
                 let rec = BatchFillReceipt {
                     trader: b.trader.clone(),
                     is_buy: true,
                     amount_in: b.amount_in,
                     amount_out: buyer_tokens,
-                    fee_to_treasury: fee,
+                    fee_to_treasury: filled_ratio_fee,
                     uniform_clearing_price_micro: uniform_price,
                     slot_height,
                     timestamp_sec,
@@ -440,17 +488,17 @@ impl TokenLaunchpad {
             }
             token.circulating_supply = token
                 .circulating_supply
-                .saturating_add(total_tokens_out as u64);
+                .saturating_add(allocated_sum as u64);
         }
 
         // 2. Aggregate all sells in the slot -> sweep descending filled tranches -> pro-rata quote payout!
-        let sells: Vec<&BatchOrder> = orders
-            .iter()
-            .filter(|o| !o.is_buy && o.amount_in > 0)
-            .collect();
         if !sells.is_empty() {
+            if token.circulating_supply == 0 {
+                return Err(LaunchpadError::InsufficientLiquidity);
+            }
             let total_tokens_in: u128 = sells.iter().map(|s| s.amount_in as u128).sum();
-            let mut rem_tokens = total_tokens_in;
+            let capped_sell_tokens = total_tokens_in.min(token.circulating_supply as u128);
+            let mut rem_tokens = capped_sell_tokens;
             let mut total_gross_quote: u128 = 0;
 
             for tr in token.tranches.iter_mut().rev() {
@@ -463,14 +511,15 @@ impl TokenLaunchpad {
                 }
                 let give_back = rem_tokens.min(max_refundable_tokens) as u64;
                 let payout = (give_back as u128) * (tr.price_micro_quote as u128);
+                let payout_u64 = payout.min(u64::MAX as u128) as u64;
                 tr.token_reserve = tr.token_reserve.saturating_add(give_back);
-                tr.quote_reserve = tr.quote_reserve.saturating_sub(payout as u64);
+                tr.quote_reserve = tr.quote_reserve.saturating_sub(payout_u64);
                 rem_tokens -= give_back as u128;
                 total_gross_quote += payout;
                 slot_high = slot_high.max(tr.price_micro_quote);
                 slot_low = slot_low.min(tr.price_micro_quote);
             }
-            let sold_tokens = total_tokens_in - rem_tokens;
+            let sold_tokens = capped_sell_tokens - rem_tokens;
             if sold_tokens == 0 {
                 return Err(LaunchpadError::InsufficientLiquidity);
             }
@@ -516,8 +565,10 @@ impl TokenLaunchpad {
             0.0
         };
         token.progress_pct = if token.total_supply > 0 {
-            ((token.circulating_supply + token.burned_supply) as f64 / token.total_supply as f64)
-                * 100.0
+            ((token.circulating_supply.saturating_add(token.burned_supply) as f64
+                / token.total_supply as f64)
+                * 100.0)
+                .clamp(0.0, 100.0)
         } else {
             0.0
         };
@@ -647,6 +698,11 @@ impl TokenLaunchpad {
         voting_power: u64,
         support: bool,
     ) -> Result<TokenProposal, LaunchpadError> {
+        if voting_power == 0 {
+            return Err(LaunchpadError::InvalidParams(
+                "voting_power must be > 0".into(),
+            ));
+        }
         let token = self
             .tokens
             .get_mut(token_id)
@@ -656,6 +712,9 @@ impl TokenLaunchpad {
             .iter_mut()
             .find(|p| p.id == proposal_id)
             .ok_or(LaunchpadError::ProposalNotFound(proposal_id))?;
+        if prop.executed {
+            return Err(LaunchpadError::ProposalNotExecutable(proposal_id));
+        }
         if !prop.spent_vote_nullifiers.insert(vote_nullifier) {
             return Err(LaunchpadError::DoubleVote(proposal_id));
         }
@@ -705,8 +764,20 @@ impl TokenLaunchpad {
                     });
                 }
                 token.treasury_quote_balance -= quote_amount;
-                let burned = (quote_amount / token.spot_price_micro.max(1)).max(1);
+                let max_burnable = token.total_supply.saturating_sub(token.burned_supply);
+                let burned = (quote_amount / token.spot_price_micro.max(1))
+                    .max(1)
+                    .min(max_burnable);
                 token.burned_supply = token.burned_supply.saturating_add(burned);
+                if token.total_supply > 0 {
+                    token.progress_pct = ((token
+                        .circulating_supply
+                        .saturating_add(token.burned_supply)
+                        as f64
+                        / token.total_supply as f64)
+                        * 100.0)
+                        .clamp(0.0, 100.0);
+                }
                 format!(
                     "ActionBurn executed: bought back & permanently burned {burned} {} using {quote_amount} micro-{} from keyless treasury",
                     token.symbol, token.quote_asset

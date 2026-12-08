@@ -9,6 +9,8 @@
 //! 5. Bitcoin exact Taproot P2TR `scriptPubKey` (`5120<32B x-only key>`) and satoshi amount check.
 //! 6. `>= 2f + 1` (`5-of-7`) PQ WOTS+C validator quorum attestation over the verified deposit digest.
 
+use std::time::Duration;
+
 use ligerito_wots::consensus::{verify_notarize_batch, NotarizeVote, VIEWS_PER_SUBTREE};
 use ligerito_wots::Hash16;
 use penumbra_pq_pool::{blake3_hash, Hash32};
@@ -149,22 +151,22 @@ pub fn verify_deposit_quorum(
         return Err(WatcherError::InsufficientQuorum { needed: 1, got: 0 });
     }
     let quorum_power: u128 = (total_power * 2) / 3 + 1;
+    let base_view = (cert.view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
     let mut seen = std::collections::HashSet::new();
     let mut signed_power: u128 = 0;
     for (idx, _) in &cert.signatures {
-        if *idx >= n || !seen.insert(*idx) {
+        if *idx >= n || !seen.insert(*idx) || validators[*idx].cached_base_view != base_view {
             return Err(WatcherError::InvalidQuorumSignature);
         }
         signed_power += validators[*idx].voting_power as u128;
     }
     if signed_power < quorum_power {
         return Err(WatcherError::InsufficientQuorum {
-            needed: quorum_power as u64,
-            got: signed_power as u64,
+            needed: quorum_power.min(u64::MAX as u128) as u64,
+            got: signed_power.min(u64::MAX as u128) as u64,
         });
     }
     let digest = cert.attestation.digest();
-    let base_view = (cert.view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
     let items: Vec<(&Hash16, &NotarizeVote, &Hash16)> = cert
         .signatures
         .iter()
@@ -213,6 +215,60 @@ async fn json_rpc(
         .ok_or_else(|| WatcherError::RpcError(format!("{method}: missing result")))
 }
 
+fn build_watcher_http_client() -> Result<reqwest::Client, WatcherError> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| WatcherError::Transport(format!("http client: {e}")))
+}
+
+/// Exact decimal BTC JSON value -> satoshis conversion (zero IEEE-754 float rounding error;
+/// rejects negative, NaN, infinite, or > 21M BTC values!).
+pub fn parse_btc_value_to_sats(val: &Value) -> Option<u64> {
+    let raw = match val {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.trim().to_string(),
+        _ => return None,
+    };
+    if raw.is_empty() || raw.starts_with('-') {
+        return None;
+    }
+    // Handle scientific notation safely if bitcoind ever emits e.g. 1e-8
+    if raw.contains('e') || raw.contains('E') {
+        let f: f64 = raw.parse().ok()?;
+        if !f.is_finite() || f < 0.0 || f > 21_000_000.0 {
+            return None;
+        }
+        return Some((f * 100_000_000.0).round() as u64);
+    }
+    let mut parts = raw.split('.');
+    let whole_str = parts.next()?;
+    let frac_str = parts.next().unwrap_or("");
+    if parts.next().is_some() || frac_str.len() > 8 {
+        return None;
+    }
+    let whole: u64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str.parse().ok()?
+    };
+    if whole > 21_000_000 {
+        return None;
+    }
+    let mut frac_sats: u64 = 0;
+    if !frac_str.is_empty() {
+        let mut padded = frac_str.to_string();
+        while padded.len() < 8 {
+            padded.push('0');
+        }
+        frac_sats = padded.parse().ok()?;
+    }
+    whole
+        .checked_mul(100_000_000)?
+        .checked_add(frac_sats)
+        .filter(|&s| s <= 2_100_000_000_000_000)
+}
+
 /// Fail-closed Zcash deposit verification against a validator's own local `zebrad` RPC.
 pub async fn verify_zcash_deposit(
     rpc_url: &str,
@@ -222,10 +278,23 @@ pub async fn verify_zcash_deposit(
     expected_amount_zat: u64,
     recipient_pq_addr: &str,
 ) -> Result<DepositAttestation, WatcherError> {
-    let client = reqwest::Client::new();
+    if expected_amount_zat == 0 || txid.trim().is_empty() {
+        return Err(WatcherError::OutputMismatch {
+            expected: expected_amount_zat.max(1),
+            got: 0,
+        });
+    }
+    let client = build_watcher_http_client()?;
 
-    // 1. Check network & consensus branch ID
+    // 1. Check network, IBD state & consensus branch ID
     let info = json_rpc(&client, rpc_url, basic_auth, "getblockchaininfo", json!([])).await?;
+    if info
+        .get("initialblockdownload")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err(WatcherError::NodeInIbd);
+    }
     let chain = info
         .get("chain")
         .and_then(|v| v.as_str())
@@ -339,7 +408,13 @@ pub async fn verify_bitcoin_deposit(
     expected_amount_sats: u64,
     recipient_pq_addr: &str,
 ) -> Result<DepositAttestation, WatcherError> {
-    let client = reqwest::Client::new();
+    if expected_amount_sats == 0 || txid.trim().is_empty() {
+        return Err(WatcherError::OutputMismatch {
+            expected: expected_amount_sats.max(1),
+            got: 0,
+        });
+    }
+    let client = build_watcher_http_client()?;
 
     // 1. Verify mainnet & not in IBD
     let info = json_rpc(&client, rpc_url, basic_auth, "getblockchaininfo", json!([])).await?;
@@ -427,8 +502,9 @@ pub async fn verify_bitcoin_deposit(
                 .unwrap_or_default()
                 .to_lowercase();
             if spk == expected_spk {
-                let btc = vout.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                paid_sats = paid_sats.saturating_add((btc * 100_000_000.0).round() as u64);
+                if let Some(sats) = vout.get("value").and_then(parse_btc_value_to_sats) {
+                    paid_sats = paid_sats.saturating_add(sats);
+                }
             }
         }
     }

@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{blake3_hash, AssetId, Hash32, Nullifier};
-use crate::tree::{BatchSwapOutputAccumulator, BatchSwapOutputData, PqStateTree, TachyonNullifierAccumulator};
+use crate::tree::{
+    BatchSwapOutputAccumulator, BatchSwapOutputData, PqStateTree, TachyonNullifierAccumulator,
+    MAX_TREE_LEAVES,
+};
 use crate::tx::{verify_tx_independent, ExternalValueFlow, PqPoolError, PqTransaction, TxVerifyMetrics};
 
 /// Finalized withdrawal instruction queued for the validator set's `pd custody-signer` FROST session.
@@ -52,6 +55,9 @@ pub struct PqShieldedPool {
     pub turnstile_caps: BTreeMap<AssetId, u64>,
     pub turnstile_migrated: BTreeMap<AssetId, u64>,
     pub penumbra1_spent_nfs: HashSet<Hash32>,
+    /// Replay-protection set for inbound FROST custody deposits `(chain_tag, source_txid)`.
+    #[serde(default)]
+    pub frost_received_deposits: HashSet<(String, Hash32)>,
     pub pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
     /// Replay-protection set for inbound IBC v2 EVM deposits `(evm_chain_id, packet_seq)`.
     pub ibcv2_received_packets: HashSet<(u64, u64)>,
@@ -79,6 +85,7 @@ impl PqShieldedPool {
             turnstile_caps: BTreeMap::new(),
             turnstile_migrated: BTreeMap::new(),
             penumbra1_spent_nfs: HashSet::new(),
+            frost_received_deposits: HashSet::new(),
             pending_frost_withdrawals: Vec::new(),
             ibcv2_received_packets: HashSet::new(),
             pending_ibcv2_packets: Vec::new(),
@@ -92,11 +99,33 @@ impl PqShieldedPool {
 
     /// Verify and apply a `penumbra-2` transaction atomically.
     pub fn apply_tx(&mut self, tx: &PqTransaction) -> Result<TxVerifyMetrics, PqPoolError> {
+        // Enforce Tachyon active-epoch binding so spends from pruned epochs can NEVER replay!
+        if tx.body.epoch != self.nullifiers.current_epoch {
+            return Err(PqPoolError::InvalidEpoch {
+                expected: self.nullifiers.current_epoch,
+                got: tx.body.epoch,
+            });
+        }
+        // Guard state commitment tree capacity before mutating anything.
+        if self
+            .state_tree
+            .len()
+            .saturating_add(tx.body.output_commitments.len() as u64)
+            > MAX_TREE_LEAVES
+        {
+            return Err(PqPoolError::TreeFull);
+        }
+
         let metrics = verify_tx_independent(tx, &self.valid_anchors, |nf| {
             self.nullifiers.contains_active(nf)
         })?;
 
-        // Enforce PoolMigrate turnstile caps & replay protection on penumbra-1 & IBC v2 EVM deposits
+        // Atomic pre-commit validation across ALL flows (blocks cross-tx AND within-tx replay/cap bypass!)
+        let mut seen_p1_nfs: HashSet<Hash32> = HashSet::new();
+        let mut seen_frost_deposits: HashSet<(String, Hash32)> = HashSet::new();
+        let mut seen_ibcv2_packets: HashSet<(u64, u64)> = HashSet::new();
+        let mut batch_migrated: BTreeMap<AssetId, u128> = BTreeMap::new();
+
         for flow in &tx.body.external_flows {
             match flow {
                 ExternalValueFlow::PoolMigrateIn {
@@ -104,14 +133,30 @@ impl PqShieldedPool {
                     amount,
                     penumbra1_nullifier,
                 } => {
-                    if self.penumbra1_spent_nfs.contains(penumbra1_nullifier) {
+                    if self.penumbra1_spent_nfs.contains(penumbra1_nullifier)
+                        || !seen_p1_nfs.insert(*penumbra1_nullifier)
+                    {
                         return Err(PqPoolError::NullifierAlreadySpent);
                     }
+                    let acc = batch_migrated.entry(*asset_id).or_default();
+                    *acc = acc.saturating_add(*amount as u128);
                     if let Some(&cap) = self.turnstile_caps.get(asset_id) {
-                        let cur = self.turnstile_migrated.get(asset_id).copied().unwrap_or(0);
-                        if cur.saturating_add(*amount) > cap {
+                        let cur = self.turnstile_migrated.get(asset_id).copied().unwrap_or(0) as u128;
+                        if cur.saturating_add(*acc) > cap as u128 {
                             return Err(PqPoolError::TurnstileCapExceeded);
                         }
+                    }
+                }
+                ExternalValueFlow::FrostBridgeMint {
+                    chain_tag,
+                    source_txid,
+                    ..
+                } => {
+                    let key = (chain_tag.clone(), *source_txid);
+                    if self.frost_received_deposits.contains(&key)
+                        || !seen_frost_deposits.insert(key)
+                    {
+                        return Err(PqPoolError::DuplicateBridgeDeposit);
                     }
                 }
                 ExternalValueFlow::IbcV2EvmMint {
@@ -119,7 +164,10 @@ impl PqShieldedPool {
                     packet_seq,
                     ..
                 } => {
-                    if self.ibcv2_received_packets.contains(&(*evm_chain_id, *packet_seq)) {
+                    let key = (*evm_chain_id, *packet_seq);
+                    if self.ibcv2_received_packets.contains(&key)
+                        || !seen_ibcv2_packets.insert(key)
+                    {
                         return Err(PqPoolError::NullifierAlreadySpent);
                     }
                 }
@@ -127,13 +175,13 @@ impl PqShieldedPool {
             }
         }
 
-        // Commit nullifiers, notes, turnstile accounting, and FROST bridge withdrawals
+        // Commit nullifiers, notes, turnstile accounting, and FROST/IBC bridge records
         let effect_hash = tx.body.effect_hash();
         for &nf in &tx.body.nullifiers {
             self.nullifiers.insert(nf);
         }
         for &cm in &tx.body.output_commitments {
-            self.state_tree.insert(cm);
+            let _ = self.state_tree.try_insert(cm);
         }
         for flow in &tx.body.external_flows {
             match flow {
@@ -143,7 +191,16 @@ impl PqShieldedPool {
                     penumbra1_nullifier,
                 } => {
                     self.penumbra1_spent_nfs.insert(*penumbra1_nullifier);
-                    *self.turnstile_migrated.entry(*asset_id).or_default() += *amount;
+                    let entry = self.turnstile_migrated.entry(*asset_id).or_default();
+                    *entry = entry.saturating_add(*amount);
+                }
+                ExternalValueFlow::FrostBridgeMint {
+                    chain_tag,
+                    source_txid,
+                    ..
+                } => {
+                    self.frost_received_deposits
+                        .insert((chain_tag.clone(), *source_txid));
                 }
                 ExternalValueFlow::FrostBridgeBurn {
                     chain_tag,
@@ -174,7 +231,7 @@ impl PqShieldedPool {
                     recipient_evm_addr,
                 } => {
                     let sequence = self.next_ibcv2_sequence;
-                    self.next_ibcv2_sequence += 1;
+                    self.next_ibcv2_sequence = self.next_ibcv2_sequence.saturating_add(1);
                     self.pending_ibcv2_packets.push(PendingIbcV2Packet {
                         sequence,
                         evm_chain_id: *evm_chain_id,

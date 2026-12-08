@@ -118,6 +118,9 @@ pub fn pq_prove_migrate(
     epoch: u64,
     qrom: bool,
 ) -> Result<String, JsValue> {
+    if amount == 0 {
+        return Err(err_js("migration amount must be > 0"));
+    }
     let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
     let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
     let sk = PqSpendKey::from_seed(seed);
@@ -164,6 +167,9 @@ pub fn pq_prove_frost_mint(
     epoch: u64,
     qrom: bool,
 ) -> Result<String, JsValue> {
+    if amount == 0 {
+        return Err(err_js("mint amount must be > 0"));
+    }
     let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
     let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
     let sk = PqSpendKey::from_seed(seed);
@@ -222,7 +228,12 @@ pub fn pq_prove_send(
     let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let recipient = decode_address(to_addr)?;
 
-    let total_needed = amount.saturating_add(fee);
+    if amount == 0 {
+        return Err(err_js("send amount must be > 0"));
+    }
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
     if spend_note.amount < total_needed {
         return Err(err_js(format!(
             "insufficient note balance: have {}, need {}",
@@ -300,7 +311,12 @@ pub fn pq_prove_swap(
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
     let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
-    let total_needed = amount.saturating_add(fee);
+    if amount == 0 {
+        return Err(err_js("swap amount must be > 0"));
+    }
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
     if spend_note.amount < total_needed {
         return Err(err_js(format!(
             "insufficient note balance for swap: have {}, need {}",
@@ -384,7 +400,12 @@ pub fn pq_prove_withdraw(
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
     let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
-    let total_needed = amount.saturating_add(fee);
+    if amount == 0 {
+        return Err(err_js("withdrawal amount must be > 0"));
+    }
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
     if spend_note.amount < total_needed {
         return Err(err_js(format!(
             "insufficient note balance for withdraw: have {}, need {}",

@@ -138,7 +138,11 @@ fn bag_mmr_peaks(leaf_count: u64, peaks_asc: &[(u8, Hash32)]) -> Hash32 {
     blake3_hash(b"penumbra2-qmdb-mmr-bag-v1", &bag)
 }
 
-/// Compact BLAKE3 MMR inclusion proof replacing legacy ICS-23 JMT proofs for IBC v2 EVM light clients.
+/// Compact BLAKE3 MMR + active-bitmap inclusion proof replacing legacy ICS-23 JMT proofs for IBC v2 EVM light clients.
+///
+/// Proves BOTH:
+/// 1. `QmdbOp::Put { key, value }` is committed at `location` in the BLAKE3 MMR, AND
+/// 2. bit `location` is currently `1` (live/not deleted or overwritten!) inside `ActiveBitmap`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QmdbInclusionProof {
     pub location: u64,
@@ -148,6 +152,37 @@ pub struct QmdbInclusionProof {
     /// All non-empty MMR peaks in ascending height order (`<= 64` entries).
     pub peaks_asc: Vec<(u8, Hash32)>,
     pub bitmap_root: Hash32,
+    /// Exact 64-bit active-bitmap word containing bit `location % 64` (proves key is still LIVE!).
+    pub bitmap_word: u64,
+    pub bitmap_word_count: u64,
+    pub bitmap_active_count: u64,
+    pub bitmap_siblings: Vec<Hash32>,
+}
+
+fn bitmap_leaf_hash(word_idx: u64, word: u64) -> Hash32 {
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&word_idx.to_le_bytes());
+    buf[8..16].copy_from_slice(&word.to_le_bytes());
+    blake3_hash(b"penumbra2-qmdb-bm-leaf-v1", &buf)
+}
+
+fn bitmap_node_hash(left: &Hash32, right: &Hash32) -> Hash32 {
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(left);
+    buf[32..].copy_from_slice(right);
+    blake3_hash(b"penumbra2-qmdb-bm-node-v1", &buf)
+}
+
+fn bitmap_empty_leaf() -> Hash32 {
+    blake3_hash(b"penumbra2-qmdb-bm-empty-v1", &[])
+}
+
+fn bitmap_root_from_merkle(active_count: u64, word_count: u64, tree_root: &Hash32) -> Hash32 {
+    let mut buf = [0u8; 48];
+    buf[..8].copy_from_slice(&active_count.to_le_bytes());
+    buf[8..16].copy_from_slice(&word_count.to_le_bytes());
+    buf[16..48].copy_from_slice(tree_root);
+    blake3_hash(b"penumbra2-qmdb-bitmap-v2", &buf)
 }
 
 /// Standalone zero-trust verifier for a `QmdbInclusionProof` against an authenticated `qmdb_root`.
@@ -160,7 +195,34 @@ pub fn verify_qmdb_inclusion(
     if proof.location >= proof.leaf_count || proof.siblings.len() != proof.peak_height as usize {
         return false;
     }
-    // Check peaks_asc strictly ascending & their sizes sum to leaf_count.
+    // 1. Verify active-bitmap membership: bit `location` MUST be 1 (kills stale/deleted key forgery!)
+    let word_idx = proof.location / 64;
+    let bit_idx = (proof.location % 64) as u32;
+    if word_idx >= proof.bitmap_word_count || ((proof.bitmap_word >> bit_idx) & 1) == 0 {
+        return false;
+    }
+    let padded_words = (proof.bitmap_word_count as usize).next_power_of_two();
+    let expected_bm_depth = padded_words.trailing_zeros() as usize;
+    if proof.bitmap_siblings.len() != expected_bm_depth {
+        return false;
+    }
+    let mut bm_cur = bitmap_leaf_hash(word_idx, proof.bitmap_word);
+    let mut bm_idx = word_idx;
+    for sib in &proof.bitmap_siblings {
+        bm_cur = if bm_idx & 1 == 0 {
+            bitmap_node_hash(&bm_cur, sib)
+        } else {
+            bitmap_node_hash(sib, &bm_cur)
+        };
+        bm_idx >>= 1;
+    }
+    if bitmap_root_from_merkle(proof.bitmap_active_count, proof.bitmap_word_count, &bm_cur)
+        != proof.bitmap_root
+    {
+        return false;
+    }
+
+    // 2. Check peaks_asc strictly ascending & their sizes sum to leaf_count.
     let mut prev_h: Option<u8> = None;
     let mut total_leaves = 0u64;
     for &(h, _) in &proof.peaks_asc {
@@ -179,7 +241,7 @@ pub fn verify_qmdb_inclusion(
         return false;
     }
 
-    // Verify `location` actually lies in the mountain of height `peak_height`.
+    // 3. Verify `location` actually lies in the mountain of height `peak_height`.
     let mut peaks_desc = proof.peaks_asc.clone();
     peaks_desc.sort_by(|a, b| b.0.cmp(&a.0));
     let mut start = 0u64;
@@ -198,7 +260,7 @@ pub fn verify_qmdb_inclusion(
         return false;
     };
 
-    // Fold leaf hash up to the mountain peak.
+    // 4. Fold leaf hash up to the mountain peak.
     let Ok(mut cur) = (QmdbOp::Put {
         key: key.to_vec(),
         value: value.to_vec(),
@@ -219,7 +281,7 @@ pub fn verify_qmdb_inclusion(
         return false;
     }
 
-    // Verify full QMDB root (`mmr_root || bitmap_root || leaf_count`).
+    // 5. Verify full QMDB root (`mmr_root || bitmap_root || leaf_count`).
     let mmr_root = bag_mmr_peaks(proof.leaf_count, &proof.peaks_asc);
     let mut buf = Vec::with_capacity(72);
     buf.extend_from_slice(&mmr_root);
@@ -261,13 +323,55 @@ impl ActiveBitmap {
         }
     }
 
-    fn root(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(8 + self.words.len() * 8);
-        buf.extend_from_slice(&self.active_count.to_le_bytes());
-        for w in &self.words {
-            buf.extend_from_slice(&w.to_le_bytes());
+    fn build_layers(&self) -> Vec<Vec<Hash32>> {
+        if self.words.is_empty() {
+            return vec![vec![bitmap_empty_leaf()]];
         }
-        blake3_hash(b"penumbra2-qmdb-bitmap-v1", &buf)
+        let padded = self.words.len().next_power_of_two();
+        let mut base = Vec::with_capacity(padded);
+        for (i, &w) in self.words.iter().enumerate() {
+            base.push(bitmap_leaf_hash(i as u64, w));
+        }
+        base.resize(padded, bitmap_empty_leaf());
+        let mut layers = vec![base];
+        while let Some(prev) = layers.last() {
+            if prev.len() <= 1 {
+                break;
+            }
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for pair in prev.chunks_exact(2) {
+                next.push(bitmap_node_hash(&pair[0], &pair[1]));
+            }
+            layers.push(next);
+        }
+        layers
+    }
+
+    fn root(&self) -> Hash32 {
+        let layers = self.build_layers();
+        let tree_root = layers
+            .last()
+            .and_then(|l| l.first())
+            .copied()
+            .unwrap_or_else(bitmap_empty_leaf);
+        bitmap_root_from_merkle(self.active_count, self.words.len() as u64, &tree_root)
+    }
+
+    fn prove_active_bit(&self, loc: u64) -> Option<(u64, u64, u64, Vec<Hash32>)> {
+        let w = (loc / 64) as usize;
+        let b = (loc % 64) as u32;
+        let word = *self.words.get(w)?;
+        if ((word >> b) & 1) == 0 {
+            return None;
+        }
+        let layers = self.build_layers();
+        let mut siblings = Vec::with_capacity(layers.len().saturating_sub(1));
+        let mut idx = w;
+        for layer in &layers[..layers.len().saturating_sub(1)] {
+            siblings.push(*layer.get(idx ^ 1)?);
+            idx >>= 1;
+        }
+        Some((word, self.words.len() as u64, self.active_count, siblings))
     }
 }
 
@@ -380,7 +484,9 @@ impl QmdbStore {
         let payload =
             postcard::to_allocvec(&op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
         let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
-        let len = (payload.len() as u32).to_le_bytes();
+        let len = u32::try_from(payload.len())
+            .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?
+            .to_le_bytes();
         self.log_file.write_all(&len)?;
         self.log_file.write_all(&checksum)?;
         self.log_file.write_all(&payload)?;
@@ -412,10 +518,12 @@ impl QmdbStore {
         self.index.get(key).map(|(_, v)| v.as_slice())
     }
 
-    /// Generate a compact BLAKE3 MMR inclusion proof for an active key (for IBC v2 EVM light clients).
+    /// Generate a compact BLAKE3 MMR + active-bitmap inclusion proof for an active key (for IBC v2 EVM light clients).
     pub fn prove_inclusion(&self, key: &[u8]) -> Option<QmdbInclusionProof> {
         let &(loc, _) = self.index.get(key)?;
         let (peak_height, siblings, peaks_asc) = self.mmr.prove_leaf(loc)?;
+        let (bitmap_word, bitmap_word_count, bitmap_active_count, bitmap_siblings) =
+            self.bitmap.prove_active_bit(loc)?;
         Some(QmdbInclusionProof {
             location: loc,
             leaf_count: self.next_loc,
@@ -423,6 +531,10 @@ impl QmdbStore {
             siblings,
             peaks_asc,
             bitmap_root: self.bitmap.root(),
+            bitmap_word,
+            bitmap_word_count,
+            bitmap_active_count,
+            bitmap_siblings,
         })
     }
 

@@ -10,6 +10,9 @@ use crate::keys::{blake3_hash, AssetId, Hash32, NoteCommitment, Nullifier};
 /// Fixed depth of the `penumbra-2` state commitment tree (2^24 = 16.7M notes per tree).
 pub const TREE_DEPTH: usize = 24;
 
+/// Maximum leaf capacity of `PqStateTree` (`2^TREE_DEPTH`).
+pub const MAX_TREE_LEAVES: u64 = 1u64 << TREE_DEPTH;
+
 #[inline]
 fn hash_pair(left: &Hash32, right: &Hash32) -> Hash32 {
     let mut buf = [0u8; 64];
@@ -36,7 +39,7 @@ pub struct MerklePath {
 
 impl MerklePath {
     pub fn verify(&self, leaf: &Hash32, expected_root: &Hash32) -> bool {
-        if self.siblings.len() != TREE_DEPTH {
+        if self.siblings.len() != TREE_DEPTH || self.position >= MAX_TREE_LEAVES {
             return false;
         }
         let mut cur = *leaf;
@@ -92,8 +95,11 @@ impl PqStateTree {
             .unwrap_or(self.zeros[TREE_DEPTH])
     }
 
-    pub fn insert(&mut self, cm: NoteCommitment) -> u64 {
+    pub fn try_insert(&mut self, cm: NoteCommitment) -> Option<u64> {
         let pos = self.leaves.len() as u64;
+        if pos >= MAX_TREE_LEAVES {
+            return None;
+        }
         self.leaves.push(cm);
         let mut idx = pos;
         let mut cur = cm;
@@ -112,7 +118,11 @@ impl PqStateTree {
             idx >>= 1;
             self.nodes[lvl + 1].insert(idx, cur);
         }
-        pos
+        Some(pos)
+    }
+
+    pub fn insert(&mut self, cm: NoteCommitment) -> u64 {
+        self.try_insert(cm).expect("PqStateTree capacity (2^24) exceeded")
     }
 
     pub fn witness(&self, pos: u64) -> Option<MerklePath> {
@@ -252,6 +262,11 @@ impl BatchSwapOutputAccumulator {
     }
 }
 
+/// Compute a second-preimage-resistant Merkle root over `items`.
+///
+/// Unlike Bitcoin's CVE-2012-2459 odd-leaf duplication (where `[A, B, C]` and `[A, B, C, C]`
+/// collide), an odd trailing node is promoted directly to the next level and the exact item
+/// count is committed into the final domain-separated root.
 pub fn merkle_root_slice(items: &[Hash32], empty_domain: &[u8]) -> Hash32 {
     if items.is_empty() {
         return blake3_hash(empty_domain, &[]);
@@ -260,11 +275,16 @@ pub fn merkle_root_slice(items: &[Hash32], empty_domain: &[u8]) -> Hash32 {
     while layer.len() > 1 {
         let mut next = Vec::with_capacity(layer.len().div_ceil(2));
         for pair in layer.chunks(2) {
-            let left = &pair[0];
-            let right = if pair.len() == 2 { &pair[1] } else { &pair[0] };
-            next.push(hash_pair(left, right));
+            if pair.len() == 2 {
+                next.push(hash_pair(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
         }
         layer = next;
     }
-    layer[0]
+    let mut final_buf = [0u8; 40];
+    final_buf[..8].copy_from_slice(&(items.len() as u64).to_le_bytes());
+    final_buf[8..40].copy_from_slice(&layer[0]);
+    blake3_hash(b"penumbra2-merkle-root-v2", &final_buf)
 }

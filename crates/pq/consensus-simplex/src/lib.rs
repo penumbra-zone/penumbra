@@ -46,6 +46,7 @@ pub use watcher::{
     verify_zcash_deposit, BitcoinChainSpec, DepositAttestation, DepositQuorumCert, WatcherError,
     ZcashChainSpec,
 };
+pub use ligerito_wots::consensus::NotarizeVote;
 pub use simplex::{
     detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
     ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,
@@ -60,8 +61,8 @@ pub use zoda::{
 mod tests {
     use super::*;
     use penumbra_pq_pool::{
-        asset_id_from_denom, ExternalValueFlow, PqNote, PqShieldedPool, PqSpendKey, PqSwapBody,
-        PqTransactionPlan, PqTxProver, SpendPlan,
+        asset_id_from_denom, blake3_hash, ExternalValueFlow, PqNote, PqShieldedPool, PqSpendKey,
+        PqSwapBody, PqTransactionPlan, PqTxProver, SpendPlan,
     };
 
     #[test]
@@ -388,5 +389,267 @@ mod tests {
         tampered[0] ^= 1;
         assert!(!verify_qmdb_inclusion(&qmdb_root, &pkt.qmdb_key(), &tampered, &proof));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_adversarial_consensus_zoda_qmdb_custody_escrow_proxy_launchpad_registry() {
+        // 1. Simplex BFT: single Byzantine validator vote-stuffing (5 copies of validator 0) & OOB index MUST fail!
+        let mut nodes: Vec<SimplexValidatorNode> = (0..7usize)
+            .map(|i| SimplexValidatorNode::new(i, [0x40u8 + i as u8; 32], 0, 2))
+            .collect();
+        let ids: Vec<ValidatorIdentity> = nodes.iter().map(|n| n.public_identity()).collect();
+        let da = encode_block_da(b"adversarial-block-da", ZodaConfig::validators_7()).unwrap();
+        let hdr = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: [1u8; 32],
+            zoda_root: da.zoda_root,
+            da_payload_bytes: 20,
+            tx_count: 1,
+        };
+        let n0 = nodes[0].verify_da_and_notarize(&hdr, &da.shards[0]).unwrap();
+        let (f0, _) = nodes[0].sign_finalize_fast(&hdr);
+        let stuffed_cert = SimplexFinalityCert {
+            header: hdr.clone(),
+            notarizations: vec![(0, n0); 5],
+            finalizations: vec![(0, f0); 5],
+            notarize_verify_ms: 0.0,
+            finalize_verify_ms: 0.0,
+        };
+        assert!(
+            matches!(
+                verify_finality_cert(&stuffed_cert, &ids),
+                Err(ConsensusError::InvalidNotarizationQuorum)
+            ),
+            "vote stuffing by a single validator MUST be rejected"
+        );
+        let oob_cert = SimplexFinalityCert {
+            header: hdr,
+            notarizations: vec![(99, n0)],
+            finalizations: vec![(99, f0)],
+            notarize_verify_ms: 0.0,
+            finalize_verify_ms: 0.0,
+        };
+        assert!(
+            verify_finality_cert(&oob_cert, &ids).is_err(),
+            "out-of-bounds validator index MUST fail cleanly without panicking"
+        );
+
+        // 2. ZODA poisoning resilience: forged shard at index 0 MUST NOT prevent reconstruction from k valid shards!
+        let mut poisoned_shard = da.shards[0].clone();
+        poisoned_shard.k = 999;
+        poisoned_shard.words.clear();
+        let mixed = vec![
+            poisoned_shard,
+            da.shards[1].clone(),
+            da.shards[3].clone(),
+            da.shards[5].clone(),
+        ];
+        let recovered = reconstruct_and_verify(&da.zoda_root, &mixed)
+            .expect("valid k shards after a poisoned shard at index 0 MUST still reconstruct");
+        assert_eq!(recovered, b"adversarial-block-da");
+
+        // 3. QMDB stale/deleted-key MMR inclusion forgery MUST fail closed (active bitmap verification)!
+        let tmp = std::env::temp_dir().join(format!(
+            "penumbra2-qmdb-adv-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        {
+            let mut db = QmdbStore::open(&tmp).unwrap();
+            db.put(b"k1".to_vec(), b"old_val".to_vec()).unwrap();
+            let root_v1 = db.commit().unwrap();
+            let old_proof = db.prove_inclusion(b"k1").unwrap();
+            assert!(verify_qmdb_inclusion(&root_v1, b"k1", b"old_val", &old_proof));
+
+            // Delete k1 -> new QMDB root clears bit 0 in ActiveBitmap!
+            db.delete(b"k1".to_vec()).unwrap();
+            let root_v2 = db.commit().unwrap();
+            assert!(db.prove_inclusion(b"k1").is_none());
+            // Replaying old proof against root_v2 MUST fail!
+            assert!(!verify_qmdb_inclusion(&root_v2, b"k1", b"old_val", &old_proof));
+            // Even updating peaks/leaf_count/bitmap_root to root_v2 with old bitmap_word MUST fail!
+            let mut forged = old_proof.clone();
+            forged.leaf_count = db.total_ops();
+            assert!(!verify_qmdb_inclusion(&root_v2, b"k1", b"old_val", &forged));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 4. FROST Custody: duplicate signer indices & unknown share indices MUST fail cleanly without panic!
+        let zec_comm = ZcashFrostCommittee::run_dkg(0, 5, 7).unwrap();
+        assert!(matches!(
+            zec_comm.sign_withdrawal(&[1, 1, 1, 1, 1], b"dup-signers"),
+            Err(CustodyError::InsufficientSigners { needed: 5, got: 1 })
+        ));
+        assert!(matches!(
+            zec_comm.sign_withdrawal(&[1, 2, 3, 4, 999], b"unknown-share"),
+            Err(CustodyError::InvalidAllocation(_))
+        ));
+
+        // 5. Nested Escrow: cross-room AND cross-chain DisputeVerdictCert replay MUST fail closed!
+        let alloc = StakeWeightedAllocation::equal_weight(7, 5).unwrap();
+        let room_a = blake3_hash(b"room", b"A");
+        let room_b = blake3_hash(b"room", b"B");
+        let zec_room_a = ZcashNestedEscrowRoom::open(room_a, alloc.clone()).unwrap();
+        let zec_room_b = ZcashNestedEscrowRoom::open(room_b, alloc.clone()).unwrap();
+        let btc_room_a = BitcoinNestedEscrowRoom::open(room_a, alloc).unwrap();
+        let sighash = b"escrow-payout-sighash-32bytes!!!".to_vec();
+        let claim_a = DisputeClaim {
+            room_id: room_a,
+            chain: CustodyChain::ZcashOrchard,
+            winner_seat: SEAT_ALICE,
+            pot_amount: 1_000_000,
+            escrow_fee_bps: 100,
+            transcript_hash: [0x11u8; 32],
+            payout_sighash: sighash.clone(),
+        };
+        let d_a = claim_a.verdict_digest();
+        let sigs_a: Vec<(usize, ligerito_wots::consensus::NotarizeVote)> = (0..5)
+            .map(|i| {
+                let st = nodes[i].epoch_tree.derive_subtree_for_view([0x40u8 + i as u8; 32], 0);
+                (i, st.sign_notarize(0, &d_a))
+            })
+            .collect();
+        let verdict_a = DisputeVerdictCert {
+            claim: claim_a,
+            view: 0,
+            signatures: sigs_a,
+        };
+        // Replaying Room A's ZEC verdict on Room B MUST fail with RoomMismatch!
+        assert!(matches!(
+            zec_room_b.settle_dispute(&verdict_a, &ids, &[1, 2, 3, 4, 5], &sighash),
+            Err(EscrowError::RoomMismatch)
+        ));
+        // Replaying Room A's ZEC verdict on Room A's BTC room MUST fail with ChainMismatch!
+        assert!(matches!(
+            btc_room_a.settle_dispute(&verdict_a, &ids, &[1, 2, 3, 4, 5], &sighash),
+            Err(EscrowError::ChainMismatch)
+        ));
+        // Legitimate Room A ZEC settlement succeeds!
+        assert!(zec_room_a
+            .settle_dispute(&verdict_a, &ids, &[1, 2, 3, 4, 5], &sighash)
+            .is_ok());
+
+        // 6. Proxy Security Budget: dust-splitting sub-cent ZEC deposits MUST NOT bypass TVL cap!
+        // Set tight cap: 10 bonded UM @ $0.45 = $4.50 -> 67% = $3.00 -> @1.5x = $2.00 max TVL (200 cents)
+        let mut budget = EscrowSecurityBudget::default_devnet(10);
+        assert_eq!(budget.max_escrow_tvl_usd_cents(), 200);
+        // Each 20,000 zat deposit is ~$0.0084 (< $0.01). Previously truncated to 0 cents forever!
+        let mut accepted = 0u32;
+        for _ in 0..300 {
+            if budget.check_and_record_mint(false, 20_000).is_ok() {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(
+            accepted < 250,
+            "sub-cent dust deposits MUST be capped by cumulative ceil TVL (accepted {accepted})"
+        );
+
+        // 7. Proxy: revoke-and-steal AND double-slashing MUST both fail closed!
+        let mut preg = EscrowProxyRegistry::new();
+        preg.register_validator_vault(0, [0xAAu8; 16], 100);
+        preg.mint_operator_nft(
+            0,
+            EscrowProxyScope::OPERATOR_DEFAULT,
+            ids[0].clone(),
+            5,
+            None,
+            "op-0",
+        )
+        .unwrap();
+        // Emergency revoke at epoch 5 MUST keep gen 1 slashable during unbonding window (<= epoch 6)!
+        preg.revoke_operator_nft_at_epoch(0, 5).unwrap();
+        let fault = EscrowSlashFault::FalseDepositAttestation {
+            chain_tag: "zcash-orchard".into(),
+            txid: "bad-tx".into(),
+        };
+        let r1 = preg.apply_escrow_slash(0, 1, 5, fault.clone()).unwrap();
+        assert_eq!(r1.stake_slashed, 25);
+        // Re-submitting the exact same (generation, fault) MUST fail with DuplicateSlash!
+        assert!(matches!(
+            preg.apply_escrow_slash(0, 1, 5, fault),
+            Err(ProxyError::DuplicateSlash(0, 1))
+        ));
+
+        // 8. Watcher: exact decimal BTC parsing rejects negative/NaN/overflow and preserves 1-sat precision!
+        assert_eq!(watcher::parse_btc_value_to_sats(&serde_json::json!(0.00000001)), Some(1));
+        assert_eq!(watcher::parse_btc_value_to_sats(&serde_json::json!(20999999.99999999)), Some(2_099_999_999_999_999));
+        assert_eq!(watcher::parse_btc_value_to_sats(&serde_json::json!(-0.5)), None);
+        assert_eq!(watcher::parse_btc_value_to_sats(&serde_json::json!(25_000_000.0)), None);
+
+        // 9. Launchpad: cannot sell tokens when circulating_supply == 0, and cannot vote with 0 power or post-exec!
+        let mut lp = TokenLaunchpad::new();
+        let tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "Edge Coin".into(),
+                    symbol: "EDGE".into(),
+                    quote_asset: "UM".into(),
+                    total_supply: 10_000,
+                    start_price_micro: 100,
+                    end_price_micro: 500,
+                    curve: CurveType::Linear,
+                    num_positions: 10,
+                    fee_bps: 100,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        // Even with an MM bid LP on the book, selling when circulating_supply == 0 MUST fail!
+        lp.add_market_maker_lp(&tok.token_id, "mm".into(), 95, 0, 5_000_000)
+            .unwrap();
+        assert!(matches!(
+            lp.execute_uniform_slot_batch(
+                &tok.token_id,
+                &[BatchOrder {
+                    trader: "attacker".into(),
+                    is_buy: false,
+                    amount_in: 100,
+                }],
+                1
+            ),
+            Err(LaunchpadError::InsufficientLiquidity)
+        ));
+
+        // 10. Registry: obfuscated SVG XSS, fake PNG magic, and Cyrillic homoglyph ticker spoofing MUST fail!
+        let mut oreg = OnChainRegistry::with_canonical_genesis("penumbra-1");
+        for xss in [
+            "<svg onclick=\"alert(1)\"></svg>",
+            "<svg onLoad = \"alert(1)\"></svg>",
+            "<svg><animate onbegin=alert(1) /></svg>",
+            "<svg><a href=\"javascript:alert(1)\"></a></svg>",
+            "<svg><use xlink:href=\"http://evil.com/x.svg#a\"/></svg>",
+            "<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><svg></svg>",
+        ] {
+            assert!(
+                matches!(
+                    validate_and_hash_icon("image/svg+xml", xss.as_bytes()),
+                    Err(RegistryError::UnsafeSvgIcon)
+                ),
+                "XSS payload MUST be rejected: {xss}"
+            );
+        }
+        assert!(validate_and_hash_icon("image/png", b"<html><script>alert(1)</script></html>").is_err());
+        // Cyrillic 'С' (\u{0421}) homoglyph spoofing "USDC" MUST be rejected!
+        assert!(matches!(
+            oreg.register_token_factory_asset(
+                "t_spoof",
+                "a_spoof",
+                "U\u{0421}DC",
+                "Fake USDC",
+                "homoglyph",
+                None,
+                None,
+                5
+            ),
+            Err(RegistryError::InvalidMetadata(_))
+        ));
     }
 }

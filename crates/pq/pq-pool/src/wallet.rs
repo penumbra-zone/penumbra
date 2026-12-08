@@ -47,7 +47,14 @@ impl PqWalletFile {
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir wallet dir: {e}"))?;
         }
         let txt = serde_json::to_string_pretty(self).map_err(|e| format!("encode wallet: {e}"))?;
-        std::fs::write(path, txt).map_err(|e| format!("write wallet: {e}"))
+        let tmp_path = path.with_extension("tmp");
+        std::fs::write(&tmp_path, txt).map_err(|e| format!("write wallet tmp: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| format!("commit wallet file: {e}"))
     }
 
     pub fn spend_key(&self) -> Result<PqSpendKey, String> {
@@ -61,7 +68,10 @@ impl PqWalletFile {
 
     pub fn next_address(&mut self) -> Result<PqAddress, String> {
         let idx = self.next_diversifier;
-        self.next_diversifier += 1;
+        self.next_diversifier = self
+            .next_diversifier
+            .checked_add(1)
+            .ok_or_else(|| "diversifier index overflow".to_string())?;
         Ok(self.spend_key()?.address(idx))
     }
 
@@ -75,10 +85,11 @@ impl PqWalletFile {
     }
 
     pub fn balances(&self) -> BTreeMap<String, u64> {
-        let mut out = BTreeMap::new();
+        let mut out: BTreeMap<String, u64> = BTreeMap::new();
         for tn in &self.notes {
             if !tn.spent {
-                *out.entry(tn.denom.clone()).or_default() += tn.note.amount;
+                let entry = out.entry(tn.denom.clone()).or_default();
+                *entry = entry.saturating_add(tn.note.amount);
             }
         }
         out
@@ -125,8 +136,8 @@ impl PqWalletFile {
 }
 
 pub fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
-    if s.len() != 64 {
-        return Err(format!("expected 64 hex chars, got {}", s.len()));
+    if s.len() != 64 || !s.is_ascii() {
+        return Err(format!("expected 64 ASCII hex chars, got {} bytes", s.len()));
     }
     let mut out = [0u8; 32];
     for i in 0..32 {

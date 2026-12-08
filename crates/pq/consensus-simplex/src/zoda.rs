@@ -40,7 +40,7 @@ impl ZodaConfig {
     }
 
     pub fn validate(&self) -> Result<(), ZodaError> {
-        if self.k == 0 || self.k > self.n {
+        if self.k == 0 || self.k > self.n || self.n > u32::MAX as usize {
             return Err(ZodaError::InvalidParams {
                 k: self.k,
                 n: self.n,
@@ -220,41 +220,75 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
 /// Verify a single validator's ZODA shard against the block header's `zoda_root`
 /// (executed by every validator BEFORE casting a Simplex `NotarizeVote`!).
 pub fn verify_shard(zoda_root: &Hash32, shard: &ZodaShard) -> bool {
+    if shard.k == 0 || shard.k > shard.n || shard.n > u32::MAX as usize || shard.index >= shard.n {
+        return false;
+    }
+    let max_bytes = shard
+        .k
+        .saturating_mul(shard.words.len())
+        .saturating_mul(4);
+    if shard.original_len > max_bytes || shard.words.is_empty() {
+        return false;
+    }
+    let expected_depth = shard.n.next_power_of_two().trailing_zeros() as usize;
+    if shard.merkle_proof.len() != expected_depth {
+        return false;
+    }
+
     let mut cur = shard_leaf_hash(shard.index, shard.original_len, shard.k, shard.n, &shard.words);
+    let mut idx = shard.index;
     for &(sib, sib_is_right) in &shard.merkle_proof {
+        let expected_sib_is_right = (idx & 1) == 0;
+        if sib_is_right != expected_sib_is_right {
+            return false;
+        }
         cur = if sib_is_right {
             hash_node(&cur, &sib)
         } else {
             hash_node(&sib, &cur)
         };
+        idx >>= 1;
     }
     &cur == zoda_root
 }
 
 /// Reconstruct 100% of the original DA payload from ANY `k` valid shards, then re-encode and
 /// cross-check against `zoda_root` (catches any malicious proposer who published invalid parity!).
+///
+/// Resilient against poisoned/forged shards anywhere in `shards` (including index 0): invalid
+/// shards are filtered out by `verify_shard` BEFORE trusting `(k, n, original_len, words.len())`.
 pub fn reconstruct_and_verify(zoda_root: &Hash32, shards: &[ZodaShard]) -> Result<Vec<u8>, ZodaError> {
-    let first = shards.first().ok_or(ZodaError::InsufficientShards { needed: 1, got: 0 })?;
-    let cfg = ZodaConfig {
-        k: first.k,
-        n: first.n,
-    };
-    cfg.validate()?;
-    let original_len = first.original_len;
-    let shard_words = first.words.len();
+    let mut cfg: Option<ZodaConfig> = None;
+    let mut original_len = 0usize;
+    let mut shard_words = 0usize;
+    let mut valid: Vec<&ZodaShard> = Vec::new();
 
-    let mut valid: Vec<&ZodaShard> = Vec::with_capacity(cfg.k);
     for s in shards {
-        if s.words.len() != shard_words {
-            return Err(ZodaError::ShardLenMismatch);
+        if !verify_shard(zoda_root, s) {
+            continue;
         }
-        if verify_shard(zoda_root, s) && !valid.iter().any(|v| v.index == s.index) {
+        if let Some(c) = cfg {
+            if s.k != c.k || s.n != c.n || s.original_len != original_len || s.words.len() != shard_words {
+                continue;
+            }
+        } else {
+            let c = ZodaConfig { k: s.k, n: s.n };
+            c.validate()?;
+            cfg = Some(c);
+            original_len = s.original_len;
+            shard_words = s.words.len();
+        }
+        if !valid.iter().any(|v| v.index == s.index) {
             valid.push(s);
-            if valid.len() == cfg.k {
-                break;
+            if let Some(c) = cfg {
+                if valid.len() == c.k {
+                    break;
+                }
             }
         }
     }
+
+    let cfg = cfg.ok_or(ZodaError::InsufficientShards { needed: 1, got: 0 })?;
     if valid.len() < cfg.k {
         return Err(ZodaError::InsufficientShards {
             needed: cfg.k,

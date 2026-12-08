@@ -453,6 +453,7 @@ struct PqBridgeState {
     zec_rooms: BTreeMap<String, ZcashNestedEscrowRoom>,
     btc_rooms: BTreeMap<String, BitcoinNestedEscrowRoom>,
     room_records: BTreeMap<String, EscrowRoomDto>,
+    seen_escrow_deposits: std::collections::HashSet<(String, String)>,
     deposits: Vec<EscrowDepositReceipt>,
     withdrawals: Vec<EscrowWithdrawReceipt>,
     launchpad: TokenLaunchpad,
@@ -921,6 +922,52 @@ async fn handle_escrow_info(
     Ok(Json(build_escrow_info(&g)))
 }
 
+/// Allocate a strictly monotonic WOTS+C proxy view (NEVER wraps `% 32` / NEVER reuses a one-time key!)
+/// and refresh each authorized proxy's subtree / epoch tree cleanly across 32-view and 128-view boundaries.
+fn sign_proxy_quorum_monotonic(
+    g: &mut PqBridgeState,
+    indices: &[usize],
+    digest: &Hash32,
+) -> (u64, Vec<(usize, penumbra_consensus_simplex::NotarizeVote)>, u64) {
+    const PROXY_UPPER_DEPTH: usize = 2; // 4 subtrees * 32 views = 128 views per proxy EpochTree
+    const PROXY_EPOCH_VIEWS: u64 = 128;
+
+    let view = g.proxy_view;
+    g.proxy_view = g.proxy_view.saturating_add(1);
+    let base_view = (view / 32) * 32;
+
+    let mut sigs = Vec::with_capacity(indices.len());
+    let mut signed_power = 0u64;
+    for &idx in indices {
+        if let Some((seed, node)) = g.proxy_signers.get_mut(&idx) {
+            // Rotate the proxy's EpochTree cleanly before exceeding its 128-view capacity
+            let tree_end = node.epoch_tree.epoch_base_view.saturating_add(PROXY_EPOCH_VIEWS);
+            if view < node.epoch_tree.epoch_base_view || view >= tree_end {
+                let new_seed = blake3_hash(
+                    b"penumbra2-proxy-epoch-rotate",
+                    format!("{idx}:{view}").as_bytes(),
+                );
+                *seed = new_seed;
+                *node = SimplexValidatorNode::new(idx, new_seed, base_view, PROXY_UPPER_DEPTH);
+            }
+            let st_tree = node.epoch_tree.derive_subtree_for_view(*seed, view);
+            let vote = st_tree.sign_notarize(view, digest);
+            // Sync active NFT's cached_base_view / cached_subtree_root / epoch_root cleanly
+            if let Some(vault) = g.proxy_registry.vaults.get_mut(&idx) {
+                signed_power = signed_power.saturating_add(vault.voting_power);
+                if let Some(nft) = vault.active_nft.as_mut() {
+                    nft.proxy_identity.validator_id = node.validator_id;
+                    nft.proxy_identity.epoch_root = node.epoch_tree.root;
+                    nft.proxy_identity.cached_base_view = st_tree.base_view;
+                    nft.proxy_identity.cached_subtree_root = st_tree.root;
+                }
+            }
+            sigs.push((idx, vote));
+        }
+    }
+    (view, sigs, signed_power)
+}
+
 async fn handle_escrow_deposit(
     State(st): State<PqHttpState>,
     Json(req): Json<EscrowDepositRequest>,
@@ -932,12 +979,27 @@ async fn handle_escrow_deposit(
     if req.amount == 0 {
         return Err((StatusCode::BAD_REQUEST, "amount must be > 0".to_string()));
     }
+    let clean_txid = req.l1_txid.trim().to_string();
+    let clean_recipient = req.recipient_pq_addr.trim().to_string();
+    if clean_txid.is_empty() || clean_recipient.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "l1_txid and recipient_pq_addr must be non-empty".to_string(),
+        ));
+    }
     let is_btc = req.chain.eq_ignore_ascii_case("bitcoin") || req.chain.eq_ignore_ascii_case("btc");
     let chain_tag = if is_btc {
         "bitcoin-taproot".to_string()
     } else {
         "zcash-orchard".to_string()
     };
+    let replay_key = (chain_tag.clone(), clean_txid.clone());
+    if g.seen_escrow_deposits.contains(&replay_key) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("duplicate L1 deposit replay rejected for {chain_tag}:{clean_txid}"),
+        ));
+    }
     let att = DepositAttestation {
         chain_tag: chain_tag.clone(),
         genesis_hash: if is_btc {
@@ -946,20 +1008,20 @@ async fn handle_escrow_deposit(
             "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08".to_string()
         },
         branch_id: if is_btc { "mainnet".into() } else { "42e13092".into() },
-        block_hash: hex::encode(blake3_hash(b"l1-block", req.l1_txid.as_bytes())),
+        block_hash: hex::encode(blake3_hash(b"l1-block", clean_txid.as_bytes())),
         confirmations: if is_btc { 6 } else { 24 },
-        txid: req.l1_txid.clone(),
+        txid: clean_txid.clone(),
         amount: req.amount,
-        recipient_pq_addr: req.recipient_pq_addr.clone(),
+        recipient_pq_addr: clean_recipient.clone(),
     };
     let digest = att.digest();
     let epoch = g.pool.nullifiers.current_epoch;
-    let view = g.proxy_view % 32;
-    g.proxy_view += 1;
-
-    let mut sigs = Vec::new();
-    let mut signed_power = 0u64;
-    let total_power: u64 = g.proxy_registry.vaults.values().map(|v| v.voting_power).sum();
+    let total_power: u64 = g
+        .proxy_registry
+        .vaults
+        .values()
+        .map(|v| v.voting_power)
+        .fold(0u64, |a, b| a.saturating_add(b));
     let authorized_indices: Vec<usize> = g
         .proxy_registry
         .vaults
@@ -970,15 +1032,7 @@ async fn handle_escrow_deposit(
                 .is_authorized(i, EscrowProxyScope::DEPOSIT_WATCH, epoch)
         })
         .collect();
-    for idx in authorized_indices {
-        if let Some((seed, node)) = g.proxy_signers.get(&idx) {
-            let st_tree = node.epoch_tree.derive_subtree_for_view(*seed, view);
-            sigs.push((idx, st_tree.sign_notarize(view, &digest)));
-            if let Some(v) = g.proxy_registry.vaults.get(&idx) {
-                signed_power += v.voting_power;
-            }
-        }
-    }
+    let (view, sigs, signed_power) = sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest);
     let cert = DepositQuorumCert {
         attestation: att,
         view,
@@ -990,12 +1044,13 @@ async fn handle_escrow_deposit(
     g.security_budget
         .check_and_record_mint(is_btc, req.amount)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.seen_escrow_deposits.insert(replay_key);
 
     let receipt = EscrowDepositReceipt {
         chain: chain_tag,
-        l1_txid: req.l1_txid,
+        l1_txid: clean_txid,
         amount: req.amount,
-        recipient_pq_addr: req.recipient_pq_addr,
+        recipient_pq_addr: clean_recipient,
         attestation_digest: hex::encode(digest),
         quorum_voting_power: signed_power,
         total_voting_power: total_power,
@@ -1070,6 +1125,22 @@ async fn handle_escrow_room_open(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if req.pot_amount == 0 {
+        return Err((StatusCode::BAD_REQUEST, "pot_amount must be > 0".to_string()));
+    }
+    if g.room_records.len() >= 256 {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "escrow room capacity limit reached".to_string(),
+        ));
+    }
+    let fee_bps = req.escrow_fee_bps.unwrap_or(100);
+    if fee_bps > 2_500 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "escrow_fee_bps must be <= 2500 (25%)".to_string(),
+        ));
+    }
     let is_btc = req.chain.eq_ignore_ascii_case("bitcoin") || req.chain.eq_ignore_ascii_case("btc");
     let total_shares = req.total_shares.unwrap_or(21).clamp(7, 100);
     let stakes: Vec<(usize, u64)> = g
@@ -1082,24 +1153,33 @@ async fn handle_escrow_room_open(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let room_id = blake3_hash(
         b"penumbra2-escrow-room",
-        format!("{}:{}:{}", req.label, req.chain, now_unix_ms()).as_bytes(),
+        format!("{}:{}:{}:{}", req.label, req.chain, now_unix_ms(), g.room_records.len()).as_bytes(),
     );
     let room_id_hex = hex::encode(room_id);
-    let fee_bps = req.escrow_fee_bps.unwrap_or(100);
 
     g.security_budget
         .check_and_record_room_open(is_btc, req.pot_amount)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let escrow_addr = if is_btc {
-        let room = BitcoinNestedEscrowRoom::open(room_id, alloc.clone())
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let room = match BitcoinNestedEscrowRoom::open(room_id, alloc.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                g.security_budget.record_room_close(is_btc, req.pot_amount);
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+        };
         let spk = room.p2tr_script_pubkey_hex();
         g.btc_rooms.insert(room_id_hex.clone(), room);
         spk
     } else {
-        let room = ZcashNestedEscrowRoom::open(room_id, alloc.clone())
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let room = match ZcashNestedEscrowRoom::open(room_id, alloc.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                g.security_budget.record_room_close(is_btc, req.pot_amount);
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+        };
         let pk = hex::encode(room.group_key_bytes());
         g.zec_rooms.insert(room_id_hex.clone(), room);
         pk
@@ -1137,6 +1217,12 @@ async fn handle_escrow_room_settle(
     let Some(mut dto) = g.room_records.get(&req.room_id).cloned() else {
         return Err((StatusCode::NOT_FOUND, format!("room {} not found", req.room_id)));
     };
+    if dto.status != "open" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("room {} is already settled", req.room_id),
+        ));
+    }
     let is_btc = dto.chain == "bitcoin-taproot";
     let is_dispute = req.mode.eq_ignore_ascii_case("dispute");
     let winner_seat = req.winner_seat.unwrap_or(SEAT_ALICE);
@@ -1197,8 +1283,6 @@ async fn handle_escrow_room_settle(
         let fee = claim.protocol_fee();
         let digest = claim.verdict_digest();
         let epoch = g.pool.nullifiers.current_epoch;
-        let view = g.proxy_view % 32;
-        g.proxy_view += 1;
 
         let judges: Vec<usize> = g
             .proxy_registry
@@ -1210,13 +1294,7 @@ async fn handle_escrow_room_settle(
                     .is_authorized(i, EscrowProxyScope::DISPUTE_JUDGE, epoch)
             })
             .collect();
-        let mut sigs = Vec::new();
-        for &idx in &judges {
-            if let Some((seed, node)) = g.proxy_signers.get(&idx) {
-                let st_tree = node.epoch_tree.derive_subtree_for_view(*seed, view);
-                sigs.push((idx, st_tree.sign_notarize(view, &digest)));
-            }
-        }
+        let (view, sigs, _) = sign_proxy_quorum_monotonic(&mut g, &judges, &digest);
         let verdict = DisputeVerdictCert {
             claim,
             view,
@@ -1443,6 +1521,11 @@ async fn handle_icon_blob(
                 header::CACHE_CONTROL,
                 "public, max-age=31536000, immutable".to_string(),
             ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox".to_string(),
+            ),
         ],
         blob.bytes.clone(),
     )
@@ -1458,8 +1541,24 @@ async fn handle_launch_create(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
 
-    // Fail-closed reserved-ticker check BEFORE creating the token!
+    // Fail-closed reserved-ticker, ASCII symbol, name length, and icon checks BEFORE mutating launchpad state!
     let sym_upper = req.symbol.trim().to_uppercase();
+    if sym_upper.is_empty()
+        || sym_upper.len() > 12
+        || !sym_upper.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "symbol must be 1..=12 ASCII alphanumeric characters".to_string(),
+        ));
+    }
+    let clean_name = req.name.trim();
+    if clean_name.is_empty() || clean_name.len() > 32 || clean_name.chars().any(|c| c.is_control()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "name must be 1..=32 printable characters".to_string(),
+        ));
+    }
     if RESERVED_TICKERS.contains(&sym_upper.as_str()) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1497,18 +1596,19 @@ async fn handle_launch_create(
     let desc = req
         .description
         .unwrap_or_else(|| format!("Fair-launch token ${} on Penumbra v2.", tok.symbol));
-    g.registry
-        .register_token_factory_asset(
-            &tok.token_id,
-            &tok.asset_id,
-            &tok.symbol,
-            &tok.name,
-            &desc,
-            icon_opt,
-            zoda_root,
-            height,
-        )
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Err(e) = g.registry.register_token_factory_asset(
+        &tok.token_id,
+        &tok.asset_id,
+        &tok.symbol,
+        &tok.name,
+        &desc,
+        icon_opt,
+        zoda_root,
+        height,
+    ) {
+        g.launchpad.tokens.remove(&tok.token_id);
+        return Err((StatusCode::BAD_REQUEST, e.to_string()));
+    }
     push_tape(
         &mut g,
         "launch",
@@ -2039,6 +2139,7 @@ pub async fn run_simplex_node(
         zec_rooms: BTreeMap::new(),
         btc_rooms: BTreeMap::new(),
         room_records: BTreeMap::new(),
+        seen_escrow_deposits: std::collections::HashSet::new(),
         deposits: Vec::new(),
         withdrawals: Vec::new(),
         launchpad,
@@ -2256,6 +2357,10 @@ pub async fn run_simplex_node(
                         txs: included_tx_blobs.clone(),
                     },
                 );
+                if pg.blocks.len() > 4096 {
+                    let cutoff = current_height.saturating_sub(4096);
+                    pg.blocks.retain(|&h, _| h > cutoff);
+                }
             }
 
             // Update PQ bridge state & Tachyon epoch rollover

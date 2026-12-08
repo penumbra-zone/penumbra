@@ -42,6 +42,7 @@ use crate::simplex::{
 use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaShard};
 
 const MAX_P2P_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MEMPOOL_TXS: usize = 1024;
 const EPOCH_UPPER_DEPTH: usize = 4; // 16 subtrees * 32 views = 512 views per epoch
 const MAX_CLOCK_SKEW_MS: u64 = 250;
 
@@ -483,8 +484,11 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                 Ok((mut stream, _remote)) => {
                     let tx = net_tx.clone();
                     tokio::spawn(async move {
-                        if let Ok(buf) =
-                            accept_pq_encrypted_frame(&mut stream, MAX_P2P_FRAME_BYTES).await
+                        if let Ok(Ok(buf)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            accept_pq_encrypted_frame(&mut stream, MAX_P2P_FRAME_BYTES),
+                        )
+                        .await
                         {
                             if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
                                 let _ = tx.send(ActorCmd::Net(msg));
@@ -625,6 +629,9 @@ impl SimplexP2pActor {
     }
 
     fn enqueue_mempool(&mut self, tx_bytes: Vec<u8>) -> bool {
+        if self.mempool.len() >= MAX_MEMPOOL_TXS || tx_bytes.len() > MAX_P2P_FRAME_BYTES {
+            return false;
+        }
         let key = tx_waiter_key(&tx_bytes);
         if !self.mempool_seen.insert(key) {
             return false;
@@ -759,7 +766,8 @@ impl SimplexP2pActor {
     }
 
     fn cast_nullify(&mut self, view: u64) {
-        if self.nullified_views.contains_key(&view) {
+        // BFT safety invariant: NEVER cast NullifyVote if we already cast FinalizeFastVote for this view!
+        if self.nullified_views.contains_key(&view) || self.finalized_views.contains_key(&view) {
             return;
         }
         let nvote = self.node.sign_nullify(view);
@@ -940,20 +948,34 @@ impl SimplexP2pActor {
 
         let t0 = Instant::now();
 
-        // 1. ZODA-gated verification: verify OUR unique shard against header.zoda_root FIRST!
-        if shard.index != self.my_index || !verify_shard(&header.zoda_root, &shard) {
+        // 1. Validate header fields & ZODA-gated verification: verify OUR unique shard FIRST!
+        if tx_blobs.is_empty()
+            || header.tx_count as usize != tx_blobs.len()
+            || shard.k != self.zoda_cfg.k
+            || shard.n != self.zoda_cfg.n
+            || shard.index != self.my_index
+            || !verify_shard(&header.zoda_root, &shard)
+        {
             tracing::warn!(
                 validator = self.my_index,
                 view = header.view,
-                "rejecting proposal: invalid ZODA DA shard"
+                "rejecting proposal: invalid header counts or ZODA DA shard"
             );
             return;
         }
 
-        // 2. Verify payload matches ZODA commitment.
+        // 2. Verify payload matches ZODA commitment & header.da_payload_bytes.
         let Ok(da_payload) = postcard::to_allocvec(&tx_blobs) else {
             return;
         };
+        if header.da_payload_bytes as usize != da_payload.len() {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                "rejecting proposal: da_payload_bytes mismatch"
+            );
+            return;
+        }
         let Ok(re_encoded) = encode_block_da(&da_payload, self.zoda_cfg) else {
             return;
         };
@@ -1053,30 +1075,37 @@ impl SimplexP2pActor {
         self.try_advance_view(header.view);
     }
 
-    fn refresh_peer_subtree(
+    /// Resolve & authenticate a peer's subtree root for `view` WITHOUT allowing a future-view
+    /// message to clobber `cached_base_view` for the current active subtree!
+    fn resolve_peer_subtree(
         &mut self,
         validator_index: usize,
         view: u64,
         subtree_root: Hash16,
         upper_path: &[Hash16],
-    ) -> bool {
+    ) -> Option<Hash16> {
         let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
+        let current_base_view = (self.view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
         let subtree_idx = view / VIEWS_PER_SUBTREE as u64;
         let peer_id = &mut self.identities[validator_index];
-        if peer_id.cached_base_view != base_view {
-            if !verify_upper_path(
-                &peer_id.validator_id,
-                subtree_idx,
-                &subtree_root,
-                upper_path,
-                &peer_id.epoch_root,
-            ) {
-                return false;
-            }
+        if peer_id.cached_base_view == base_view {
+            return Some(peer_id.cached_subtree_root);
+        }
+        if !verify_upper_path(
+            &peer_id.validator_id,
+            subtree_idx,
+            &subtree_root,
+            upper_path,
+            &peer_id.epoch_root,
+        ) {
+            return None;
+        }
+        // Only update the persistent cache when `base_view` is the current active subtree!
+        if base_view == current_base_view {
             peer_id.cached_base_view = base_view;
             peer_id.cached_subtree_root = subtree_root;
         }
-        true
+        Some(subtree_root)
     }
 
     fn handle_notarize(
@@ -1088,19 +1117,22 @@ impl SimplexP2pActor {
         subtree_root: Hash16,
         upper_path: Vec<Hash16>,
     ) {
-        if view < self.view || validator_index >= self.identities.len() {
+        let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
+        if view < self.view || view > max_view || validator_index >= self.identities.len() {
             return;
         }
         let Ok(arr): Result<[u8; NOTARIZE_VOTE_BYTES], _> = vote_bytes.try_into() else {
             return;
         };
         let vote = NotarizeVote::from_bytes(&arr);
-        if !self.refresh_peer_subtree(validator_index, view, subtree_root, &upper_path) {
+        let Some(verified_subtree_root) =
+            self.resolve_peer_subtree(validator_index, view, subtree_root, &upper_path)
+        else {
             return;
-        }
+        };
         let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
         let v = &self.identities[validator_index];
-        let items = [(&v.validator_id, &vote, &v.cached_subtree_root)];
+        let items = [(&v.validator_id, &vote, &verified_subtree_root)];
         if !verify_notarize_batch(base_view, view, &header_digest, &items) {
             return;
         }
@@ -1120,7 +1152,8 @@ impl SimplexP2pActor {
         header_digest: Hash32,
         vote_bytes: Vec<u8>,
     ) {
-        if view < self.view || validator_index >= self.identities.len() {
+        let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
+        if view < self.view || view > max_view || validator_index >= self.identities.len() {
             return;
         }
         let Ok(arr): Result<[u8; FINALIZE_FAST_BYTES], _> = vote_bytes.try_into() else {
@@ -1152,19 +1185,22 @@ impl SimplexP2pActor {
         subtree_root: Hash16,
         upper_path: Vec<Hash16>,
     ) {
-        if view < self.view || validator_index >= self.identities.len() {
+        let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
+        if view < self.view || view > max_view || validator_index >= self.identities.len() {
             return;
         }
         let Ok(arr): Result<[u8; NULLIFY_VOTE_BYTES], _> = vote_bytes.try_into() else {
             return;
         };
         let nvote = NullifyVote::from_bytes(&arr);
-        if !self.refresh_peer_subtree(validator_index, view, subtree_root, &upper_path) {
+        let Some(verified_subtree_root) =
+            self.resolve_peer_subtree(validator_index, view, subtree_root, &upper_path)
+        else {
             return;
-        }
+        };
         let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
         let v = &self.identities[validator_index];
-        if !verify_nullify(&v.validator_id, base_view, view, &nvote, &v.cached_subtree_root) {
+        if !verify_nullify(&v.validator_id, base_view, view, &nvote, &verified_subtree_root) {
             tracing::warn!(
                 validator = self.my_index,
                 from = validator_index,
@@ -1300,12 +1336,16 @@ impl SimplexP2pActor {
         };
 
         // Phase 1: Check >= 2f+1 matching NotarizeVotes -> cast 144 B FinalizeFastVote!
+        // BFT safety invariant: NEVER cast FinalizeFastVote if we already cast NullifyVote for `view`!
         let notarize_count = self
             .notarizes
             .get(&view)
             .map(|m| m.values().filter(|(d, _)| *d == header_digest).count())
             .unwrap_or(0);
-        if notarize_count >= self.quorum && !self.finalized_views.contains_key(&view) {
+        if notarize_count >= self.quorum
+            && !self.finalized_views.contains_key(&view)
+            && !self.nullified_views.contains_key(&view)
+        {
             let (fast, _full) = self.node.sign_finalize_fast(&header);
             self.finalized_views.insert(view, true);
             self.finalizes

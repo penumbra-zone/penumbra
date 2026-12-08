@@ -227,7 +227,8 @@ impl SimplexValidatorNode {
     }
 
     pub fn upper_path_for_view(&self, view: u64) -> Vec<Hash16> {
-        let local_sub = ((view - self.epoch_tree.epoch_base_view) / VIEWS_PER_SUBTREE as u64) as usize;
+        let local_sub =
+            (view.saturating_sub(self.epoch_tree.epoch_base_view) / VIEWS_PER_SUBTREE as u64) as usize;
         self.epoch_tree.upper_path(local_sub)
     }
 }
@@ -252,30 +253,65 @@ impl SimplexFinalityCert {
 }
 
 /// Verify a `SimplexFinalityCert` against the epoch validator registry using 16-way AVX-512 / NEON batching.
+///
+/// Enforces:
+/// - Unique, in-bounds validator indices in both `notarizations` and `finalizations` (blocks vote stuffing).
+/// - Strict `> 2/3` stake-weighted voting power quorum (reduces identically to `(2*n)/3 + 1` on equal-weight sets).
+/// - Exact `cached_base_view == base_view` subtree binding on every voter.
 pub fn verify_finality_cert(
     cert: &SimplexFinalityCert,
     validators: &[ValidatorIdentity],
 ) -> Result<(f64, f64), ConsensusError> {
     let n = validators.len();
-    let quorum = (2 * n) / 3 + 1;
-    if cert.notarizations.len() < quorum {
+    let total_power: u128 = validators.iter().map(|v| v.voting_power as u128).sum();
+    if n == 0 || total_power == 0 {
+        return Err(ConsensusError::InsufficientQuorum { needed: 1, got: 0 });
+    }
+    let quorum_power: u128 = (total_power * 2) / 3 + 1;
+    let view = cert.header.view;
+    let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
+
+    // 1. Validate uniqueness, bounds, subtree alignment, and >2/3 stake quorum for NotarizeVotes
+    let mut seen_not = std::collections::HashSet::with_capacity(cert.notarizations.len());
+    let mut not_power: u128 = 0;
+    for &(idx, _) in &cert.notarizations {
+        if idx >= n || !seen_not.insert(idx) {
+            return Err(ConsensusError::InvalidNotarizationQuorum);
+        }
+        if validators[idx].cached_base_view != base_view {
+            return Err(ConsensusError::InvalidNotarizationQuorum);
+        }
+        not_power += validators[idx].voting_power as u128;
+    }
+    if not_power < quorum_power {
         return Err(ConsensusError::InsufficientQuorum {
-            needed: quorum,
-            got: cert.notarizations.len(),
+            needed: quorum_power.min(usize::MAX as u128) as usize,
+            got: not_power.min(usize::MAX as u128) as usize,
         });
     }
-    if cert.finalizations.len() < quorum {
+
+    // 2. Validate uniqueness, bounds, subtree alignment, and >2/3 stake quorum for FinalizeFastVotes
+    let mut seen_fin = std::collections::HashSet::with_capacity(cert.finalizations.len());
+    let mut fin_power: u128 = 0;
+    for &(idx, _) in &cert.finalizations {
+        if idx >= n || !seen_fin.insert(idx) {
+            return Err(ConsensusError::InvalidFinalizationVote(idx));
+        }
+        if validators[idx].cached_base_view != base_view {
+            return Err(ConsensusError::InvalidFinalizationVote(idx));
+        }
+        fin_power += validators[idx].voting_power as u128;
+    }
+    if fin_power < quorum_power {
         return Err(ConsensusError::InsufficientQuorum {
-            needed: quorum,
-            got: cert.finalizations.len(),
+            needed: quorum_power.min(usize::MAX as u128) as usize,
+            got: fin_power.min(usize::MAX as u128) as usize,
         });
     }
 
     let digest = cert.header.digest();
-    let view = cert.header.view;
-    let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
 
-    // 1. Batch-verify all NotarizeVotes (SIMD 16-way AVX-512 / 8-way AVX2 / 4-way NEON!)
+    // 3. Batch-verify all NotarizeVotes (SIMD 16-way AVX-512 / 8-way AVX2 / 4-way NEON!)
     let t_not = Instant::now();
     let items: Vec<(&Hash16, &NotarizeVote, &Hash16)> = cert
         .notarizations
@@ -290,7 +326,7 @@ pub fn verify_finality_cert(
     }
     let not_ms = t_not.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Verify all 144 B FinalizeFastVotes (pure 7-hash preimage check!)
+    // 4. Verify all 144 B FinalizeFastVotes (pure 7-hash preimage check!)
     let t_fin = Instant::now();
     for (idx, fvote) in &cert.finalizations {
         let v = &validators[*idx];
@@ -362,6 +398,14 @@ pub fn run_simplex_block_round<A: ConsensusApp>(
     };
 
     // 3. Every validator verifies its ZODA shard BEFORE casting a PQ NotarizeVote!
+    if nodes.len() != identities.len() || nodes.len() > encoded_da.shards.len() {
+        return Err(ConsensusError::AppError(format!(
+            "validator/shard count mismatch: nodes={}, identities={}, shards={}",
+            nodes.len(),
+            identities.len(),
+            encoded_da.shards.len()
+        )));
+    }
     let mut notarizations = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter_mut().enumerate() {
         let vote = node.verify_da_and_notarize(&header, &encoded_da.shards[i])?;
@@ -369,13 +413,15 @@ pub fn run_simplex_block_round<A: ConsensusApp>(
         if i == 0 {
             let up = node.upper_path_for_view(view);
             let subtree_idx = view / VIEWS_PER_SUBTREE as u64;
-            assert!(verify_upper_path(
+            if !verify_upper_path(
                 &node.validator_id,
                 subtree_idx,
                 &identities[i].cached_subtree_root,
                 &up,
                 &identities[i].epoch_root,
-            ));
+            ) {
+                return Err(ConsensusError::InvalidNotarizationQuorum);
+            }
         }
         notarizations.push((i, vote));
     }

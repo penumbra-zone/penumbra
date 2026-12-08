@@ -90,6 +90,9 @@ pub async fn send_pq_encrypted_frame(stream: &mut TcpStream, plaintext: &[u8]) -
         .compute_public_key()
         .map_err(|_| "X25519 pubkey failed".to_string())?;
     let client_x_bytes = client_x_pub.as_ref().to_vec();
+    if client_x_bytes.len() != X25519_PK_LEN {
+        return Err("unexpected client X25519 public key length".to_string());
+    }
     let ss_x25519: Vec<u8> = agree_ephemeral(
         client_x_priv,
         &UnparsedPublicKey::new(&X25519, server_x25519),
@@ -120,11 +123,13 @@ pub async fn send_pq_encrypted_frame(stream: &mut TcpStream, plaintext: &[u8]) -
         .map_err(|_| "PQ AEAD encrypt failed".to_string())?;
 
     // 4. Send ClientFinish + encrypted frame in a single buffered write!
+    let ct_len_u32 = u32::try_from(ciphertext.len())
+        .map_err(|_| "PQ ciphertext exceeds u32 wire frame length".to_string())?;
     let mut out = Vec::with_capacity(CLIENT_FINISH_LEN + 4 + ciphertext.len());
     out.extend_from_slice(&MAGIC_CLIENT_FINISH);
     out.extend_from_slice(ct_bytes);
     out.extend_from_slice(&client_x_bytes);
-    out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ct_len_u32.to_le_bytes());
     out.extend_from_slice(&ciphertext);
 
     stream
@@ -161,6 +166,9 @@ pub async fn accept_pq_encrypted_frame(
         .compute_public_key()
         .map_err(|_| "X25519 pubkey failed".to_string())?;
     let server_x_bytes = server_x_pub.as_ref().to_vec();
+    if ek_bytes.as_ref().len() != ML_KEM_768_EK_LEN || server_x_bytes.len() != X25519_PK_LEN {
+        return Err("unexpected server PQ handshake key length".to_string());
+    }
 
     let mut hello = Vec::with_capacity(SERVER_HELLO_LEN);
     hello.extend_from_slice(&MAGIC_SERVER_HELLO);

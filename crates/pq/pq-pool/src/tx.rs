@@ -53,6 +53,9 @@ use crate::tree::{MerklePath, PqStateTree};
 /// Public rows reserved in `2^16` HVZK layout (`data_cols = 8` -> `8 * 8 = 64` public u32 slots).
 const TX16_PUBLIC_ROWS: usize = 8;
 
+/// Hard upper bound on serialized Ligerito HVZK proof bytes to prevent deserialization DoS.
+pub const MAX_LIGERITO_PROOF_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum PqPoolError {
     #[error("value balance mismatch for asset")]
@@ -75,6 +78,18 @@ pub enum PqPoolError {
     LigeritoError(String),
     #[error("PoolMigrate turnstile cap exceeded")]
     TurnstileCapExceeded,
+    #[error("transaction epoch mismatch: expected active epoch {expected}, got {got}")]
+    InvalidEpoch { expected: u64, got: u64 },
+    #[error("external bridge/migrate flow must have non-zero amount")]
+    ZeroAmountFlow,
+    #[error("duplicate bridge deposit replay detected")]
+    DuplicateBridgeDeposit,
+    #[error("invalid swap body (identical assets or zero input deltas)")]
+    InvalidSwap,
+    #[error("state commitment tree capacity (2^24) exceeded")]
+    TreeFull,
+    #[error("Ligerito proof too large: {got} bytes > max {max} bytes")]
+    ProofTooLarge { got: usize, max: usize },
 }
 
 /// Public swap input matching live `penumbra-1` `Swap::Body` (`delta_1_i`, `delta_2_i`).
@@ -245,14 +260,29 @@ fn compute_and_check_balance(
 ) -> Result<Vec<(AssetId, i128)>, PqPoolError> {
     let mut internal: BTreeMap<AssetId, i128> = BTreeMap::new();
     for s in spends {
-        *internal.entry(s.note.asset_id).or_default() += s.note.amount as i128;
+        let entry = internal.entry(s.note.asset_id).or_default();
+        *entry = entry
+            .checked_add(s.note.amount as i128)
+            .ok_or(PqPoolError::BalanceMismatch)?;
     }
     for o in outputs {
-        *internal.entry(o.asset_id).or_default() -= o.amount as i128;
+        let entry = internal.entry(o.asset_id).or_default();
+        *entry = entry
+            .checked_sub(o.amount as i128)
+            .ok_or(PqPoolError::BalanceMismatch)?;
     }
     for sw in swaps {
-        *internal.entry(sw.asset_1).or_default() -= sw.delta_1_i as i128;
-        *internal.entry(sw.asset_2).or_default() -= sw.delta_2_i as i128;
+        if sw.asset_1 == sw.asset_2 || (sw.delta_1_i == 0 && sw.delta_2_i == 0) {
+            return Err(PqPoolError::InvalidSwap);
+        }
+        let e1 = internal.entry(sw.asset_1).or_default();
+        *e1 = e1
+            .checked_sub(sw.delta_1_i as i128)
+            .ok_or(PqPoolError::BalanceMismatch)?;
+        let e2 = internal.entry(sw.asset_2).or_default();
+        *e2 = e2
+            .checked_sub(sw.delta_2_i as i128)
+            .ok_or(PqPoolError::BalanceMismatch)?;
     }
 
     let mut visible: BTreeMap<AssetId, i128> = BTreeMap::new();
@@ -261,12 +291,29 @@ fn compute_and_check_balance(
             ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
             | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
             | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. } => {
-                *visible.entry(*asset_id).or_default() += *amount as i128;
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let entry = visible.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_add(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
-            | ExternalValueFlow::Fee { asset_id, amount } => {
-                *visible.entry(*asset_id).or_default() -= *amount as i128;
+            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. } => {
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let entry = visible.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::Fee { asset_id, amount } => {
+                let entry = visible.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
             }
         }
     }
@@ -276,7 +323,12 @@ fn compute_and_check_balance(
     all_assets.extend(internal.keys().copied());
     all_assets.extend(visible.keys().copied());
     for a in all_assets {
-        let net = internal.get(&a).copied().unwrap_or(0) + visible.get(&a).copied().unwrap_or(0);
+        let net = internal
+            .get(&a)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(visible.get(&a).copied().unwrap_or(0))
+            .ok_or(PqPoolError::BalanceMismatch)?;
         if net != 0 {
             return Err(PqPoolError::BalanceMismatch);
         }
@@ -289,11 +341,11 @@ fn build_tx_public_words(body: &PqTransactionBody, effect_hash: &Hash32) -> Vec<
     let mut words = Vec::with_capacity(48);
     // 8 words: effect_hash (256-bit binding of all public tx fields)
     for c in effect_hash.chunks_exact(4) {
-        words.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
     }
     // 8 words: anchor_root
     for c in body.anchor_root.chunks_exact(4) {
-        words.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
     }
     // 2 words: epoch
     words.push(BinaryElem32::from(body.epoch as u32));
@@ -309,14 +361,14 @@ fn build_tx_public_words(body: &PqTransactionBody, effect_hash: &Hash32) -> Vec<
         &postcard::to_allocvec(&body.nullifiers).unwrap_or_default(),
     );
     for c in nf_digest.chunks_exact(4) {
-        words.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
     }
     let out_digest = blake3_hash(
         b"penumbra2-pub-outs",
         &postcard::to_allocvec(&body.output_commitments).unwrap_or_default(),
     );
     for c in out_digest.chunks_exact(4) {
-        words.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
     }
     words
 }
@@ -543,8 +595,22 @@ pub fn verify_tx_independent(
 ) -> Result<TxVerifyMetrics, PqPoolError> {
     let t0 = PerfTimer::start();
 
+    if tx.ligerito_hvzk_proof.len() > MAX_LIGERITO_PROOF_BYTES {
+        return Err(PqPoolError::ProofTooLarge {
+            got: tx.ligerito_hvzk_proof.len(),
+            max: MAX_LIGERITO_PROOF_BYTES,
+        });
+    }
+
     if !valid_anchors.contains(&tx.body.anchor_root) {
         return Err(PqPoolError::UnknownAnchor);
+    }
+
+    // Validate swap bodies (distinct assets, non-zero input)
+    for sw in &tx.body.swaps {
+        if sw.asset_1 == sw.asset_2 || (sw.delta_1_i == 0 && sw.delta_2_i == 0) {
+            return Err(PqPoolError::InvalidSwap);
+        }
     }
 
     // Check unique & unspent nullifiers
@@ -562,19 +628,36 @@ pub fn verify_tx_independent(
         return Err(PqPoolError::InvalidWotsAuth(0));
     }
 
-    // Check visible_balance matches external_flows deterministically
+    // Check visible_balance matches external_flows deterministically (overflow-safe + non-zero flows)
     let mut expected_vis: BTreeMap<AssetId, i128> = BTreeMap::new();
     for flow in &tx.body.external_flows {
         match flow {
             ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
             | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
             | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. } => {
-                *expected_vis.entry(*asset_id).or_default() += *amount as i128;
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let entry = expected_vis.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_add(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
-            | ExternalValueFlow::Fee { asset_id, amount } => {
-                *expected_vis.entry(*asset_id).or_default() -= *amount as i128;
+            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. } => {
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let entry = expected_vis.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::Fee { asset_id, amount } => {
+                let entry = expected_vis.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
             }
         }
     }
@@ -586,8 +669,12 @@ pub fn verify_tx_independent(
 
     let effect_hash = tx.body.effect_hash();
 
-    // Verify every per-note 272 B BLAKE3 WOTS+C signature over effect_hash
+    // Verify every per-note 272 B BLAKE3 WOTS+C signature over effect_hash AND ensure distinct note keys!
+    let mut seen_auth_keys = HashSet::with_capacity(tx.spend_auths.len());
     for (i, auth) in tx.spend_auths.iter().enumerate() {
+        if !seen_auth_keys.insert((auth.pk, auth.entity_id)) {
+            return Err(PqPoolError::InvalidWotsAuth(i));
+        }
         if auth.slot != tx.body.epoch || !auth.verify(&effect_hash) {
             return Err(PqPoolError::InvalidWotsAuth(i));
         }

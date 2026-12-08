@@ -103,7 +103,7 @@ pub struct OnChainRegistry {
     pub icons: BTreeMap<String, VerifiedIconBlob>,
 }
 
-/// Validate icon size & block script injection in SVGs before hashing/storing.
+/// Validate icon size, binary magic headers, and strict SVG active-content allowlist before hashing/storing.
 pub fn validate_and_hash_icon(mime: &str, bytes: &[u8]) -> Result<String, RegistryError> {
     if bytes.is_empty() {
         return Err(RegistryError::InvalidMetadata("empty icon bytes".into()));
@@ -114,24 +114,99 @@ pub fn validate_and_hash_icon(mime: &str, bytes: &[u8]) -> Result<String, Regist
             max: MAX_ICON_BYTES,
         });
     }
-    let allowed_mime = matches!(
-        mime,
-        "image/svg+xml" | "image/png" | "image/webp" | "image/jpeg"
-    );
-    if !allowed_mime {
-        return Err(RegistryError::InvalidMetadata(format!(
-            "unsupported icon mime '{mime}'"
-        )));
-    }
-    if mime == "image/svg+xml" {
-        let lower = String::from_utf8_lossy(bytes).to_lowercase();
-        if lower.contains("<script")
-            || lower.contains("javascript:")
-            || lower.contains("onload=")
-            || lower.contains("onerror=")
-            || lower.contains("<foreignobject")
-        {
-            return Err(RegistryError::UnsafeSvgIcon);
+    match mime {
+        "image/png" => {
+            if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+                return Err(RegistryError::InvalidMetadata(
+                    "invalid PNG magic header".into(),
+                ));
+            }
+        }
+        "image/jpeg" => {
+            if bytes.len() < 3 || &bytes[..3] != b"\xff\xd8\xff" {
+                return Err(RegistryError::InvalidMetadata(
+                    "invalid JPEG magic header".into(),
+                ));
+            }
+        }
+        "image/webp" => {
+            if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+                return Err(RegistryError::InvalidMetadata(
+                    "invalid WebP magic header".into(),
+                ));
+            }
+        }
+        "image/svg+xml" => {
+            let text = std::str::from_utf8(bytes).map_err(|_| RegistryError::UnsafeSvgIcon)?;
+            let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            let trimmed_lower = trimmed.to_lowercase();
+            // Require an actual <svg> root (optionally preceded by <?xml ...?>)
+            let after_xml = if trimmed_lower.starts_with("<?xml") {
+                trimmed_lower
+                    .split_once("?>")
+                    .map(|(_, rest)| rest.trim_start())
+                    .unwrap_or("")
+            } else {
+                trimmed_lower.as_str()
+            };
+            if !after_xml.starts_with("<svg") {
+                return Err(RegistryError::UnsafeSvgIcon);
+            }
+            // Strip ASCII whitespace & NULs so obfuscated `on load =`, `java\tscript:`, `<script\n>` cannot slip through!
+            let compact: String = trimmed_lower
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace() && *c != '\0')
+                .collect();
+            let forbidden = [
+                "<script",
+                "<foreignobject",
+                "<iframe",
+                "<object",
+                "<embed",
+                "<use",
+                "<animate",
+                "<set",
+                "<!doctype",
+                "<!entity",
+                "javascript:",
+                "vbscript:",
+                "data:text/html",
+                "xlink:href",
+                "href=",
+                "&#",
+            ];
+            if forbidden.iter().any(|pat| compact.contains(pat)) {
+                return Err(RegistryError::UnsafeSvgIcon);
+            }
+            // Reject ANY inline DOM event handler attribute (`on[a-z]+\s*=`)
+            let raw_bytes = trimmed_lower.as_bytes();
+            let mut i = 0usize;
+            while i + 3 < raw_bytes.len() {
+                let preceded_by_sep = i == 0
+                    || matches!(
+                        raw_bytes[i - 1],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'<' | b'"' | b'\''
+                    );
+                if preceded_by_sep && raw_bytes[i] == b'o' && raw_bytes[i + 1] == b'n' {
+                    let mut j = i + 2;
+                    while j < raw_bytes.len() && raw_bytes[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                    let mut k = j;
+                    while k < raw_bytes.len() && raw_bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if j > i + 2 && k < raw_bytes.len() && raw_bytes[k] == b'=' {
+                        return Err(RegistryError::UnsafeSvgIcon);
+                    }
+                }
+                i += 1;
+            }
+        }
+        _ => {
+            return Err(RegistryError::InvalidMetadata(format!(
+                "unsupported icon mime '{mime}'"
+            )));
         }
     }
     Ok(hex::encode(blake3_hash(b"penumbra2-asset-icon-v1", bytes)))
@@ -146,10 +221,18 @@ pub fn generate_monogram_svg(symbol: &str, accent_hex: &str) -> Vec<u8> {
         .collect::<String>()
         .to_uppercase();
     let label = if clean.is_empty() { "TOK" } else { &clean };
+    let safe_accent = if accent_hex.len() == 7
+        && accent_hex.starts_with('#')
+        && accent_hex[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        accent_hex
+    } else {
+        "#53aea8"
+    };
     format!(
         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>\
          <rect width='64' height='64' rx='32' fill='#141414'/>\
-         <rect x='2' y='2' width='60' height='60' rx='30' fill='none' stroke='{accent_hex}' stroke-width='2.5'/>\
+         <rect x='2' y='2' width='60' height='60' rx='30' fill='none' stroke='{safe_accent}' stroke-width='2.5'/>\
          <text x='32' y='38' text-anchor='middle' font-family='monospace' font-size='18' font-weight='700' fill='#fafafa'>{label}</text>\
          </svg>"
     )
@@ -276,20 +359,31 @@ impl OnChainRegistry {
     ) -> Result<OnChainAssetMetadata, RegistryError> {
         let sym = symbol.trim().to_uppercase();
         let clean_name = name.trim().to_string();
-        if sym.is_empty() || sym.len() > 12 {
+        if sym.is_empty()
+            || sym.len() > 12
+            || !sym.chars().all(|c| c.is_ascii_alphanumeric())
+        {
             return Err(RegistryError::InvalidMetadata(
-                "symbol must be 1..=12 characters".into(),
+                "symbol must be 1..=12 ASCII alphanumeric characters".into(),
             ));
         }
-        if clean_name.is_empty() || clean_name.len() > 32 {
+        if clean_name.is_empty()
+            || clean_name.len() > 32
+            || clean_name.chars().any(|c| c.is_control())
+        {
             return Err(RegistryError::InvalidMetadata(
-                "name must be 1..=32 characters".into(),
+                "name must be 1..=32 printable characters".into(),
             ));
         }
         if RESERVED_TICKERS.contains(&sym.as_str()) {
             return Err(RegistryError::ReservedTicker(sym));
         }
-        let clean_desc: String = description.trim().chars().take(140).collect();
+        let clean_desc: String = description
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(140)
+            .collect();
 
         let (mime, bytes) = match icon {
             Some((m, b)) if !b.is_empty() => (m.to_string(), b),
