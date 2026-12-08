@@ -30,10 +30,10 @@ use penumbra_pq_pool::{
     PqTransaction,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::pq_transport::{accept_pq_encrypted_frame, send_pq_encrypted_frame};
 use crate::qmdb::QmdbStore;
 use crate::simplex::{
     ConsensusApp, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexValidatorNode,
@@ -254,17 +254,13 @@ async fn write_frame(addr: SocketAddr, payload: Arc<Vec<u8>>) {
         if let Ok(Ok(mut stream)) =
             tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr)).await
         {
-            let len = (payload.len() as u32).to_le_bytes();
-            if stream.write_all(&len).await.is_ok()
-                && stream.write_all(&payload).await.is_ok()
-                && stream.flush().await.is_ok()
-            {
+            if send_pq_encrypted_frame(&mut stream, &payload).await.is_ok() {
                 return;
             }
         }
         tokio::time::sleep(Duration::from_millis(20 * (attempt as u64 + 1))).await;
     }
-    tracing::debug!(%addr, "peer unreachable for P2P Simplex frame");
+    tracing::debug!(%addr, "peer unreachable for PQ-encrypted P2P Simplex frame");
 }
 
 fn send_msg_async(addr: SocketAddr, msg: &P2pMessage) {
@@ -474,12 +470,12 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         nullify_timeout_ms = cfg.nullify_timeout_ms,
         height,
         view,
-        "PQ Simplex P2P validator listening"
+        "PQ Simplex P2P validator listening (X25519+ML-KEM-768+ChaCha20Poly1305)"
     );
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
-    // Spawn TCP listener task.
+    // Spawn PQ-encrypted TCP listener task (every connection uses X25519+ML-KEM-768 handshake).
     let net_tx = cmd_tx.clone();
     tokio::spawn(async move {
         loop {
@@ -487,16 +483,9 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                 Ok((mut stream, _remote)) => {
                     let tx = net_tx.clone();
                     tokio::spawn(async move {
-                        let mut len_buf = [0u8; 4];
-                        while stream.read_exact(&mut len_buf).await.is_ok() {
-                            let len = u32::from_le_bytes(len_buf) as usize;
-                            if len == 0 || len > MAX_P2P_FRAME_BYTES {
-                                break;
-                            }
-                            let mut buf = vec![0u8; len];
-                            if stream.read_exact(&mut buf).await.is_err() {
-                                break;
-                            }
+                        if let Ok(buf) =
+                            accept_pq_encrypted_frame(&mut stream, MAX_P2P_FRAME_BYTES).await
+                        {
                             if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
                                 let _ = tx.send(ActorCmd::Net(msg));
                             }

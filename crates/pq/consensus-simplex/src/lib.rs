@@ -3,6 +3,7 @@
 
 pub mod custody;
 pub mod p2p;
+pub mod pq_transport;
 pub mod qmdb;
 pub mod simplex;
 pub mod zoda;

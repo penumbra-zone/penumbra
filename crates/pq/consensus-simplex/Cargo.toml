@@ -6,7 +6,9 @@ license.workspace = true
 description = "In-process Commonware-style Simplex BFT + ligerito-wots PQ consensus + binary-field ZODA DA engine replacing CometBFT/tower-abci"
 
 [dependencies]
+aws-lc-rs = "1.12"
 blake2b_simd = { workspace = true }
+chacha20poly1305 = { workspace = true }
 frost-core = { workspace = true }
 frost-secp256k1-tr = { workspace = true }
 frostito = { workspace = true }
