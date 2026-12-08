@@ -1680,9 +1680,33 @@ pub async fn run_simplex_node(
     // Seed unified On-Chain Asset Registry (Canonical core assets + TokenFactory launches)!
     let mut registry = OnChainRegistry::with_canonical_genesis(&chain_id);
 
-    // Seed 2 live sniper-proof fair-launch tokens so Veil /launch immediately has live curves & treasuries!
+    // Seed 3 live sniper-proof fair-launch tokens with realistic multi-candle OHLCV slot history!
     let mut launchpad = TokenLaunchpad::new();
     let boot_ms = now_unix_ms();
+    let boot_sec = (boot_ms / 1000).max(1_700_000_000);
+
+    // Helper: replay a sequence of buys/sells spaced 60s apart ending right before `boot_sec`
+    let seed_candles = |lp: &mut TokenLaunchpad, token_id: &str, script: &[(bool, u64)]| {
+        let len = script.len() as u64;
+        for (idx, &(is_buy, amt)) in script.iter().enumerate() {
+            let ts = boot_sec.saturating_sub((len - idx as u64) * 60);
+            let _ = lp.execute_uniform_slot_batch_at(
+                token_id,
+                &[BatchOrder {
+                    trader: if is_buy {
+                        format!("shielded_buyer_{idx}")
+                    } else {
+                        format!("shielded_seller_{idx}")
+                    },
+                    is_buy,
+                    amount_in: amt,
+                }],
+                (idx + 1) as u64,
+                ts,
+            );
+        }
+    };
+
     if let Ok(zpoker) = launchpad.launch_token(
         TokenLaunchParams {
             name: "ZK Poker Guild".to_string(),
@@ -1692,10 +1716,10 @@ pub async fn run_simplex_node(
             start_price_micro: 100,
             end_price_micro: 1_200,
             curve: CurveType::Exponential,
-            num_positions: 20,
+            num_positions: 24,
             fee_bps: 100,
         },
-        boot_ms,
+        boot_ms.saturating_sub(20 * 60_000),
     ) {
         let _ = registry.register_token_factory_asset(
             &zpoker.token_id,
@@ -1707,26 +1731,32 @@ pub async fn run_simplex_node(
             None,
             1,
         );
-        let _ = launchpad.execute_uniform_slot_batch(
+        seed_candles(
+            &mut launchpad,
             &zpoker.token_id,
             &[
-                BatchOrder {
-                    trader: "early_player_a".to_string(),
-                    is_buy: true,
-                    amount_in: 12_000_000,
-                },
-                BatchOrder {
-                    trader: "early_player_b".to_string(),
-                    is_buy: true,
-                    amount_in: 12_000_000,
-                },
+                (true, 6_000_000),
+                (true, 9_500_000),
+                (false, 22_000),
+                (true, 14_000_000),
+                (true, 11_000_000),
+                (false, 30_000),
+                (true, 18_000_000),
+                (true, 8_000_000),
+                (false, 25_000),
+                (true, 22_000_000),
+                (true, 15_000_000),
+                (false, 20_000),
+                (true, 26_000_000),
+                (true, 19_000_000),
+                (false, 18_000),
+                (true, 31_000_000),
             ],
-            1,
         );
         let _ = launchpad.create_proposal(
             &zpoker.token_id,
             "Fund zk.poker Tournament Escrow Prize Pool".to_string(),
-            "Allocate 100,000 micro-pZEC from keyless treasury into a 2-of-3 Penumbra nested escrow prize pool.".to_string(),
+            "Allocate 0.10 pZEC from keyless treasury into a 2-of-3 Penumbra nested escrow prize pool.".to_string(),
             GovernanceAction::FundNestedEscrowMilestone {
                 recipient_label: "zk.poker Sunday Main Event".to_string(),
                 quote_amount: 100_000,
@@ -1735,7 +1765,7 @@ pub async fn run_simplex_node(
     }
     if let Ok(shield) = launchpad.launch_token(
         TokenLaunchParams {
-            name: "Shielded Agents Collective".to_string(),
+            name: "Shielded Agents".to_string(),
             symbol: "SHIELD".to_string(),
             quote_asset: "UM".to_string(),
             total_supply: 5_000_000,
@@ -1745,7 +1775,7 @@ pub async fn run_simplex_node(
             num_positions: 24,
             fee_bps: 100,
         },
-        boot_ms.saturating_add(1),
+        boot_ms.saturating_sub(18 * 60_000),
     ) {
         let _ = registry.register_token_factory_asset(
             &shield.token_id,
@@ -1757,14 +1787,68 @@ pub async fn run_simplex_node(
             None,
             1,
         );
-        let _ = launchpad.execute_uniform_slot_batch(
+        seed_candles(
+            &mut launchpad,
             &shield.token_id,
-            &[BatchOrder {
-                trader: "shielded_builder".to_string(),
-                is_buy: true,
-                amount_in: 25_000_000,
-            }],
+            &[
+                (true, 15_000_000),
+                (true, 22_000_000),
+                (true, 18_000_000),
+                (false, 120_000),
+                (true, 35_000_000),
+                (false, 95_000),
+                (true, 40_000_000),
+                (true, 28_000_000),
+                (false, 110_000),
+                (true, 45_000_000),
+                (true, 50_000_000),
+                (false, 80_000),
+                (true, 62_000_000),
+                (true, 55_000_000),
+            ],
+        );
+    }
+    if let Ok(fomo) = launchpad.launch_token(
+        TokenLaunchParams {
+            name: "FOMO Family Shield".to_string(),
+            symbol: "FOMO".to_string(),
+            quote_asset: "pBTC".to_string(),
+            total_supply: 1_000_000,
+            start_price_micro: 20,
+            end_price_micro: 300,
+            curve: CurveType::Exponential,
+            num_positions: 24,
+            fee_bps: 100,
+        },
+        boot_ms.saturating_sub(16 * 60_000),
+    ) {
+        let _ = registry.register_token_factory_asset(
+            &fomo.token_id,
+            &fomo.asset_id,
+            &fomo.symbol,
+            &fomo.name,
+            "Zero-sniper Bitcoin-backed fair-launch community coin on Penumbra v2.",
+            None,
+            None,
             1,
+        );
+        seed_candles(
+            &mut launchpad,
+            &fomo.token_id,
+            &[
+                (true, 1_500_000),
+                (true, 2_200_000),
+                (false, 35_000),
+                (true, 3_400_000),
+                (true, 4_100_000),
+                (false, 40_000),
+                (true, 5_500_000),
+                (true, 6_800_000),
+                (false, 30_000),
+                (true, 8_200_000),
+                (true, 9_500_000),
+                (true, 11_000_000),
+            ],
         );
     }
 

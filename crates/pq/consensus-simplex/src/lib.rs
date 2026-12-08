@@ -24,7 +24,7 @@ pub use escrow::{
 };
 pub use launchpad::{
     BatchFillReceipt, BatchOrder, CurveTranche, CurveType, GovernanceAction, LaunchedToken,
-    LaunchpadError, TokenLaunchParams, TokenLaunchpad, TokenProposal,
+    LaunchpadError, TokenCandle, TokenLaunchParams, TokenLaunchpad, TokenProposal,
 };
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,

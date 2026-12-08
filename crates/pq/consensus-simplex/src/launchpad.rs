@@ -99,6 +99,18 @@ pub struct BatchOrder {
     pub amount_in: u64,
 }
 
+/// One OHLCV candlestick bucket for interactive TradingView / lightweight-charts rendering.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TokenCandle {
+    /// Unix timestamp in seconds (monotonic, compatible with `lightweight-charts` `UTCTimestamp`).
+    pub time: u64,
+    pub open_micro: u64,
+    pub high_micro: u64,
+    pub low_micro: u64,
+    pub close_micro: u64,
+    pub volume_quote: u64,
+}
+
 /// Uniform-price fill receipt proving every participant in the slot got the exact same price (sniper-proof!).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchFillReceipt {
@@ -109,6 +121,7 @@ pub struct BatchFillReceipt {
     pub fee_to_treasury: u64,
     pub uniform_clearing_price_micro: u64,
     pub slot_height: u64,
+    pub timestamp_sec: u64,
 }
 
 /// Launched TokenFactory coin with immutable bonding-curve liquidity, keyless treasury, and shielded governance.
@@ -138,11 +151,16 @@ pub struct LaunchedToken {
     pub active_operator_nft: Option<String>,
     /// Current spot price along the bonding curve (micro-quote per token).
     pub spot_price_micro: u64,
+    /// Fully diluted market cap in micro-quote (`total_supply * spot_price_micro`).
+    pub market_cap_micro: u64,
+    /// Price change percentage since launch (`(spot - start) / start * 100`).
+    pub change_pct: f64,
     /// Bonding curve completion progress (`0.0` .. `100.0`).
     pub progress_pct: f64,
     /// Total volume traded in quote micro-units.
     pub volume_quote: u64,
     pub tranches: Vec<CurveTranche>,
+    pub candles: Vec<TokenCandle>,
     pub proposals: Vec<TokenProposal>,
     pub recent_fills: Vec<BatchFillReceipt>,
     pub created_at_ms: u64,
@@ -256,6 +274,15 @@ impl TokenLaunchpad {
             });
         }
 
+        let start_sec = (now_ms / 1000).max(1_700_000_000);
+        let initial_candle = TokenCandle {
+            time: start_sec,
+            open_micro: params.start_price_micro,
+            high_micro: params.start_price_micro,
+            low_micro: params.start_price_micro,
+            close_micro: params.start_price_micro,
+            volume_quote: 0,
+        };
         let token = LaunchedToken {
             token_id: token_id.clone(),
             asset_id,
@@ -275,9 +302,12 @@ impl TokenLaunchpad {
             treasury_quote_balance: 0,
             active_operator_nft: None,
             spot_price_micro: params.start_price_micro,
+            market_cap_micro: params.total_supply.saturating_mul(params.start_price_micro),
+            change_pct: 0.0,
             progress_pct: 0.0,
             volume_quote: 0,
             tranches,
+            candles: vec![initial_candle],
             proposals: Vec::new(),
             recent_fills: Vec::new(),
             created_at_ms: now_ms,
@@ -294,11 +324,30 @@ impl TokenLaunchpad {
         orders: &[BatchOrder],
         slot_height: u64,
     ) -> Result<Vec<BatchFillReceipt>, LaunchpadError> {
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000);
+        self.execute_uniform_slot_batch_at(token_id, orders, slot_height, now_sec)
+    }
+
+    /// Execute a uniform-price slot batch at an explicit candle timestamp (seconds).
+    pub fn execute_uniform_slot_batch_at(
+        &mut self,
+        token_id: &str,
+        orders: &[BatchOrder],
+        slot_height: u64,
+        timestamp_sec: u64,
+    ) -> Result<Vec<BatchFillReceipt>, LaunchpadError> {
         let token = self
             .tokens
             .get_mut(token_id)
             .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
 
+        let prev_spot = token.spot_price_micro;
+        let mut slot_volume_quote: u64 = 0;
+        let mut slot_high = prev_spot;
+        let mut slot_low = prev_spot;
         let mut receipts = Vec::with_capacity(orders.len());
 
         // 1. Aggregate all buys in the slot -> sweep tranches once -> split output pro-rata (ZERO sniper edge!)
@@ -331,17 +380,22 @@ impl TokenLaunchpad {
                 tr.quote_reserve = tr.quote_reserve.saturating_add(cost as u64);
                 remaining_quote -= cost;
                 total_tokens_out += take as u128;
+                slot_high = slot_high.max(tr.price_micro_quote);
+                slot_low = slot_low.min(tr.price_micro_quote);
             }
             if total_tokens_out == 0 {
                 return Err(LaunchpadError::InsufficientLiquidity);
             }
             let spent_net_quote = total_net_quote - remaining_quote;
             let uniform_price = (spent_net_quote / total_tokens_out).max(1) as u64;
+            slot_high = slot_high.max(uniform_price);
+            slot_low = slot_low.min(uniform_price);
 
             for ((b, &net), &fee) in buys.iter().zip(net_per_buyer.iter()).zip(fees.iter()) {
                 let buyer_tokens = ((net as u128) * total_tokens_out / total_net_quote) as u64;
                 token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(fee);
                 token.volume_quote = token.volume_quote.saturating_add(b.amount_in);
+                slot_volume_quote = slot_volume_quote.saturating_add(b.amount_in);
                 let rec = BatchFillReceipt {
                     trader: b.trader.clone(),
                     is_buy: true,
@@ -350,6 +404,7 @@ impl TokenLaunchpad {
                     fee_to_treasury: fee,
                     uniform_clearing_price_micro: uniform_price,
                     slot_height,
+                    timestamp_sec,
                 };
                 token.recent_fills.insert(0, rec.clone());
                 receipts.push(rec);
@@ -383,18 +438,23 @@ impl TokenLaunchpad {
                 tr.quote_reserve = tr.quote_reserve.saturating_sub(payout as u64);
                 rem_tokens -= give_back as u128;
                 total_gross_quote += payout;
+                slot_high = slot_high.max(tr.price_micro_quote);
+                slot_low = slot_low.min(tr.price_micro_quote);
             }
             let sold_tokens = total_tokens_in - rem_tokens;
             if sold_tokens == 0 {
                 return Err(LaunchpadError::InsufficientLiquidity);
             }
             let uniform_price = (total_gross_quote / sold_tokens).max(1) as u64;
+            slot_high = slot_high.max(uniform_price);
+            slot_low = slot_low.min(uniform_price);
             for s in &sells {
                 let gross = ((s.amount_in as u128) * total_gross_quote / total_tokens_in) as u64;
                 let fee = ((gross as u128) * (token.fee_bps as u128) / 10_000) as u64;
                 let net_out = gross.saturating_sub(fee);
                 token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(fee);
                 token.volume_quote = token.volume_quote.saturating_add(gross);
+                slot_volume_quote = slot_volume_quote.saturating_add(gross);
                 let rec = BatchFillReceipt {
                     trader: s.trader.clone(),
                     is_buy: false,
@@ -403,6 +463,7 @@ impl TokenLaunchpad {
                     fee_to_treasury: fee,
                     uniform_clearing_price_micro: uniform_price,
                     slot_height,
+                    timestamp_sec,
                 };
                 token.recent_fills.insert(0, rec.clone());
                 receipts.push(rec);
@@ -410,20 +471,53 @@ impl TokenLaunchpad {
             token.circulating_supply = token.circulating_supply.saturating_sub(sold_tokens as u64);
         }
 
-        // Update spot price & bonding-curve progress
+        // Update spot price, market cap, % change, progress, and OHLCV candle!
         token.spot_price_micro = token
             .tranches
             .iter()
             .find(|t| t.token_reserve > 0)
             .map(|t| t.price_micro_quote)
             .unwrap_or(token.end_price_micro);
+        token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
+        token.change_pct = if token.start_price_micro > 0 {
+            ((token.spot_price_micro as f64 - token.start_price_micro as f64)
+                / (token.start_price_micro as f64))
+                * 100.0
+        } else {
+            0.0
+        };
         token.progress_pct = if token.total_supply > 0 {
             ((token.circulating_supply + token.burned_supply) as f64 / token.total_supply as f64)
                 * 100.0
         } else {
             0.0
         };
-        token.recent_fills.truncate(20);
+
+        let close_p = token.spot_price_micro;
+        slot_high = slot_high.max(close_p);
+        slot_low = slot_low.min(close_p);
+        // Ensure strictly monotonic candle timestamps for lightweight-charts!
+        let last_time = token.candles.last().map(|c| c.time).unwrap_or(0);
+        if let Some(last) = token.candles.last_mut().filter(|c| timestamp_sec <= c.time + 2) {
+            last.high_micro = last.high_micro.max(slot_high);
+            last.low_micro = last.low_micro.min(slot_low);
+            last.close_micro = close_p;
+            last.volume_quote = last.volume_quote.saturating_add(slot_volume_quote);
+        } else {
+            let candle_time = timestamp_sec.max(last_time + 3);
+            token.candles.push(TokenCandle {
+                time: candle_time,
+                open_micro: prev_spot,
+                high_micro: slot_high,
+                low_micro: slot_low,
+                close_micro: close_p,
+                volume_quote: slot_volume_quote,
+            });
+            if token.candles.len() > 240 {
+                token.candles.remove(0);
+            }
+        }
+        token.recent_fills.truncate(30);
         Ok(receipts)
     }
 
