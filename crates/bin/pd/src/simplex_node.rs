@@ -18,12 +18,13 @@ use axum::{
 use cnidarium::Storage;
 use penumbra_consensus_simplex::{
     encode_block_da, reconstruct_and_verify, verify_deposit_quorum_via_proxy, verify_finality_cert,
-    BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo,
-    DepositAttestation, DepositQuorumCert, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry,
-    EscrowProxyScope, EscrowSecurityBudget, EscrowSlashFault, FrostCustodySignature,
-    SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation,
-    ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock,
-    SEAT_ALICE, SEAT_BOB,
+    BatchFillReceipt, BatchOrder, BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CurveType,
+    CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert, DisputeClaim,
+    DisputeVerdictCert, EscrowProxyRegistry, EscrowProxyScope, EscrowSecurityBudget,
+    EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken, SimplexBlockHeader,
+    SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation, TokenLaunchParams,
+    TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom,
+    ZodaConfig, ZodaEncodedBlock, SEAT_ALICE, SEAT_BOB,
 };
 use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use penumbra_sdk_app::genesis::{AppState, Content as GenesisContent};
@@ -376,6 +377,44 @@ struct EscrowSlashProxyRequest {
     fault_kind: String,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct LaunchTradeRequest {
+    token_id: String,
+    trader: Option<String>,
+    is_buy: bool,
+    amount_in: u64,
+    simulate_sniper_race: Option<bool>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct LaunchTradeResponse {
+    fills: Vec<BatchFillReceipt>,
+    token: LaunchedToken,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LaunchProposeRequest {
+    token_id: String,
+    title: String,
+    description: String,
+    action: GovernanceAction,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LaunchVoteRequest {
+    token_id: String,
+    proposal_id: u64,
+    voter_secret_tag: String,
+    voting_power: u64,
+    support: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LaunchExecuteRequest {
+    token_id: String,
+    proposal_id: u64,
+}
+
 struct PqBridgeState {
     pool: PqShieldedPool,
     zcash_frost: ZcashFrostCommittee,
@@ -390,6 +429,7 @@ struct PqBridgeState {
     room_records: BTreeMap<String, EscrowRoomDto>,
     deposits: Vec<EscrowDepositReceipt>,
     withdrawals: Vec<EscrowWithdrawReceipt>,
+    launchpad: TokenLaunchpad,
     custody_info: CustodyEpochInfo,
     zoda_cfg: ZodaConfig,
     height: u64,
@@ -1258,6 +1298,118 @@ async fn handle_escrow_proxy_slash(
     Ok(Json(build_escrow_info(&g)))
 }
 
+async fn handle_launch_tokens(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<Vec<LaunchedToken>>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut list: Vec<LaunchedToken> = g.launchpad.tokens.values().cloned().collect();
+    list.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    Ok(Json(list))
+}
+
+async fn handle_launch_create(
+    State(st): State<PqHttpState>,
+    Json(params): Json<TokenLaunchParams>,
+) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let tok = g
+        .launchpad
+        .launch_token(params, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(tok))
+}
+
+async fn handle_launch_trade(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchTradeRequest>,
+) -> std::result::Result<Json<LaunchTradeResponse>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let trader = req.trader.unwrap_or_else(|| "shielded_user".to_string());
+    let mut orders = Vec::new();
+    if req.is_buy && req.simulate_sniper_race.unwrap_or(false) {
+        orders.push(BatchOrder {
+            trader: "mev_sniper_bot".to_string(),
+            is_buy: true,
+            amount_in: req.amount_in,
+        });
+    }
+    orders.push(BatchOrder {
+        trader,
+        is_buy: req.is_buy,
+        amount_in: req.amount_in,
+    });
+    let fills = g
+        .launchpad
+        .execute_uniform_slot_batch(&req.token_id, &orders, height)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let token = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".to_string()))?;
+    Ok(Json(LaunchTradeResponse { fills, token }))
+}
+
+async fn handle_launch_propose(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchProposeRequest>,
+) -> std::result::Result<Json<TokenProposal>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let prop = g
+        .launchpad
+        .create_proposal(&req.token_id, req.title, req.description, req.action)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(prop))
+}
+
+async fn handle_launch_vote(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchVoteRequest>,
+) -> std::result::Result<Json<TokenProposal>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let nf = blake3_hash(
+        b"penumbra2-shielded-gov-vote-nf",
+        format!("{}:{}:{}", req.token_id, req.proposal_id, req.voter_secret_tag).as_bytes(),
+    );
+    let prop = g
+        .launchpad
+        .cast_shielded_vote(&req.token_id, req.proposal_id, nf, req.voting_power, req.support)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(prop))
+}
+
+async fn handle_launch_execute(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchExecuteRequest>,
+) -> std::result::Result<Json<TokenProposal>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let prop = g
+        .launchpad
+        .execute_proposal(&req.token_id, req.proposal_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(prop))
+}
+
 async fn handle_pq_zoda_verify_latest(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
@@ -1421,6 +1573,74 @@ pub async fn run_simplex_node(
     let total_vp: u64 = default_stakes.iter().sum();
     let security_budget = EscrowSecurityBudget::default_devnet(total_vp.saturating_mul(100));
 
+    // Seed 2 live sniper-proof fair-launch tokens so Veil /launch immediately has live curves & treasuries!
+    let mut launchpad = TokenLaunchpad::new();
+    let boot_ms = now_unix_ms();
+    if let Ok(zpoker) = launchpad.launch_token(
+        TokenLaunchParams {
+            name: "ZK Poker Guild".to_string(),
+            symbol: "ZPOKER".to_string(),
+            quote_asset: "pZEC".to_string(),
+            total_supply: 1_000_000,
+            start_price_micro: 100,
+            end_price_micro: 1_200,
+            curve: CurveType::Exponential,
+            num_positions: 20,
+            fee_bps: 100,
+        },
+        boot_ms,
+    ) {
+        let _ = launchpad.execute_uniform_slot_batch(
+            &zpoker.token_id,
+            &[
+                BatchOrder {
+                    trader: "early_player_a".to_string(),
+                    is_buy: true,
+                    amount_in: 12_000_000,
+                },
+                BatchOrder {
+                    trader: "early_player_b".to_string(),
+                    is_buy: true,
+                    amount_in: 12_000_000,
+                },
+            ],
+            1,
+        );
+        let _ = launchpad.create_proposal(
+            &zpoker.token_id,
+            "Fund zk.poker Tournament Escrow Prize Pool".to_string(),
+            "Allocate 100,000 micro-pZEC from keyless treasury into a 2-of-3 Penumbra nested escrow prize pool.".to_string(),
+            GovernanceAction::FundNestedEscrowMilestone {
+                recipient_label: "zk.poker Sunday Main Event".to_string(),
+                quote_amount: 100_000,
+            },
+        );
+    }
+    if let Ok(shield) = launchpad.launch_token(
+        TokenLaunchParams {
+            name: "Shielded Agents Collective".to_string(),
+            symbol: "SHIELD".to_string(),
+            quote_asset: "UM".to_string(),
+            total_supply: 5_000_000,
+            start_price_micro: 50,
+            end_price_micro: 500,
+            curve: CurveType::Linear,
+            num_positions: 24,
+            fee_bps: 100,
+        },
+        boot_ms.saturating_add(1),
+    ) {
+        let _ = launchpad.execute_uniform_slot_batch(
+            &shield.token_id,
+            &[BatchOrder {
+                trader: "shielded_builder".to_string(),
+                is_buy: true,
+                amount_in: 25_000_000,
+            }],
+            1,
+        );
+    }
+
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
         zcash_frost,
@@ -1435,6 +1655,7 @@ pub async fn run_simplex_node(
         room_records: BTreeMap::new(),
         deposits: Vec::new(),
         withdrawals: Vec::new(),
+        launchpad,
         custody_info,
         zoda_cfg,
         height: current_height,
@@ -1737,6 +1958,12 @@ pub async fn run_simplex_node(
         .route("/escrow/room/settle", post(handle_escrow_room_settle))
         .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
         .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
+        .route("/launch/tokens", get(handle_launch_tokens))
+        .route("/launch/create", post(handle_launch_create))
+        .route("/launch/trade", post(handle_launch_trade))
+        .route("/launch/propose", post(handle_launch_propose))
+        .route("/launch/vote", post(handle_launch_vote))
+        .route("/launch/execute", post(handle_launch_execute))
         .layer(CorsLayer::permissive())
         .with_state(pq_http_state);
 

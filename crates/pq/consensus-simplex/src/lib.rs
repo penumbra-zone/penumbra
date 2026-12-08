@@ -3,6 +3,7 @@
 
 pub mod custody;
 pub mod escrow;
+pub mod launchpad;
 pub mod p2p;
 pub mod pq_transport;
 pub mod proxy;
@@ -19,6 +20,10 @@ pub use escrow::{
     verify_dispute_verdict, BitcoinNestedEscrowRoom, DisputeClaim, DisputeVerdictCert,
     EscrowError, EscrowSettlementSignature, ZcashNestedEscrowRoom, SEAT_ALICE, SEAT_BOB,
     SEAT_PENUMBRA,
+};
+pub use launchpad::{
+    BatchFillReceipt, BatchOrder, CurveTranche, CurveType, GovernanceAction, LaunchedToken,
+    LaunchpadError, TokenLaunchParams, TokenLaunchpad, TokenProposal,
 };
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
