@@ -5,7 +5,35 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::marker::PhantomData;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+struct PerfTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: Instant,
+}
+
+impl PerfTimer {
+    #[inline]
+    fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_secs_f64() * 1000.0
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0.0
+        }
+    }
+}
 
 use ligerito::eval_proof::EvalClaim;
 use ligerito::{
@@ -411,7 +439,7 @@ impl PqTxProver {
             .collect();
 
         // 3. Prove ONE Ligerito HVZK proof over the entire transaction witness
-        let t_prove = Instant::now();
+        let t_prove = PerfTimer::start();
         let mut fs = FiatShamir::new_blake3();
         fs.absorb_bytes(b"penumbra2-tx-hvzk-v1", &effect_hash);
         let mut rng = rand::thread_rng();
@@ -425,18 +453,18 @@ impl PqTxProver {
             &mut rng,
         )
         .map_err(|e| PqPoolError::LigeritoError(format!("{e:?}")))?;
-        let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
+        let prove_ms = t_prove.elapsed_ms();
 
         let proof_bytes = proof_to_bytes(&proof)
             .map_err(|e| PqPoolError::LigeritoError(format!("serialize: {e:?}")))?;
 
         // 4. Sign effect_hash with each spent note's unique 272 B WOTS+C keypair
-        let t_wots = Instant::now();
+        let t_wots = PerfTimer::start();
         let spend_auths: Vec<NoteWotsAuth> = spend_kps
             .iter()
             .map(|kp| NoteWotsAuth::sign(kp, &effect_hash))
             .collect();
-        let wots_ms = t_wots.elapsed().as_secs_f64() * 1000.0;
+        let wots_ms = t_wots.elapsed_ms();
         let wots_bytes: usize = spend_auths.iter().map(|a| a.sig_bytes.len() + 16 + 24).sum();
 
         let tx = PqTransaction {
@@ -492,7 +520,7 @@ pub fn verify_tx_independent(
     valid_anchors: &HashSet<Hash32>,
     is_nullifier_spent: impl Fn(&Nullifier) -> bool,
 ) -> Result<TxVerifyMetrics, PqPoolError> {
-    let t0 = Instant::now();
+    let t0 = PerfTimer::start();
 
     if !valid_anchors.contains(&tx.body.anchor_root) {
         return Err(PqPoolError::UnknownAnchor);
@@ -567,7 +595,7 @@ pub fn verify_tx_independent(
     }
 
     Ok(TxVerifyMetrics {
-        verify_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        verify_ms: t0.elapsed_ms(),
         ligerito_ok: true,
         wots_ok: true,
         balance_ok: true,

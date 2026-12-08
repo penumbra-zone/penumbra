@@ -1,0 +1,20 @@
+[package]
+name = "penumbra-pq-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser WASM client prover & zero-trust verifier for penumbra-2 (Ligerito HVZK + per-note 272 B WOTS+C) used by zafu-beta and penumbra-web"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+hex = { workspace = true }
+js-sys = "0.3"
+penumbra-pq-pool = { path = "../pq-pool", default-features = false }
+postcard = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+wasm-bindgen = "=0.2.129"

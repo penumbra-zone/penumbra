@@ -452,6 +452,7 @@ pub async fn run_pq_devnet(
         .route("/submit_tx", post(handle_submit_tx))
         .route("/sign_withdrawal", post(handle_sign_withdrawal))
         .route("/zoda_verify_latest", get(handle_zoda_verify_latest))
+        .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(rpc_bind)
@@ -634,6 +635,7 @@ pub async fn run_pq_node(
         .route("/witness/:pos", get(handle_p2p_witness))
         .route("/submit_tx", post(handle_p2p_submit_tx))
         .route("/zoda_shard", get(handle_p2p_zoda_shard))
+        .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(handle);
 
     let listener = tokio::net::TcpListener::bind(rpc_bind)

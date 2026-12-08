@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "penumbra-2 post-quantum shielded pool: Ligerito HVZK unified tx proofs, per-note 272 B BLAKE3 WOTS+C, Tachyon bounded nullifiers, DEX swap & pZEC/pBTC FROST bridge hooks"
 
+[features]
+default = ["parallel"]
+parallel = ["ligerito/parallel"]
+
 [dependencies]
 ligerito = { workspace = true }
 ligerito-binary-fields = { workspace = true }
