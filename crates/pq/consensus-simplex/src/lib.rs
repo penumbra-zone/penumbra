@@ -15,7 +15,7 @@ pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
     spawn_p2p_simplex_node,
 };
-pub use qmdb::{QmdbError, QmdbOp, QmdbStore};
+pub use qmdb::{verify_qmdb_inclusion, QmdbError, QmdbInclusionProof, QmdbOp, QmdbStore};
 pub use simplex::{
     detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
     ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,
@@ -160,5 +160,103 @@ mod tests {
         let bsig = btc_e0.sign_withdrawal(&[1, 2, 3, 5, 6], b"pBTC-taproot-sighash-32bytes!!!!").unwrap();
         assert!(bsig.verified);
         assert_eq!(bsig.signature_bytes.len(), 64);
+    }
+
+    #[test]
+    fn test_ibcv2_evm_bridge_with_qmdb_mmr_inclusion_proof() {
+        // End-to-end zero-Cosmos-IBCv1 EVM bridge test:
+        // Ethereum L1 (chain 1) USDC deposit -> penumbra-2 Ligerito HVZK -> Base L2 (chain 8453)
+        // withdrawal -> committed into pure-Rust QMDB -> verified via BLAKE3 MMR inclusion proof!
+        let usdc = asset_id_from_denom("USDC");
+        let eth_usdc_contract = [0xA0u8; 20];
+        let base_usdc_contract = [0x83u8; 20];
+        let alice = PqSpendKey::from_seed([0xE1u8; 32]);
+        let prover = PqTxProver::new();
+        let mut pool = PqShieldedPool::new();
+
+        // 1. Inbound IBC v2 deposit from Ethereum L1 (evm_chain_id=1, packet_seq=0)
+        let note_in = PqNote::new(usdc, 500_000, alice.address(0), [0x11u8; 32]);
+        let (tx_in, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![note_in.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::IbcV2EvmMint {
+                        evm_chain_id: 1,
+                        token_contract: eth_usdc_contract,
+                        asset_id: usdc,
+                        amount: 500_000,
+                        packet_seq: 0,
+                        evm_state_proof_hash: [0xEEu8; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&tx_in).unwrap();
+
+        // Replay of the exact same (evm_chain_id=1, packet_seq=0) MUST fail!
+        assert!(pool.apply_tx(&tx_in).is_err());
+
+        // 2. Outbound IBC v2 burn to Base L2 (evm_chain_id=8453) with 272 B WOTS+C spend auth
+        let bob_evm = [0xB0u8; 20];
+        let (tx_out, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: note_in,
+                        position: 0,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 199_990, alice.address(1), [0x22u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![
+                        ExternalValueFlow::IbcV2EvmBurn {
+                            evm_chain_id: 8453,
+                            token_contract: base_usdc_contract,
+                            asset_id: usdc,
+                            amount: 300_000,
+                            recipient_evm_addr: bob_evm,
+                        },
+                        ExternalValueFlow::Fee {
+                            asset_id: usdc,
+                            amount: 10,
+                        },
+                    ],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&tx_out).unwrap();
+        assert_eq!(pool.pending_ibcv2_packets.len(), 1);
+        let pkt = &pool.pending_ibcv2_packets[0];
+        assert_eq!(pkt.evm_chain_id, 8453);
+        assert_eq!(pkt.amount, 300_000);
+        assert_eq!(pkt.qmdb_key(), b"ibcv2/packets/8453/0");
+
+        // 3. Commit outbound packet into pure-Rust QMDB and verify BLAKE3 MMR inclusion proof!
+        let tmp = std::env::temp_dir().join(format!(
+            "penumbra2-ibcv2-qmdb-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut db = QmdbStore::open(&tmp).unwrap();
+        let pkt_bytes = postcard::to_allocvec(pkt).unwrap();
+        db.put(pkt.qmdb_key(), pkt_bytes.clone()).unwrap();
+        let qmdb_root = db.commit().unwrap();
+        let proof = db.prove_inclusion(&pkt.qmdb_key()).unwrap();
+        assert!(verify_qmdb_inclusion(&qmdb_root, &pkt.qmdb_key(), &pkt_bytes, &proof));
+
+        // 1-bit amount tamper MUST fail Ethereum light-client QMDB MMR verification!
+        let mut tampered = pkt_bytes.clone();
+        tampered[0] ^= 1;
+        assert!(!verify_qmdb_inclusion(&qmdb_root, &pkt.qmdb_key(), &tampered, &proof));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

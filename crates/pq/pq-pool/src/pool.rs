@@ -21,6 +21,25 @@ pub struct PendingFrostWithdrawal {
     pub tx_effect_hash: Hash32,
 }
 
+/// Outbound IBC v2 EVM packet committed into QMDB (`ibcv2/packets/{evm_chain_id}/{sequence}`)
+/// for trustless BLAKE3 MMR inclusion verification on Ethereum / Base / Arbitrum / BNB Chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingIbcV2Packet {
+    pub sequence: u64,
+    pub evm_chain_id: u64,
+    pub token_contract: [u8; 20],
+    pub asset_id: AssetId,
+    pub amount: u64,
+    pub recipient_evm_addr: [u8; 20],
+    pub tx_effect_hash: Hash32,
+}
+
+impl PendingIbcV2Packet {
+    pub fn qmdb_key(&self) -> Vec<u8> {
+        format!("ibcv2/packets/{}/{}", self.evm_chain_id, self.sequence).into_bytes()
+    }
+}
+
 /// Live `penumbra-2` post-quantum shielded pool state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqShieldedPool {
@@ -34,6 +53,11 @@ pub struct PqShieldedPool {
     pub turnstile_migrated: BTreeMap<AssetId, u64>,
     pub penumbra1_spent_nfs: HashSet<Hash32>,
     pub pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
+    /// Replay-protection set for inbound IBC v2 EVM deposits `(evm_chain_id, packet_seq)`.
+    pub ibcv2_received_packets: HashSet<(u64, u64)>,
+    /// Outbound IBC v2 EVM withdrawal packets (committed into QMDB for MMR inclusion proofs).
+    pub pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
+    pub next_ibcv2_sequence: u64,
 }
 
 impl Default for PqShieldedPool {
@@ -56,6 +80,9 @@ impl PqShieldedPool {
             turnstile_migrated: BTreeMap::new(),
             penumbra1_spent_nfs: HashSet::new(),
             pending_frost_withdrawals: Vec::new(),
+            ibcv2_received_packets: HashSet::new(),
+            pending_ibcv2_packets: Vec::new(),
+            next_ibcv2_sequence: 0,
         }
     }
 
@@ -69,23 +96,34 @@ impl PqShieldedPool {
             self.nullifiers.contains_active(nf)
         })?;
 
-        // Enforce PoolMigrate turnstile caps & no duplicate penumbra-1 migrations
+        // Enforce PoolMigrate turnstile caps & replay protection on penumbra-1 & IBC v2 EVM deposits
         for flow in &tx.body.external_flows {
-            if let ExternalValueFlow::PoolMigrateIn {
-                asset_id,
-                amount,
-                penumbra1_nullifier,
-            } = flow
-            {
-                if self.penumbra1_spent_nfs.contains(penumbra1_nullifier) {
-                    return Err(PqPoolError::NullifierAlreadySpent);
-                }
-                if let Some(&cap) = self.turnstile_caps.get(asset_id) {
-                    let cur = self.turnstile_migrated.get(asset_id).copied().unwrap_or(0);
-                    if cur.saturating_add(*amount) > cap {
-                        return Err(PqPoolError::TurnstileCapExceeded);
+            match flow {
+                ExternalValueFlow::PoolMigrateIn {
+                    asset_id,
+                    amount,
+                    penumbra1_nullifier,
+                } => {
+                    if self.penumbra1_spent_nfs.contains(penumbra1_nullifier) {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    if let Some(&cap) = self.turnstile_caps.get(asset_id) {
+                        let cur = self.turnstile_migrated.get(asset_id).copied().unwrap_or(0);
+                        if cur.saturating_add(*amount) > cap {
+                            return Err(PqPoolError::TurnstileCapExceeded);
+                        }
                     }
                 }
+                ExternalValueFlow::IbcV2EvmMint {
+                    evm_chain_id,
+                    packet_seq,
+                    ..
+                } => {
+                    if self.ibcv2_received_packets.contains(&(*evm_chain_id, *packet_seq)) {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -118,6 +156,32 @@ impl PqShieldedPool {
                         asset_id: *asset_id,
                         amount: *amount,
                         destination_addr_hash: *destination_addr_hash,
+                        tx_effect_hash: effect_hash,
+                    });
+                }
+                ExternalValueFlow::IbcV2EvmMint {
+                    evm_chain_id,
+                    packet_seq,
+                    ..
+                } => {
+                    self.ibcv2_received_packets.insert((*evm_chain_id, *packet_seq));
+                }
+                ExternalValueFlow::IbcV2EvmBurn {
+                    evm_chain_id,
+                    token_contract,
+                    asset_id,
+                    amount,
+                    recipient_evm_addr,
+                } => {
+                    let sequence = self.next_ibcv2_sequence;
+                    self.next_ibcv2_sequence += 1;
+                    self.pending_ibcv2_packets.push(PendingIbcV2Packet {
+                        sequence,
+                        evm_chain_id: *evm_chain_id,
+                        token_contract: *token_contract,
+                        asset_id: *asset_id,
+                        amount: *amount,
+                        recipient_evm_addr: *recipient_evm_addr,
                         tx_effect_hash: effect_hash,
                     });
                 }

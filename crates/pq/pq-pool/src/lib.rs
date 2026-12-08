@@ -10,7 +10,7 @@ pub use keys::{
     asset_id_from_denom, blake3_hash, derive_epoch_nullifier, AssetId, Hash32, NoteCommitment,
     NoteWotsAuth, Nullifier, PqAddress, PqNote, PqSpendKey,
 };
-pub use pool::{PendingFrostWithdrawal, PqShieldedPool};
+pub use pool::{PendingFrostWithdrawal, PendingIbcV2Packet, PqShieldedPool};
 pub use tree::{
     BatchSwapOutputAccumulator, BatchSwapOutputData, MerklePath, PqStateTree,
     TachyonNullifierAccumulator, TREE_DEPTH,

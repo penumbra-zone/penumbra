@@ -1239,6 +1239,16 @@ impl SimplexP2pActor {
             let _ = db.put(b"checkpoint".to_vec(), cp_bytes);
             let _ = db.put(b"state_root".to_vec(), self.app.pool.state_root().to_vec());
             let _ = db.put(b"zoda_root".to_vec(), self.last_zoda_root.to_vec());
+            // Commit every outbound IBC v2 EVM packet under `ibcv2/packets/<evm_chain_id>/<seq>`
+            // so Ethereum / L2 / BNB light clients can verify BLAKE3 MMR inclusion proofs directly!
+            for pkt in &self.app.pool.pending_ibcv2_packets {
+                let key = pkt.qmdb_key();
+                if db.get(&key).is_none() {
+                    if let Ok(val) = postcard::to_allocvec(pkt) {
+                        let _ = db.put(key, val);
+                    }
+                }
+            }
             let _ = db.commit();
             // Auto-compact superseded QMDB records on epoch boundaries so disk stays bounded!
             if self.height > 0 && self.height % self.app.blocks_per_epoch == 0 {

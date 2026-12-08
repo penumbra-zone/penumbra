@@ -110,6 +110,25 @@ pub enum ExternalValueFlow {
         amount: u64,
         destination_addr_hash: Hash32,
     },
+    /// IBC v2 EVM deposit (Ethereum=1, Base=8453, Arbitrum=42161, BNB=56) verified via EVM light client
+    /// state proof, minting shielded ERC-20 / ETH directly into `penumbra-2` (zero Cosmos IBC v1!).
+    IbcV2EvmMint {
+        evm_chain_id: u64,
+        token_contract: [u8; 20],
+        asset_id: AssetId,
+        amount: u64,
+        packet_seq: u64,
+        evm_state_proof_hash: Hash32,
+    },
+    /// IBC v2 EVM withdrawal burning `penumbra-2` notes and committing an outbound packet into
+    /// QMDB (`ibcv2/packets/{evm_chain_id}/{seq}`) proven via BLAKE3 MMR inclusion proof.
+    IbcV2EvmBurn {
+        evm_chain_id: u64,
+        token_contract: [u8; 20],
+        asset_id: AssetId,
+        amount: u64,
+        recipient_evm_addr: [u8; 20],
+    },
     /// Explicit transaction fee paid in public visible balance.
     Fee { asset_id: AssetId, amount: u64 },
 }
@@ -240,10 +259,12 @@ fn compute_and_check_balance(
     for flow in external_flows {
         match flow {
             ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
-            | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. } => {
+            | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. } => {
                 *visible.entry(*asset_id).or_default() += *amount as i128;
             }
             ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
             | ExternalValueFlow::Fee { asset_id, amount } => {
                 *visible.entry(*asset_id).or_default() -= *amount as i128;
             }
@@ -546,10 +567,12 @@ pub fn verify_tx_independent(
     for flow in &tx.body.external_flows {
         match flow {
             ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
-            | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. } => {
+            | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. } => {
                 *expected_vis.entry(*asset_id).or_default() += *amount as i128;
             }
             ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
             | ExternalValueFlow::Fee { asset_id, amount } => {
                 *expected_vis.entry(*asset_id).or_default() -= *amount as i128;
             }

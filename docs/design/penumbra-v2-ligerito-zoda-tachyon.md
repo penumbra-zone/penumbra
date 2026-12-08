@@ -296,3 +296,22 @@ Measured on AMD Ryzen 9 7945HX (runtime AVX-512 + `VPCLMULQDQ`) and browser WASM
 3. **Recursive Ligerito Verifier Circuit**: Implement and benchmark the recursive Ligerito verifier (for block aggregators) in `ligerito` + `pvm2-prover` to confirm exact AVX-512 block-proving latency at `n = 100..500` tx/block.
 4. **PQ Threshold Custody**: Per-note WOTS+C solves single-signer & hardware-wallet custody cleanly, but `t-of-n` threshold spend authorization without a trusted dealer remains an open research item (candidate: threshold hash-based signing via MPC over BLAKE3 or threshold lattice signatures).
 5. **PQ Light-Client / Oblivious Scanning**: Choose between ZODA-backed oblivious sync servers (Tachyon model) vs RLWE Oblivious Message Retrieval (OMR) to replace Decaf377 S-FMD without leaking wallet access patterns.
+
+---
+
+## 11. Final End-State Stack: Dropping IBC v1 for IBC v2 (Ethereum / EVM) + FROST + Pure QMDB
+
+The single largest legacy burden in Penumbra v1 is **Cosmos IBC v1** (ICS-23 JMT proofs, CometBFT light clients, and frequent `ibc-recovery` migrations for Cosmos chains). Because real crypto liquidity sits on **Ethereum / EVM L2s / BNB**, **Bitcoin**, and **Zcash**, `penumbra-2` **deprecates Cosmos IBC v1 entirely** after a finite 60–90 day unwind/exit window:
+
+| Layer | Legacy Penumbra v1 | Final `penumbra-2` End-State |
+|---|---|---|
+| **Consensus** | Go CometBFT + `tower-abci` (~5 s) | **Commonware-style Simplex BFT** (`ligerito-wots` PQ votes: 368 B Notarize, 144 B Finalize/Nullify/Fault) + **3 s JAM-style deterministic slot clock** |
+| **Validator P2P** | Classical Noise / Ed25519 | **1-RTT Hybrid `X25519 + ML-KEM-768 + ChaCha20-Poly1305`** (`aws-lc-rs` FIPS 203, zero X.509) |
+| **Data Availability** | Unbounded `blockstore.db` | **Binary-field ZODA (`k=3, n=7`)**, pruned after 7–14 day DA/unbonding window |
+| **State Database** | `cnidarium` JMT + C++ RocksDB (~25 GB pruned) | **Pure-Rust QMDB** (append-only log + BLAKE3 MMR + active-location bitmap + MMR inclusion proofs; **~1–3 GB bounded forever**, zero RocksDB/ICS-23) |
+| **Shielded Pool & DEX** | Groth16 + decaf377 + unbounded nullifiers (~50 MB keys) | **Ligerito HVZK + per-note 272 B WOTS+C + Tachyon** (**568 KB** browser WASM prover, ~15–60 ms prove, ~0.94 ms verify) |
+| **Bridges** | Cosmos IBC v1 (Cosmos Hub / Osmosis / Noble / Celestia) | **IBC v2 (Ethereum L1 / Base / Arbitrum / BNB Chain)** via QMDB MMR / ZK light-client proofs (`ETH`, `USDC`, `USDT`, `WBTC`) + **5-of-7 `frostito` Validator Custody** (`pZEC` Orchard & `pBTC` Taproot) |
+
+### IBC v1 Sunset & Zero-Loss Migration Path
+1. **60–90 Day Exit Window**: Legacy `penumbra-1` IBC v1 withdrawals stay open (while `penumbra-1` shielded outputs are frozen) so users can either withdraw Cosmos IBC v1 assets (`Noble USDC`, `ATOM`, `OSMO`, `TIA`) back to Cosmos OR swap directly into `ETH/EVM USDC`, `UM`, `pZEC`, or `pBTC` on the DEX.
+2. **IBC v1 Retirement**: Once the exit window closes, IBC v1 channels, `tendermint-light-client-verifier`, `ics23`, and `cnidarium`/RocksDB are removed completely. All outbound IBC v2 EVM packets (`ibcv2/packets/<chain>/<seq>`) are authenticated directly via **QMDB BLAKE3 MMR inclusion proofs** (wrapped in a compact finality proof for the Ethereum/L2 IBC v2 Solidity light client).

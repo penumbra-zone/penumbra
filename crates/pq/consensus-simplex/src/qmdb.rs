@@ -48,10 +48,12 @@ fn mmr_hash_parent(left: &Hash32, right: &Hash32) -> Hash32 {
     blake3_hash(b"penumbra2-qmdb-mmr-node-v1", &buf)
 }
 
-/// Compact BLAKE3 Merkle Mountain Range (O(log N) peaks in RAM, O(1) amortized appends).
+/// Compact BLAKE3 Merkle Mountain Range with full level storage for O(log N) IBC v2 inclusion proofs.
 #[derive(Clone, Debug, Default)]
 struct Blake3Mmr {
     peaks: Vec<Option<Hash32>>,
+    /// `levels[0]` holds leaf hashes, `levels[h]` holds level-`h` internal nodes.
+    levels: Vec<Vec<Hash32>>,
     leaf_count: u64,
 }
 
@@ -60,6 +62,11 @@ impl Blake3Mmr {
         let mut cur = leaf;
         let mut h = 0usize;
         loop {
+            if h == self.levels.len() {
+                self.levels.push(Vec::new());
+            }
+            self.levels[h].push(cur);
+
             if h == self.peaks.len() {
                 self.peaks.push(Some(cur));
                 break;
@@ -75,17 +82,150 @@ impl Blake3Mmr {
         self.leaf_count += 1;
     }
 
-    fn root(&self) -> Hash32 {
-        let mut bag = Vec::new();
-        bag.extend_from_slice(&self.leaf_count.to_le_bytes());
+    fn non_empty_peaks(&self) -> Vec<(u8, Hash32)> {
+        let mut out = Vec::new();
         for (h, peak) in self.peaks.iter().enumerate() {
             if let Some(p) = peak {
-                bag.push(h as u8);
-                bag.extend_from_slice(p);
+                out.push((h as u8, *p));
             }
         }
-        blake3_hash(b"penumbra2-qmdb-mmr-bag-v1", &bag)
+        out
     }
+
+    fn root(&self) -> Hash32 {
+        bag_mmr_peaks(self.leaf_count, &self.non_empty_peaks())
+    }
+
+    /// Generate an O(log N) Merkle branch proving `location` belongs to its exact MMR mountain peak.
+    fn prove_leaf(&self, location: u64) -> Option<(u8, Vec<Hash32>, Vec<(u8, Hash32)>)> {
+        if location >= self.leaf_count {
+            return None;
+        }
+        // Peaks are ordered tallest -> shortest in leaf-offset order.
+        let mut peaks_desc: Vec<(u8, Hash32)> = self.non_empty_peaks();
+        peaks_desc.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut start = 0u64;
+        let mut target_h = None;
+        for (h, _) in &peaks_desc {
+            let size = 1u64 << (*h as u32);
+            if location < start + size {
+                target_h = Some(*h);
+                break;
+            }
+            start += size;
+        }
+        let peak_h = target_h?;
+        let mut siblings = Vec::with_capacity(peak_h as usize);
+        let mut idx = location as usize;
+        for lvl in 0..(peak_h as usize) {
+            let sib_idx = idx ^ 1;
+            let sib = *self.levels.get(lvl)?.get(sib_idx)?;
+            siblings.push(sib);
+            idx >>= 1;
+        }
+        Some((peak_h, siblings, self.non_empty_peaks()))
+    }
+}
+
+fn bag_mmr_peaks(leaf_count: u64, peaks_asc: &[(u8, Hash32)]) -> Hash32 {
+    let mut bag = Vec::new();
+    bag.extend_from_slice(&leaf_count.to_le_bytes());
+    for (h, p) in peaks_asc {
+        bag.push(*h);
+        bag.extend_from_slice(p);
+    }
+    blake3_hash(b"penumbra2-qmdb-mmr-bag-v1", &bag)
+}
+
+/// Compact BLAKE3 MMR inclusion proof replacing legacy ICS-23 JMT proofs for IBC v2 EVM light clients.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QmdbInclusionProof {
+    pub location: u64,
+    pub leaf_count: u64,
+    pub peak_height: u8,
+    pub siblings: Vec<Hash32>,
+    /// All non-empty MMR peaks in ascending height order (`<= 64` entries).
+    pub peaks_asc: Vec<(u8, Hash32)>,
+    pub bitmap_root: Hash32,
+}
+
+/// Standalone zero-trust verifier for a `QmdbInclusionProof` against an authenticated `qmdb_root`.
+pub fn verify_qmdb_inclusion(
+    expected_qmdb_root: &Hash32,
+    key: &[u8],
+    value: &[u8],
+    proof: &QmdbInclusionProof,
+) -> bool {
+    if proof.location >= proof.leaf_count || proof.siblings.len() != proof.peak_height as usize {
+        return false;
+    }
+    // Check peaks_asc strictly ascending & their sizes sum to leaf_count.
+    let mut prev_h: Option<u8> = None;
+    let mut total_leaves = 0u64;
+    for &(h, _) in &proof.peaks_asc {
+        if h >= 63 {
+            return false;
+        }
+        if let Some(p) = prev_h {
+            if h <= p {
+                return false;
+            }
+        }
+        prev_h = Some(h);
+        total_leaves = total_leaves.saturating_add(1u64 << (h as u32));
+    }
+    if total_leaves != proof.leaf_count {
+        return false;
+    }
+
+    // Verify `location` actually lies in the mountain of height `peak_height`.
+    let mut peaks_desc = proof.peaks_asc.clone();
+    peaks_desc.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut start = 0u64;
+    let mut expected_peak = None;
+    for (h, p) in &peaks_desc {
+        let size = 1u64 << (*h as u32);
+        if proof.location < start + size {
+            if *h == proof.peak_height {
+                expected_peak = Some(*p);
+            }
+            break;
+        }
+        start += size;
+    }
+    let Some(expected_peak) = expected_peak else {
+        return false;
+    };
+
+    // Fold leaf hash up to the mountain peak.
+    let Ok(mut cur) = (QmdbOp::Put {
+        key: key.to_vec(),
+        value: value.to_vec(),
+    })
+    .leaf_hash(proof.location) else {
+        return false;
+    };
+    let mut idx = proof.location;
+    for sib in &proof.siblings {
+        cur = if idx & 1 == 0 {
+            mmr_hash_parent(&cur, sib)
+        } else {
+            mmr_hash_parent(sib, &cur)
+        };
+        idx >>= 1;
+    }
+    if cur != expected_peak {
+        return false;
+    }
+
+    // Verify full QMDB root (`mmr_root || bitmap_root || leaf_count`).
+    let mmr_root = bag_mmr_peaks(proof.leaf_count, &proof.peaks_asc);
+    let mut buf = Vec::with_capacity(72);
+    buf.extend_from_slice(&mmr_root);
+    buf.extend_from_slice(&proof.bitmap_root);
+    buf.extend_from_slice(&proof.leaf_count.to_le_bytes());
+    blake3_hash(b"penumbra2-qmdb-root-v1", &buf) == *expected_qmdb_root
 }
 
 /// Active-location bitmap committing which append-only log locations are currently live.
@@ -272,6 +412,20 @@ impl QmdbStore {
         self.index.get(key).map(|(_, v)| v.as_slice())
     }
 
+    /// Generate a compact BLAKE3 MMR inclusion proof for an active key (for IBC v2 EVM light clients).
+    pub fn prove_inclusion(&self, key: &[u8]) -> Option<QmdbInclusionProof> {
+        let &(loc, _) = self.index.get(key)?;
+        let (peak_height, siblings, peaks_asc) = self.mmr.prove_leaf(loc)?;
+        Some(QmdbInclusionProof {
+            location: loc,
+            leaf_count: self.next_loc,
+            peak_height,
+            siblings,
+            peaks_asc,
+            bitmap_root: self.bitmap.root(),
+        })
+    }
+
     /// Flush appended operations to disk and return the authenticated QMDB root (`mmr || bitmap`).
     pub fn commit(&mut self) -> Result<Hash32, QmdbError> {
         self.log_file.flush()?;
@@ -449,6 +603,23 @@ mod tests {
             assert_eq!(db.get(b"temp_key"), None);
 
             // Compact inactive entries -> log shrinks substantially while live state stays intact!
+            let proof_before = db.prove_inclusion(b"keep_key").expect("prove keep_key");
+            assert!(verify_qmdb_inclusion(
+                &root_before_restart,
+                b"keep_key",
+                b"stable-value",
+                &proof_before
+            ));
+            assert!(
+                !verify_qmdb_inclusion(
+                    &root_before_restart,
+                    b"keep_key",
+                    b"tampered-val",
+                    &proof_before
+                ),
+                "tampered value MUST fail QMDB MMR inclusion proof"
+            );
+
             let bytes_before = db.log_bytes();
             let reclaimed = db.prune_inactive().expect("prune");
             assert!(reclaimed > 0);
@@ -456,6 +627,14 @@ mod tests {
             assert_eq!(db.active_keys(), 2);
             assert_eq!(db.get(b"hot_key"), Some(b"val-49".as_slice()));
             assert_eq!(db.get(b"keep_key"), Some(b"stable-value".as_slice()));
+            let root_after_prune = db.root();
+            let proof_after = db.prove_inclusion(b"hot_key").expect("prove hot_key after prune");
+            assert!(verify_qmdb_inclusion(
+                &root_after_prune,
+                b"hot_key",
+                b"val-49",
+                &proof_after
+            ));
         }
 
         let _ = fs::remove_dir_all(&tmp);
