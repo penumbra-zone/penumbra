@@ -17,11 +17,14 @@ use axum::{
 };
 use cnidarium::Storage;
 use penumbra_consensus_simplex::{
-    encode_block_da, reconstruct_and_verify, verify_finality_cert, BitcoinTaprootCommittee,
-    CustodyChain, CustodyEpochInfo, FrostCustodySignature, SimplexBlockHeader, SimplexFinalityCert,
-    SimplexValidatorNode, ValidatorIdentity, ZcashFrostCommittee, ZodaConfig, ZodaEncodedBlock,
+    encode_block_da, reconstruct_and_verify, verify_deposit_quorum_via_proxy, verify_finality_cert,
+    BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo,
+    DepositAttestation, DepositQuorumCert, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry,
+    EscrowProxyScope, EscrowSlashFault, FrostCustodySignature, SimplexBlockHeader,
+    SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation, ValidatorIdentity,
+    ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, SEAT_ALICE, SEAT_BOB,
 };
-use penumbra_pq_pool::{asset_id_from_denom, Hash32, PqShieldedPool, PqTransaction};
+use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use penumbra_sdk_app::genesis::{AppState, Content as GenesisContent};
 use penumbra_sdk_app::{app::App, SUBSTORE_PREFIXES};
 use penumbra_sdk_asset::asset::REGISTRY;
@@ -237,10 +240,135 @@ impl TendermintProxyService for SimplexProxy {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct EscrowValidatorDto {
+    validator_index: usize,
+    vault_id: String,
+    voting_power: u64,
+    shares: usize,
+    consensus_key_generation: u64,
+    nft_generation: u64,
+    nft_asset_id: Option<String>,
+    scope_bits: u8,
+    operator_label: String,
+    accrued_fees_zec: u64,
+    accrued_fees_btc: u64,
+    slash_count: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct EscrowRoomDto {
+    room_id: String,
+    chain: String,
+    label: String,
+    pot_amount: u64,
+    escrow_fee_bps: u16,
+    escrow_address_hex: String,
+    inner_threshold: u32,
+    inner_total_shares: u32,
+    status: String,
+    settlement_path: Option<String>,
+    signature_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct EscrowDepositReceipt {
+    chain: String,
+    l1_txid: String,
+    amount: u64,
+    recipient_pq_addr: String,
+    attestation_digest: String,
+    quorum_voting_power: u64,
+    total_voting_power: u64,
+    verified_via_proxy_nft: bool,
+    timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct EscrowWithdrawReceipt {
+    chain: String,
+    amount: u64,
+    destination_l1_addr: String,
+    threshold: u32,
+    total_shares: u32,
+    signing_validators: Vec<usize>,
+    signature_hex: String,
+    group_key_hex: String,
+    verified: bool,
+    timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct EscrowInfoResponse {
+    zcash_escrow_pk: String,
+    bitcoin_p2tr_spk: String,
+    total_shares: u32,
+    threshold: u32,
+    epoch: u64,
+    validators: Vec<EscrowValidatorDto>,
+    rooms: Vec<EscrowRoomDto>,
+    deposits: Vec<EscrowDepositReceipt>,
+    withdrawals: Vec<EscrowWithdrawReceipt>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EscrowDepositRequest {
+    chain: String,
+    l1_txid: String,
+    amount: u64,
+    recipient_pq_addr: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EscrowWithdrawRequest {
+    chain: String,
+    amount: u64,
+    destination_l1_addr: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EscrowOpenRoomRequest {
+    chain: String,
+    label: String,
+    pot_amount: u64,
+    escrow_fee_bps: Option<u16>,
+    total_shares: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EscrowSettleRoomRequest {
+    room_id: String,
+    mode: String,
+    winner_seat: Option<u32>,
+    transcript_note: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EscrowRotateProxyRequest {
+    validator_index: usize,
+    operator_label: Option<String>,
+    scope_bits: Option<u8>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EscrowSlashProxyRequest {
+    validator_index: usize,
+    fault_kind: String,
+}
+
 struct PqBridgeState {
     pool: PqShieldedPool,
     zcash_frost: ZcashFrostCommittee,
     bitcoin_frost: BitcoinTaprootCommittee,
+    stake_allocation: StakeWeightedAllocation,
+    proxy_registry: EscrowProxyRegistry,
+    proxy_signers: BTreeMap<usize, (Hash32, SimplexValidatorNode)>,
+    proxy_view: u64,
+    zec_rooms: BTreeMap<String, ZcashNestedEscrowRoom>,
+    btc_rooms: BTreeMap<String, BitcoinNestedEscrowRoom>,
+    room_records: BTreeMap<String, EscrowRoomDto>,
+    deposits: Vec<EscrowDepositReceipt>,
+    withdrawals: Vec<EscrowWithdrawReceipt>,
     custody_info: CustodyEpochInfo,
     zoda_cfg: ZodaConfig,
     height: u64,
@@ -600,7 +728,7 @@ async fn handle_pq_sign_withdrawal(
         .pending_frost_withdrawals
         .get(req.index)
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("withdrawal #{} not found", req.index)))?;
-    let signers: Vec<u32> = (1..=g.custody_info.frost_threshold as u32).collect();
+    let signers: Vec<u32> = (1..=g.stake_allocation.threshold).collect();
     let mut msg = Vec::with_capacity(72);
     msg.extend_from_slice(&w.tx_effect_hash);
     msg.extend_from_slice(&w.destination_addr_hash);
@@ -616,6 +744,460 @@ async fn handle_pq_sign_withdrawal(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     Ok(Json(sig))
+}
+
+fn build_escrow_info(g: &PqBridgeState) -> EscrowInfoResponse {
+    let validators = g
+        .proxy_registry
+        .vaults
+        .values()
+        .map(|v| {
+            let shares = g
+                .stake_allocation
+                .validator_shares
+                .get(&v.validator_index)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            let (nft_asset_id, scope_bits, operator_label) = match &v.active_nft {
+                Some(n) => (
+                    Some(hex::encode(n.nft_asset_id)),
+                    n.scope.0,
+                    n.operator_label.clone(),
+                ),
+                None => (None, 0, "revoked".to_string()),
+            };
+            EscrowValidatorDto {
+                validator_index: v.validator_index,
+                vault_id: hex::encode(v.vault_id),
+                voting_power: v.voting_power,
+                shares,
+                consensus_key_generation: v.consensus_key_generation,
+                nft_generation: v.current_generation,
+                nft_asset_id,
+                scope_bits,
+                operator_label,
+                accrued_fees_zec: v.accrued_fees_zec,
+                accrued_fees_btc: v.accrued_fees_btc,
+                slash_count: v.slash_history.len(),
+            }
+        })
+        .collect();
+
+    EscrowInfoResponse {
+        zcash_escrow_pk: hex::encode(g.zcash_frost.group_key_bytes()),
+        bitcoin_p2tr_spk: g.bitcoin_frost.taproot_p2tr_script_pubkey_hex(),
+        total_shares: g.stake_allocation.total_shares,
+        threshold: g.stake_allocation.threshold,
+        epoch: g.pool.nullifiers.current_epoch,
+        validators,
+        rooms: g.room_records.values().cloned().collect(),
+        deposits: g.deposits.clone(),
+        withdrawals: g.withdrawals.clone(),
+    }
+}
+
+async fn handle_escrow_info(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<EscrowInfoResponse>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(build_escrow_info(&g)))
+}
+
+async fn handle_escrow_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EscrowDepositRequest>,
+) -> std::result::Result<Json<EscrowDepositReceipt>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if req.amount == 0 {
+        return Err((StatusCode::BAD_REQUEST, "amount must be > 0".to_string()));
+    }
+    let is_btc = req.chain.eq_ignore_ascii_case("bitcoin") || req.chain.eq_ignore_ascii_case("btc");
+    let chain_tag = if is_btc {
+        "bitcoin-taproot".to_string()
+    } else {
+        "zcash-orchard".to_string()
+    };
+    let att = DepositAttestation {
+        chain_tag: chain_tag.clone(),
+        genesis_hash: if is_btc {
+            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f".to_string()
+        } else {
+            "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08".to_string()
+        },
+        branch_id: if is_btc { "mainnet".into() } else { "42e13092".into() },
+        block_hash: hex::encode(blake3_hash(b"l1-block", req.l1_txid.as_bytes())),
+        confirmations: if is_btc { 6 } else { 24 },
+        txid: req.l1_txid.clone(),
+        amount: req.amount,
+        recipient_pq_addr: req.recipient_pq_addr.clone(),
+    };
+    let digest = att.digest();
+    let epoch = g.pool.nullifiers.current_epoch;
+    let view = g.proxy_view % 32;
+    g.proxy_view += 1;
+
+    let mut sigs = Vec::new();
+    let mut signed_power = 0u64;
+    let total_power: u64 = g.proxy_registry.vaults.values().map(|v| v.voting_power).sum();
+    let authorized_indices: Vec<usize> = g
+        .proxy_registry
+        .vaults
+        .keys()
+        .copied()
+        .filter(|&i| {
+            g.proxy_registry
+                .is_authorized(i, EscrowProxyScope::DEPOSIT_WATCH, epoch)
+        })
+        .collect();
+    for idx in authorized_indices {
+        if let Some((seed, node)) = g.proxy_signers.get(&idx) {
+            let st_tree = node.epoch_tree.derive_subtree_for_view(*seed, view);
+            sigs.push((idx, st_tree.sign_notarize(view, &digest)));
+            if let Some(v) = g.proxy_registry.vaults.get(&idx) {
+                signed_power += v.voting_power;
+            }
+        }
+    }
+    let cert = DepositQuorumCert {
+        attestation: att,
+        view,
+        signatures: sigs,
+    };
+    verify_deposit_quorum_via_proxy(&cert, &g.proxy_registry, epoch)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("proxy deposit quorum failed: {e}")))?;
+
+    let receipt = EscrowDepositReceipt {
+        chain: chain_tag,
+        l1_txid: req.l1_txid,
+        amount: req.amount,
+        recipient_pq_addr: req.recipient_pq_addr,
+        attestation_digest: hex::encode(digest),
+        quorum_voting_power: signed_power,
+        total_voting_power: total_power,
+        verified_via_proxy_nft: true,
+        timestamp_ms: now_unix_ms(),
+    };
+    g.deposits.insert(0, receipt.clone());
+    g.deposits.truncate(20);
+    Ok(Json(receipt))
+}
+
+async fn handle_escrow_withdraw(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EscrowWithdrawRequest>,
+) -> std::result::Result<Json<EscrowWithdrawReceipt>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if req.amount == 0 {
+        return Err((StatusCode::BAD_REQUEST, "amount must be > 0".to_string()));
+    }
+    let is_btc = req.chain.eq_ignore_ascii_case("bitcoin") || req.chain.eq_ignore_ascii_case("btc");
+    let epoch = g.pool.nullifiers.current_epoch;
+    let authorized_signers: Vec<usize> = g
+        .proxy_registry
+        .vaults
+        .keys()
+        .copied()
+        .filter(|&i| {
+            g.proxy_registry
+                .is_authorized(i, EscrowProxyScope::FROST_SIGNER, epoch)
+        })
+        .collect();
+    let sighash = blake3_hash(
+        b"penumbra2-l1-withdrawal",
+        format!("{}:{}:{}", req.chain, req.destination_l1_addr, req.amount).as_bytes(),
+    );
+    let sig = if is_btc {
+        g.bitcoin_frost
+            .sign_withdrawal_by_validators(&authorized_signers, &sighash)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("pBTC FROST sign failed: {e}")))?
+    } else {
+        g.zcash_frost
+            .sign_withdrawal_by_validators(&authorized_signers, &sighash)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("pZEC FROST sign failed: {e}")))?
+    };
+
+    let receipt = EscrowWithdrawReceipt {
+        chain: sig.chain.tag().to_string(),
+        amount: req.amount,
+        destination_l1_addr: req.destination_l1_addr,
+        threshold: sig.threshold,
+        total_shares: sig.num_validators,
+        signing_validators: authorized_signers,
+        signature_hex: hex::encode(&sig.signature_bytes),
+        group_key_hex: hex::encode(&sig.group_key_bytes),
+        verified: sig.verified,
+        timestamp_ms: now_unix_ms(),
+    };
+    g.withdrawals.insert(0, receipt.clone());
+    g.withdrawals.truncate(20);
+    Ok(Json(receipt))
+}
+
+async fn handle_escrow_room_open(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EscrowOpenRoomRequest>,
+) -> std::result::Result<Json<EscrowRoomDto>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let is_btc = req.chain.eq_ignore_ascii_case("bitcoin") || req.chain.eq_ignore_ascii_case("btc");
+    let total_shares = req.total_shares.unwrap_or(21).clamp(7, 100);
+    let stakes: Vec<(usize, u64)> = g
+        .proxy_registry
+        .vaults
+        .values()
+        .map(|v| (v.validator_index, v.voting_power.max(1)))
+        .collect();
+    let alloc = StakeWeightedAllocation::from_stakes(&stakes, total_shares)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let room_id = blake3_hash(
+        b"penumbra2-escrow-room",
+        format!("{}:{}:{}", req.label, req.chain, now_unix_ms()).as_bytes(),
+    );
+    let room_id_hex = hex::encode(room_id);
+    let fee_bps = req.escrow_fee_bps.unwrap_or(100);
+
+    let escrow_addr = if is_btc {
+        let room = BitcoinNestedEscrowRoom::open(room_id, alloc.clone())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let spk = room.p2tr_script_pubkey_hex();
+        g.btc_rooms.insert(room_id_hex.clone(), room);
+        spk
+    } else {
+        let room = ZcashNestedEscrowRoom::open(room_id, alloc.clone())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let pk = hex::encode(room.group_key_bytes());
+        g.zec_rooms.insert(room_id_hex.clone(), room);
+        pk
+    };
+
+    let dto = EscrowRoomDto {
+        room_id: room_id_hex.clone(),
+        chain: if is_btc {
+            "bitcoin-taproot".to_string()
+        } else {
+            "zcash-orchard".to_string()
+        },
+        label: req.label,
+        pot_amount: req.pot_amount,
+        escrow_fee_bps: fee_bps,
+        escrow_address_hex: escrow_addr,
+        inner_threshold: alloc.threshold,
+        inner_total_shares: alloc.total_shares,
+        status: "open".to_string(),
+        settlement_path: None,
+        signature_hex: None,
+    };
+    g.room_records.insert(room_id_hex, dto.clone());
+    Ok(Json(dto))
+}
+
+async fn handle_escrow_room_settle(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EscrowSettleRoomRequest>,
+) -> std::result::Result<Json<EscrowRoomDto>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let Some(mut dto) = g.room_records.get(&req.room_id).cloned() else {
+        return Err((StatusCode::NOT_FOUND, format!("room {} not found", req.room_id)));
+    };
+    let is_btc = dto.chain == "bitcoin-taproot";
+    let is_dispute = req.mode.eq_ignore_ascii_case("dispute");
+    let winner_seat = req.winner_seat.unwrap_or(SEAT_ALICE);
+    if winner_seat != SEAT_ALICE && winner_seat != SEAT_BOB {
+        return Err((StatusCode::BAD_REQUEST, "winner_seat must be 1 (Alice) or 2 (Bob)".into()));
+    }
+    let sighash = blake3_hash(
+        b"penumbra2-room-payout",
+        format!(
+            "{}:{}:{}:{}",
+            dto.room_id,
+            req.mode,
+            winner_seat,
+            req.transcript_note.as_deref().unwrap_or("settled")
+        )
+        .as_bytes(),
+    );
+
+    let settlement = if !is_dispute {
+        if is_btc {
+            let room = g
+                .btc_rooms
+                .get(&req.room_id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "btc room missing".to_string()))?;
+            room.settle_cooperative(&sighash)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        } else {
+            let room = g
+                .zec_rooms
+                .get(&req.room_id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "zec room missing".to_string()))?;
+            room.settle_cooperative(&sighash)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        }
+    } else {
+        let mut room_id_bytes = [0u8; 32];
+        if let Ok(decoded) = hex::decode(&dto.room_id) {
+            if decoded.len() == 32 {
+                room_id_bytes.copy_from_slice(&decoded);
+            }
+        }
+        let claim = DisputeClaim {
+            room_id: room_id_bytes,
+            chain: if is_btc {
+                CustodyChain::BitcoinTaproot
+            } else {
+                CustodyChain::ZcashOrchard
+            },
+            winner_seat,
+            pot_amount: dto.pot_amount,
+            escrow_fee_bps: dto.escrow_fee_bps,
+            transcript_hash: blake3_hash(
+                b"zk.poker-transcript",
+                req.transcript_note.as_deref().unwrap_or("dispute").as_bytes(),
+            ),
+            payout_sighash: sighash.to_vec(),
+        };
+        let fee = claim.protocol_fee();
+        let digest = claim.verdict_digest();
+        let epoch = g.pool.nullifiers.current_epoch;
+        let view = g.proxy_view % 32;
+        g.proxy_view += 1;
+
+        let judges: Vec<usize> = g
+            .proxy_registry
+            .vaults
+            .keys()
+            .copied()
+            .filter(|&i| {
+                g.proxy_registry
+                    .is_authorized(i, EscrowProxyScope::DISPUTE_JUDGE, epoch)
+            })
+            .collect();
+        let mut sigs = Vec::new();
+        for &idx in &judges {
+            if let Some((seed, node)) = g.proxy_signers.get(&idx) {
+                let st_tree = node.epoch_tree.derive_subtree_for_view(*seed, view);
+                sigs.push((idx, st_tree.sign_notarize(view, &digest)));
+            }
+        }
+        let verdict = DisputeVerdictCert {
+            claim,
+            view,
+            signatures: sigs,
+        };
+        let settled = if is_btc {
+            let room = g
+                .btc_rooms
+                .get(&req.room_id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "btc room missing".to_string()))?;
+            room.settle_dispute_via_proxy(&verdict, &g.proxy_registry, epoch, &judges, &sighash)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        } else {
+            let room = g
+                .zec_rooms
+                .get(&req.room_id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "zec room missing".to_string()))?;
+            room.settle_dispute_via_proxy(&verdict, &g.proxy_registry, epoch, &judges, &sighash)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        };
+        g.proxy_registry.credit_protocol_fee(!is_btc, fee);
+        settled
+    };
+
+    dto.status = "settled".to_string();
+    dto.settlement_path = Some(settlement.path);
+    dto.signature_hex = Some(hex::encode(settlement.signature_bytes));
+    g.room_records.insert(req.room_id, dto.clone());
+    Ok(Json(dto))
+}
+
+async fn handle_escrow_proxy_rotate(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EscrowRotateProxyRequest>,
+) -> std::result::Result<Json<EscrowInfoResponse>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let epoch = g.pool.nullifiers.current_epoch;
+    let next_gen = g
+        .proxy_registry
+        .vaults
+        .get(&req.validator_index)
+        .map(|v| v.current_generation + 1)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "validator vault not found".to_string()))?;
+    let seed = blake3_hash(
+        b"penumbra2-rotated-proxy-seed",
+        format!("{}:{}", req.validator_index, next_gen).as_bytes(),
+    );
+    let hot_node = SimplexValidatorNode::new(req.validator_index, seed, 0, 2);
+    let scope = EscrowProxyScope::new(
+        req.scope_bits
+            .unwrap_or(EscrowProxyScope::OPERATOR_DEFAULT.0),
+    );
+    let label = req
+        .operator_label
+        .unwrap_or_else(|| format!("escrow-proxy-v{}-gen{}", req.validator_index, next_gen));
+    g.proxy_registry
+        .mint_operator_nft(
+            req.validator_index,
+            scope,
+            hot_node.public_identity(),
+            epoch,
+            None,
+            label,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.proxy_signers.insert(req.validator_index, (seed, hot_node));
+    Ok(Json(build_escrow_info(&g)))
+}
+
+async fn handle_escrow_proxy_slash(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EscrowSlashProxyRequest>,
+) -> std::result::Result<Json<EscrowInfoResponse>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let epoch = g.pool.nullifiers.current_epoch;
+    let gen = g
+        .proxy_registry
+        .vaults
+        .get(&req.validator_index)
+        .and_then(|v| v.active_nft.as_ref().map(|n| n.generation))
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "no active operator NFT to slash".to_string()))?;
+    let fault = match req.fault_kind.as_str() {
+        "unauthorized_spend" => EscrowSlashFault::UnauthorizedL1Spend {
+            chain_tag: "bitcoin-taproot".into(),
+            sighash_hex: "deadbeef".into(),
+        },
+        "false_deposit" => EscrowSlashFault::FalseDepositAttestation {
+            chain_tag: "zcash-orchard".into(),
+            txid: "spoofed_testnet_tx".into(),
+        },
+        _ => EscrowSlashFault::LivenessOffline {
+            epoch,
+            missed_rounds: 3,
+        },
+    };
+    g.proxy_registry
+        .apply_escrow_slash(req.validator_index, gen, epoch, fault)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(build_escrow_info(&g)))
 }
 
 async fn handle_pq_zoda_verify_latest(
@@ -697,11 +1279,11 @@ pub async fn run_simplex_node(
         );
     }
 
-    // Initialize 7-validator PQ Simplex BFT + ZODA + 5-of-7 FROST custody committees
+    // Initialize 7-validator PQ Simplex BFT + ZODA + Stake-Weighted 67-of-100 FROST + Keyless Escrow Vaults
     let mut simplex_nodes: Vec<SimplexValidatorNode> = (0..validators)
         .map(|i| SimplexValidatorNode::new(i, [0x10u8 + i as u8; 32], 0, 4))
         .collect();
-    let identities: Vec<ValidatorIdentity> =
+    let mut identities: Vec<ValidatorIdentity> =
         simplex_nodes.iter().map(|n| n.public_identity()).collect();
     let custody_info =
         CustodyEpochInfo::for_validators(0, identities.iter().map(|v| v.validator_id).collect());
@@ -710,16 +1292,52 @@ pub async fn run_simplex_node(
         n: validators,
     };
 
+    let default_stakes: Vec<u64> = if validators == 7 {
+        vec![30_000, 22_000, 16_000, 12_000, 10_000, 6_000, 4_000]
+    } else {
+        (0..validators)
+            .map(|i| ((validators - i) as u64) * 10_000)
+            .collect()
+    };
+    let stake_pairs: Vec<(usize, u64)> = default_stakes
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (i, s))
+        .collect();
+    let stake_allocation = StakeWeightedAllocation::from_stakes(&stake_pairs, 100)
+        .map_err(|e| anyhow!("stake allocation: {e}"))?;
+
+    let mut proxy_registry = EscrowProxyRegistry::new();
+    let mut proxy_signers = BTreeMap::new();
+    for (i, &stake) in default_stakes.iter().enumerate() {
+        let root_id = identities[i].validator_id;
+        proxy_registry.register_validator_vault(i, root_id, stake);
+        let hot_seed = blake3_hash(b"penumbra2-initial-proxy-seed", &(i as u64).to_le_bytes());
+        let hot_node = SimplexValidatorNode::new(i, hot_seed, 0, 2);
+        proxy_registry
+            .mint_operator_nft(
+                i,
+                EscrowProxyScope::OPERATOR_DEFAULT,
+                hot_node.public_identity(),
+                0,
+                None,
+                format!("escrow-box-{i}"),
+            )
+            .map_err(|e| anyhow!("mint initial EscrowOperatorNFT #{i}: {e}"))?;
+        proxy_signers.insert(i, (hot_seed, hot_node));
+    }
+
     tracing::info!(
         validators,
-        frost_threshold = custody_info.frost_threshold,
-        "running frostito DKG for pZEC Orchard & pBTC Taproot"
+        frost_threshold = stake_allocation.threshold,
+        frost_total_shares = stake_allocation.total_shares,
+        "running stake-weighted 67-of-100 frostito DKG for pZEC Orchard & pBTC Taproot"
     );
     let zcash_frost =
-        ZcashFrostCommittee::run_dkg(0, custody_info.frost_threshold as u32, validators as u32)
+        ZcashFrostCommittee::run_stake_weighted_dkg(0, stake_allocation.clone())
             .map_err(|e| anyhow!("zcash frost DKG: {e}"))?;
     let bitcoin_frost =
-        BitcoinTaprootCommittee::run_dkg(0, custody_info.frost_threshold as u32, validators as u32)
+        BitcoinTaprootCommittee::run_stake_weighted_dkg(0, stake_allocation.clone())
             .map_err(|e| anyhow!("bitcoin frost DKG: {e}"))?;
 
     let mut pq_pool = PqShieldedPool::new();
@@ -746,6 +1364,15 @@ pub async fn run_simplex_node(
         pool: pq_pool,
         zcash_frost,
         bitcoin_frost,
+        stake_allocation,
+        proxy_registry,
+        proxy_signers,
+        proxy_view: 0,
+        zec_rooms: BTreeMap::new(),
+        btc_rooms: BTreeMap::new(),
+        room_records: BTreeMap::new(),
+        deposits: Vec::new(),
+        withdrawals: Vec::new(),
         custody_info,
         zoda_cfg,
         height: current_height,
@@ -900,6 +1527,18 @@ pub async fn run_simplex_node(
                 tx_count: included_tx_blobs.len() as u32,
             };
 
+            // Rotate EpochTree cleanly every 512 views (16 subtrees * 32 views) so devnet runs indefinitely!
+            if view > 0 && view % 512 == 0 {
+                let epoch_idx = view / 512;
+                for (i, node) in simplex_nodes.iter_mut().enumerate() {
+                    let seed = blake3_hash(
+                        b"penumbra2-simplex-epoch-seed",
+                        format!("{i}:{epoch_idx}").as_bytes(),
+                    );
+                    *node = SimplexValidatorNode::new(i, seed, view, 4);
+                }
+            }
+
             let mut notarizations = Vec::with_capacity(simplex_nodes.len());
             let mut finalizations = Vec::with_capacity(simplex_nodes.len());
             for (i, node) in simplex_nodes.iter_mut().enumerate() {
@@ -908,6 +1547,8 @@ pub async fn run_simplex_node(
                 }
                 let (fvote, _) = node.sign_finalize_fast(&header);
                 finalizations.push((i, fvote));
+                // Keep cached_subtree_root synced across 32-view subtree boundaries!
+                identities[i] = node.public_identity();
             }
             let cert = SimplexFinalityCert {
                 header: header.clone(),
@@ -1027,6 +1668,13 @@ pub async fn run_simplex_node(
         .route("/submit_tx", post(handle_pq_submit_tx))
         .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))
         .route("/zoda_verify_latest", get(handle_pq_zoda_verify_latest))
+        .route("/escrow/info", get(handle_escrow_info))
+        .route("/escrow/deposit", post(handle_escrow_deposit))
+        .route("/escrow/withdraw", post(handle_escrow_withdraw))
+        .route("/escrow/room/open", post(handle_escrow_room_open))
+        .route("/escrow/room/settle", post(handle_escrow_room_settle))
+        .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
+        .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
         .layer(CorsLayer::permissive())
         .with_state(pq_http_state);
 

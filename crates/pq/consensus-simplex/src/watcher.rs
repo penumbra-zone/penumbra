@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
+use crate::proxy::{EscrowProxyRegistry, EscrowProxyScope};
 use crate::simplex::ValidatorIdentity;
 
 /// Zcash mainnet block 0 hash.
@@ -120,6 +121,18 @@ pub struct DepositQuorumCert {
     pub attestation: DepositAttestation,
     pub view: u64,
     pub signatures: Vec<(usize, NotarizeVote)>,
+}
+
+/// Verify a L1 deposit attestation quorum signed by validators' isolated hot `EscrowOperatorNFT`
+/// proxy keys (requiring `SCOPE_DEPOSIT_WATCH`, never requiring consensus keys on `zebrad`/`bitcoind`).
+pub fn verify_deposit_quorum_via_proxy(
+    cert: &DepositQuorumCert,
+    registry: &EscrowProxyRegistry,
+    current_epoch: u64,
+) -> Result<(), WatcherError> {
+    let watch_ids =
+        registry.scoped_identities_for_quorum(EscrowProxyScope::DEPOSIT_WATCH, current_epoch);
+    verify_deposit_quorum(cert, &watch_ids)
 }
 
 /// Verify `> 2/3` of total bonded voting power in unique PQ validator signatures over a verified L1 deposit attestation.

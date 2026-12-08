@@ -2,8 +2,10 @@
 //! consensus + binary-field ZODA DA engine replacing Go CometBFT / `tower-abci`.
 
 pub mod custody;
+pub mod escrow;
 pub mod p2p;
 pub mod pq_transport;
+pub mod proxy;
 pub mod qmdb;
 pub mod simplex;
 pub mod watcher;
@@ -13,14 +15,25 @@ pub use custody::{
     BitcoinTaprootCommittee, CustodyChain, CustodyError, FrostCustodySignature,
     StakeWeightedAllocation, ZcashFrostCommittee,
 };
+pub use escrow::{
+    verify_dispute_verdict, BitcoinNestedEscrowRoom, DisputeClaim, DisputeVerdictCert,
+    EscrowError, EscrowSettlementSignature, ZcashNestedEscrowRoom, SEAT_ALICE, SEAT_BOB,
+    SEAT_PENUMBRA,
+};
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
     spawn_p2p_simplex_node,
 };
+pub use proxy::{
+    derive_keyless_vault_id, derive_operator_nft_asset_id, EscrowOperatorNft, EscrowProxyRegistry,
+    EscrowProxyScope, EscrowSlashFault, KeylessEscrowVault, PendingProxyAnnouncement, ProxyError,
+    SlashReceipt, UnbondingOperatorNft,
+};
 pub use qmdb::{verify_qmdb_inclusion, QmdbError, QmdbInclusionProof, QmdbOp, QmdbStore};
 pub use watcher::{
-    verify_bitcoin_deposit, verify_deposit_quorum, verify_zcash_deposit, BitcoinChainSpec,
-    DepositAttestation, DepositQuorumCert, WatcherError, ZcashChainSpec,
+    verify_bitcoin_deposit, verify_deposit_quorum, verify_deposit_quorum_via_proxy,
+    verify_zcash_deposit, BitcoinChainSpec, DepositAttestation, DepositQuorumCert, WatcherError,
+    ZcashChainSpec,
 };
 pub use simplex::{
     detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,

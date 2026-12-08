@@ -15,12 +15,13 @@ use axum::{
 };
 use penumbra_consensus_simplex::{
     reconstruct_and_verify, run_simplex_block_round, spawn_p2p_simplex_node,
-    verify_bitcoin_deposit, verify_zcash_deposit, BitcoinChainSpec, BitcoinTaprootCommittee,
-    CustodyChain, CustodyEpochInfo, FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig,
-    PqPoolApp, SimplexValidatorNode, StakeWeightedAllocation, ValidatorIdentity, ZcashChainSpec,
-    ZcashFrostCommittee, ZodaConfig, ZodaEncodedBlock, ZodaShard,
+    verify_bitcoin_deposit, verify_zcash_deposit, BitcoinChainSpec, BitcoinNestedEscrowRoom,
+    BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo, DisputeClaim, DisputeVerdictCert,
+    FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig, PqPoolApp, SimplexValidatorNode,
+    StakeWeightedAllocation, ValidatorIdentity, ZcashChainSpec, ZcashFrostCommittee,
+    ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, ZodaShard, SEAT_ALICE, SEAT_BOB,
 };
-use penumbra_pq_pool::{asset_id_from_denom, Hash32, PqShieldedPool, PqTransaction};
+use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, clap::Subcommand)]
@@ -39,6 +40,12 @@ pub enum CustodySignerCommand {
     /// Run a stake-weighted multi-share FROST Escrow-as-a-Service drill (e.g. 67-of-100 virtual shares
     /// apportioned to validator bonded stake + epoch stake-shift reshare preserving both ZEC & BTC L1 addresses).
     StakeDrill {
+        #[clap(long, default_value_t = 100)]
+        total_shares: u32,
+    },
+    /// Run a live `zk.poker`-style 2-of-3 Nested-FROST Escrow & Dispute Layer drill (`Alice`, `Bob`,
+    /// `Penumbra 67-of-100`) on BOTH Zcash Orchard (ZEC) and Bitcoin Taproot (BTC).
+    EscrowDrill {
         #[clap(long, default_value_t = 100)]
         total_shares: u32,
     },
@@ -823,6 +830,115 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
                 bsig0.verified,
                 bsig1.verified,
                 btc0.taproot_p2tr_script_pubkey_hex(),
+            );
+            Ok(())
+        }
+        CustodySignerCommand::EscrowDrill { total_shares } => {
+            let stakes = [30u64, 22, 16, 12, 10, 6, 4];
+            let pairs: Vec<(usize, u64)> = stakes.iter().enumerate().map(|(i, &s)| (i, s)).collect();
+            let alloc = StakeWeightedAllocation::from_stakes(&pairs, total_shares)
+                .map_err(|e| anyhow!("allocation: {e}"))?;
+            let t = alloc.threshold;
+
+            let nodes: Vec<SimplexValidatorNode> = (0..7)
+                .map(|i| SimplexValidatorNode::new(i, [0x60u8 + i as u8; 32], 0, 2))
+                .collect();
+            let ids: Vec<ValidatorIdentity> = nodes
+                .iter()
+                .zip(stakes.iter())
+                .map(|(n, &s)| n.public_identity().with_voting_power(s))
+                .collect();
+            let room_id = blake3_hash(b"zk.poker-escrow-drill", b"table-1-alice-vs-bob");
+
+            let t0 = Instant::now();
+            let zec_room = ZcashNestedEscrowRoom::open(room_id, alloc.clone())
+                .map_err(|e| anyhow!("open ZEC nested room: {e}"))?;
+            let zec_open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let zec_coop = zec_room
+                .settle_cooperative(b"zk.poker-zec-happy-path")
+                .map_err(|e| anyhow!("ZEC coop: {e}"))?;
+
+            let zec_sighash = b"zk.poker-zec-dispute-alice-wins-99pct-fee-1pct".to_vec();
+            let zec_claim = DisputeClaim {
+                room_id,
+                chain: CustodyChain::ZcashOrchard,
+                winner_seat: SEAT_ALICE,
+                pot_amount: 10_000_000,
+                escrow_fee_bps: 100,
+                transcript_hash: blake3_hash(b"poker-pvm", b"hand-1-alice-royal-flush"),
+                payout_sighash: zec_sighash.clone(),
+            };
+            let zec_d = zec_claim.verdict_digest();
+            let zec_verdict = DisputeVerdictCert {
+                claim: zec_claim,
+                view: 0,
+                signatures: [0usize, 1, 2]
+                    .iter()
+                    .map(|&i| {
+                        let st = nodes[i]
+                            .epoch_tree
+                            .derive_subtree_for_view([0x60u8 + i as u8; 32], 0);
+                        (i, st.sign_notarize(0, &zec_d))
+                    })
+                    .collect(),
+            };
+            let t1 = Instant::now();
+            let zec_disp = zec_room
+                .settle_dispute(&zec_verdict, &ids, &[0, 1, 2], &zec_sighash)
+                .map_err(|e| anyhow!("ZEC dispute: {e}"))?;
+            let zec_disp_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            let t2 = Instant::now();
+            let btc_room = BitcoinNestedEscrowRoom::open(room_id, alloc)
+                .map_err(|e| anyhow!("open BTC nested room: {e}"))?;
+            let btc_open_ms = t2.elapsed().as_secs_f64() * 1000.0;
+            let btc_coop = btc_room
+                .settle_cooperative(b"zk.poker-btc-happy-path-32bytes!")
+                .map_err(|e| anyhow!("BTC coop: {e}"))?;
+
+            let btc_sighash = b"zk.poker-btc-dispute-sighash-32b".to_vec();
+            let btc_claim = DisputeClaim {
+                room_id,
+                chain: CustodyChain::BitcoinTaproot,
+                winner_seat: SEAT_BOB,
+                pot_amount: 200_000,
+                escrow_fee_bps: 100,
+                transcript_hash: blake3_hash(b"poker-pvm", b"hand-2-bob-full-house"),
+                payout_sighash: btc_sighash.clone(),
+            };
+            let btc_d = btc_claim.verdict_digest();
+            let btc_verdict = DisputeVerdictCert {
+                claim: btc_claim,
+                view: 1,
+                signatures: [0usize, 1, 2]
+                    .iter()
+                    .map(|&i| {
+                        let st = nodes[i]
+                            .epoch_tree
+                            .derive_subtree_for_view([0x60u8 + i as u8; 32], 1);
+                        (i, st.sign_notarize(1, &btc_d))
+                    })
+                    .collect(),
+            };
+            let t3 = Instant::now();
+            let btc_disp = btc_room
+                .settle_dispute(&btc_verdict, &ids, &[0, 1, 2], &btc_sighash)
+                .map_err(|e| anyhow!("BTC dispute: {e}"))?;
+            let btc_disp_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "[pd custody-signer escrow-drill] ZEC Orchard 2-of-3 (Seat 3 = Penumbra {t}-of-{total_shares} nested): open={zec_open_ms:.1}ms coop_ok={} dispute={zec_disp_ms:.1}ms dispute_ok={} inner_shares={} pk={}",
+                zec_coop.verified,
+                zec_disp.verified,
+                zec_disp.inner_shares_used,
+                hex::encode(zec_room.group_key_bytes()),
+            );
+            println!(
+                "[pd custody-signer escrow-drill] BTC Taproot 2-of-3 (Seat 3 = Penumbra {t}-of-{total_shares} nested): open={btc_open_ms:.1}ms coop_ok={} dispute={btc_disp_ms:.1}ms dispute_ok={} inner_shares={} p2tr_spk={}",
+                btc_coop.verified,
+                btc_disp.verified,
+                btc_disp.inner_shares_used,
+                btc_room.p2tr_script_pubkey_hex(),
             );
             Ok(())
         }
