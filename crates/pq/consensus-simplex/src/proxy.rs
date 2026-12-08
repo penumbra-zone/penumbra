@@ -39,6 +39,188 @@ pub enum ProxyError {
     AnnouncementNotReady { activates_at: u64, current: u64 },
     #[error("no pending delayed proxy announcement for validator #{0}")]
     NoPendingAnnouncement(usize),
+    #[error("TokenFactory mintable_enabled kill-switch is OFF (governance paused minting)")]
+    MintingPaused,
+    #[error("escrow TVL cap exceeded: requested risk-weighted TVL {requested_cents} cents > max {max_cents} cents backed by 67% staked UM")]
+    SecurityBudgetExceeded { requested_cents: u128, max_cents: u128 },
+}
+
+/// Cryptoeconomic accountability & dynamic TVL cap tying ZEC/BTC escrow capacity directly to
+/// the DEX TWAP value of Penumbra's 67%-slashable bonded UM stake (plus TokenFactory-style
+/// `MintCapability(seq)` monotonic anti-replay counters & governance kill-switch).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowSecurityBudget {
+    /// Total bonded UM across active validators (in whole UM units for clean USD valuation).
+    pub total_bonded_um: u64,
+    /// DEX TWAP price of 1 UM in micro-USDC (`450_000` = `$0.45`).
+    pub um_price_micro_usdc: u64,
+    /// DEX TWAP price of 1 ZEC in micro-USDC (`42_000_000` = `$42.00`).
+    pub zec_price_micro_usdc: u64,
+    /// DEX TWAP price of 1 BTC in micro-USDC (`95_000_000_000` = `$95,000.00`).
+    pub btc_price_micro_usdc: u64,
+    /// Safety overcollateralization ratio in bps (`15_000` = `1.50x` slashable UM per $1 risk-weighted TVL).
+    pub safety_ratio_bps: u32,
+    /// Risk weight for `2-of-3` nested rooms in bps (`5_000` = `0.50x`, since Penumbra Seat 3 cannot steal alone).
+    pub nested_room_weight_bps: u32,
+    /// Governance kill-switch mirroring `TokenFactoryParameters.mintable_enabled`.
+    pub mintable_enabled: bool,
+    /// Monotonic `TokenFactory` `MintCapability` sequence counter for `pZEC`.
+    pub pzec_mint_seq: u64,
+    /// Monotonic `TokenFactory` `MintCapability` sequence counter for `pBTC`.
+    pub pbtc_mint_seq: u64,
+    /// Active pooled `pZEC` supply in zatoshis (`1 ZEC = 100_000_000 zat`).
+    pub escrowed_pzec_zat: u64,
+    /// Active pooled `pBTC` supply in satoshis (`1 BTC = 100_000_000 sat`).
+    pub escrowed_pbtc_sat: u64,
+    /// Active open `2-of-3` nested ZEC room pots in zatoshis.
+    pub open_nested_zec_zat: u64,
+    /// Active open `2-of-3` nested BTC room pots in satoshis.
+    pub open_nested_btc_sat: u64,
+}
+
+impl EscrowSecurityBudget {
+    pub fn default_devnet(total_bonded_um: u64) -> Self {
+        Self {
+            total_bonded_um,
+            um_price_micro_usdc: 450_000,         // $0.45 / UM (matches seeded DEX mid)
+            zec_price_micro_usdc: 42_000_000,     // $42.00 / ZEC
+            btc_price_micro_usdc: 95_000_000_000, // $95,000.00 / BTC
+            safety_ratio_bps: 15_000,             // 1.50x overcollateralized
+            nested_room_weight_bps: 5_000,        // 0.50x risk weight for 2-of-3 rooms
+            mintable_enabled: true,
+            pzec_mint_seq: 0,
+            pbtc_mint_seq: 0,
+            escrowed_pzec_zat: 0,
+            escrowed_pbtc_sat: 0,
+            open_nested_zec_zat: 0,
+            open_nested_btc_sat: 0,
+        }
+    }
+
+    /// Total USD value of all bonded UM (in whole USD cents).
+    pub fn bonded_um_usd_cents(&self) -> u128 {
+        (self.total_bonded_um as u128) * (self.um_price_micro_usdc as u128) / 10_000
+    }
+
+    /// Exact USD value of the `2/3` (67%) bonded UM that is objectively slashed on unauthorized L1 spend.
+    pub fn slashable_67pct_usd_cents(&self) -> u128 {
+        self.bonded_um_usd_cents() * 2 / 3
+    }
+
+    /// Dynamic maximum risk-weighted ZEC+BTC escrow TVL (in USD cents) allowed by staked UM.
+    pub fn max_escrow_tvl_usd_cents(&self) -> u128 {
+        let ratio = self.safety_ratio_bps.max(10_000) as u128;
+        self.slashable_67pct_usd_cents() * 10_000 / ratio
+    }
+
+    fn zec_usd_cents(&self, zat: u64) -> u128 {
+        (zat as u128) * (self.zec_price_micro_usdc as u128) / 1_000_000_000_000
+    }
+
+    fn btc_usd_cents(&self, sat: u64) -> u128 {
+        (sat as u128) * (self.btc_price_micro_usdc as u128) / 1_000_000_000_000
+    }
+
+    /// Gross USD value of all escrowed pooled pZEC + pBTC + open 2-of-3 rooms (in USD cents).
+    pub fn gross_escrow_tvl_usd_cents(&self) -> u128 {
+        self.zec_usd_cents(self.escrowed_pzec_zat)
+            + self.btc_usd_cents(self.escrowed_pbtc_sat)
+            + self.zec_usd_cents(self.open_nested_zec_zat)
+            + self.btc_usd_cents(self.open_nested_btc_sat)
+    }
+
+    /// Risk-weighted USD TVL (1.0x pooled bridge custody + `nested_room_weight_bps` for 2-of-3 rooms).
+    pub fn risk_weighted_tvl_usd_cents(&self) -> u128 {
+        let pooled =
+            self.zec_usd_cents(self.escrowed_pzec_zat) + self.btc_usd_cents(self.escrowed_pbtc_sat);
+        let nested = self.zec_usd_cents(self.open_nested_zec_zat)
+            + self.btc_usd_cents(self.open_nested_btc_sat);
+        pooled + (nested * (self.nested_room_weight_bps as u128) / 10_000)
+    }
+
+    /// Collateralization ratio of slashable 67% UM over active risk-weighted TVL (`None` when TVL == 0).
+    pub fn collateral_ratio(&self) -> Option<f64> {
+        let tvl = self.risk_weighted_tvl_usd_cents();
+        if tvl == 0 {
+            None
+        } else {
+            Some((self.slashable_67pct_usd_cents() as f64) / (tvl as f64))
+        }
+    }
+
+    /// Enforce kill-switch & dynamic staked-UM cap, then advance `MintCapability(seq)` on inbound deposit!
+    pub fn check_and_record_mint(&mut self, is_btc: bool, amount: u64) -> Result<u64, ProxyError> {
+        if !self.mintable_enabled {
+            return Err(ProxyError::MintingPaused);
+        }
+        let add_cents = if is_btc {
+            self.btc_usd_cents(amount)
+        } else {
+            self.zec_usd_cents(amount)
+        };
+        let new_tvl = self.risk_weighted_tvl_usd_cents() + add_cents;
+        let max_tvl = self.max_escrow_tvl_usd_cents();
+        if new_tvl > max_tvl {
+            return Err(ProxyError::SecurityBudgetExceeded {
+                requested_cents: new_tvl,
+                max_cents: max_tvl,
+            });
+        }
+        if is_btc {
+            self.escrowed_pbtc_sat = self.escrowed_pbtc_sat.saturating_add(amount);
+            self.pbtc_mint_seq += 1;
+            Ok(self.pbtc_mint_seq)
+        } else {
+            self.escrowed_pzec_zat = self.escrowed_pzec_zat.saturating_add(amount);
+            self.pzec_mint_seq += 1;
+            Ok(self.pzec_mint_seq)
+        }
+    }
+
+    /// Record an outbound burn/withdrawal (ALWAYS permitted even if TVL > cap so users are never trapped!).
+    pub fn record_burn(&mut self, is_btc: bool, amount: u64) {
+        if is_btc {
+            self.escrowed_pbtc_sat = self.escrowed_pbtc_sat.saturating_sub(amount);
+        } else {
+            self.escrowed_pzec_zat = self.escrowed_pzec_zat.saturating_sub(amount);
+        }
+    }
+
+    /// Check dynamic cap (at 0.5x nested risk weight) and record an open 2-of-3 nested escrow room.
+    pub fn check_and_record_room_open(&mut self, is_btc: bool, pot_amount: u64) -> Result<(), ProxyError> {
+        if !self.mintable_enabled {
+            return Err(ProxyError::MintingPaused);
+        }
+        let raw_cents = if is_btc {
+            self.btc_usd_cents(pot_amount)
+        } else {
+            self.zec_usd_cents(pot_amount)
+        };
+        let weighted_add = raw_cents * (self.nested_room_weight_bps as u128) / 10_000;
+        let new_tvl = self.risk_weighted_tvl_usd_cents() + weighted_add;
+        let max_tvl = self.max_escrow_tvl_usd_cents();
+        if new_tvl > max_tvl {
+            return Err(ProxyError::SecurityBudgetExceeded {
+                requested_cents: new_tvl,
+                max_cents: max_tvl,
+            });
+        }
+        if is_btc {
+            self.open_nested_btc_sat = self.open_nested_btc_sat.saturating_add(pot_amount);
+        } else {
+            self.open_nested_zec_zat = self.open_nested_zec_zat.saturating_add(pot_amount);
+        }
+        Ok(())
+    }
+
+    /// Release TVL capacity when a 2-of-3 nested room settles.
+    pub fn record_room_close(&mut self, is_btc: bool, pot_amount: u64) {
+        if is_btc {
+            self.open_nested_btc_sat = self.open_nested_btc_sat.saturating_sub(pot_amount);
+        } else {
+            self.open_nested_zec_zat = self.open_nested_zec_zat.saturating_sub(pot_amount);
+        }
+    }
 }
 
 /// Polkadot-style permission bitmask for an isolated validator `EscrowOperatorNFT`.
@@ -700,5 +882,31 @@ mod tests {
         assert_eq!(slash.stake_after, 12);
         assert!(slash.nft_revoked);
         assert!(!reg.is_authorized(2, EscrowProxyScope::DISPUTE_JUDGE, 2));
+
+        // 6. Cryptoeconomic Security Budget: 100,000 bonded UM @ $0.45 = $45,000 total,
+        // 67% slashable = $30,000, max TVL @ 1.5x safety ratio = $20,000!
+        let mut budget = EscrowSecurityBudget::default_devnet(100_000);
+        assert_eq!(budget.bonded_um_usd_cents(), 4_500_000);
+        assert_eq!(budget.slashable_67pct_usd_cents(), 3_000_000);
+        assert_eq!(budget.max_escrow_tvl_usd_cents(), 2_000_000); // $20,000.00
+
+        // Minting 0.1 BTC ($9,500) succeeds and increments TokenFactory MintCapability seq -> 1!
+        let seq1 = budget.check_and_record_mint(true, 10_000_000).unwrap();
+        assert_eq!(seq1, 1);
+        // Minting another 0.2 BTC ($19,000 -> total $28,500 > $20,000 cap) MUST be rejected!
+        assert!(matches!(
+            budget.check_and_record_mint(true, 20_000_000),
+            Err(ProxyError::SecurityBudgetExceeded { .. })
+        ));
+        // Opening a 0.2 BTC ($19,000) 2-of-3 nested room has 0.5x risk weight ($9,500 -> $19,000 <= $20,000) -> SUCCEEDS!
+        budget.check_and_record_room_open(true, 20_000_000).unwrap();
+        // Governance kill-switch pauses new mints while burns/withdrawals remain open!
+        budget.mintable_enabled = false;
+        assert!(matches!(
+            budget.check_and_record_mint(false, 100_000_000),
+            Err(ProxyError::MintingPaused)
+        ));
+        budget.record_burn(true, 10_000_000);
+        assert_eq!(budget.escrowed_pbtc_sat, 0);
     }
 }

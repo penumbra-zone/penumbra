@@ -26,8 +26,8 @@ pub use p2p::{
 };
 pub use proxy::{
     derive_keyless_vault_id, derive_operator_nft_asset_id, EscrowOperatorNft, EscrowProxyRegistry,
-    EscrowProxyScope, EscrowSlashFault, KeylessEscrowVault, PendingProxyAnnouncement, ProxyError,
-    SlashReceipt, UnbondingOperatorNft,
+    EscrowProxyScope, EscrowSecurityBudget, EscrowSlashFault, KeylessEscrowVault,
+    PendingProxyAnnouncement, ProxyError, SlashReceipt, UnbondingOperatorNft,
 };
 pub use qmdb::{verify_qmdb_inclusion, QmdbError, QmdbInclusionProof, QmdbOp, QmdbStore};
 pub use watcher::{

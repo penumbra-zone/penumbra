@@ -20,9 +20,10 @@ use penumbra_consensus_simplex::{
     encode_block_da, reconstruct_and_verify, verify_deposit_quorum_via_proxy, verify_finality_cert,
     BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo,
     DepositAttestation, DepositQuorumCert, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry,
-    EscrowProxyScope, EscrowSlashFault, FrostCustodySignature, SimplexBlockHeader,
-    SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation, ValidatorIdentity,
-    ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, SEAT_ALICE, SEAT_BOB,
+    EscrowProxyScope, EscrowSecurityBudget, EscrowSlashFault, FrostCustodySignature,
+    SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation,
+    ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock,
+    SEAT_ALICE, SEAT_BOB,
 };
 use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use penumbra_sdk_app::genesis::{AppState, Content as GenesisContent};
@@ -299,12 +300,31 @@ struct EscrowWithdrawReceipt {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
+struct SecurityBudgetDto {
+    total_bonded_um: u64,
+    um_price_usd: f64,
+    bonded_um_usd: f64,
+    slashable_67pct_usd: f64,
+    max_escrow_tvl_usd: f64,
+    gross_escrow_tvl_usd: f64,
+    risk_weighted_tvl_usd: f64,
+    utilization_pct: f64,
+    collateral_ratio: Option<f64>,
+    safety_ratio_x: f64,
+    nested_room_weight_x: f64,
+    pzec_mint_seq: u64,
+    pbtc_mint_seq: u64,
+    mintable_enabled: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
 struct EscrowInfoResponse {
     zcash_escrow_pk: String,
     bitcoin_p2tr_spk: String,
     total_shares: u32,
     threshold: u32,
     epoch: u64,
+    security_budget: SecurityBudgetDto,
     validators: Vec<EscrowValidatorDto>,
     rooms: Vec<EscrowRoomDto>,
     deposits: Vec<EscrowDepositReceipt>,
@@ -361,6 +381,7 @@ struct PqBridgeState {
     zcash_frost: ZcashFrostCommittee,
     bitcoin_frost: BitcoinTaprootCommittee,
     stake_allocation: StakeWeightedAllocation,
+    security_budget: EscrowSecurityBudget,
     proxy_registry: EscrowProxyRegistry,
     proxy_signers: BTreeMap<usize, (Hash32, SimplexValidatorNode)>,
     proxy_view: u64,
@@ -783,12 +804,37 @@ fn build_escrow_info(g: &PqBridgeState) -> EscrowInfoResponse {
         })
         .collect();
 
+    let max_tvl = g.security_budget.max_escrow_tvl_usd_cents() as f64 / 100.0;
+    let rw_tvl = g.security_budget.risk_weighted_tvl_usd_cents() as f64 / 100.0;
+    let utilization_pct = if max_tvl > 0.0 {
+        (rw_tvl / max_tvl * 100.0).min(999.9)
+    } else {
+        0.0
+    };
+    let security_budget = SecurityBudgetDto {
+        total_bonded_um: g.security_budget.total_bonded_um,
+        um_price_usd: g.security_budget.um_price_micro_usdc as f64 / 1_000_000.0,
+        bonded_um_usd: g.security_budget.bonded_um_usd_cents() as f64 / 100.0,
+        slashable_67pct_usd: g.security_budget.slashable_67pct_usd_cents() as f64 / 100.0,
+        max_escrow_tvl_usd: max_tvl,
+        gross_escrow_tvl_usd: g.security_budget.gross_escrow_tvl_usd_cents() as f64 / 100.0,
+        risk_weighted_tvl_usd: rw_tvl,
+        utilization_pct,
+        collateral_ratio: g.security_budget.collateral_ratio(),
+        safety_ratio_x: g.security_budget.safety_ratio_bps as f64 / 10_000.0,
+        nested_room_weight_x: g.security_budget.nested_room_weight_bps as f64 / 10_000.0,
+        pzec_mint_seq: g.security_budget.pzec_mint_seq,
+        pbtc_mint_seq: g.security_budget.pbtc_mint_seq,
+        mintable_enabled: g.security_budget.mintable_enabled,
+    };
+
     EscrowInfoResponse {
         zcash_escrow_pk: hex::encode(g.zcash_frost.group_key_bytes()),
         bitcoin_p2tr_spk: g.bitcoin_frost.taproot_p2tr_script_pubkey_hex(),
         total_shares: g.stake_allocation.total_shares,
         threshold: g.stake_allocation.threshold,
         epoch: g.pool.nullifiers.current_epoch,
+        security_budget,
         validators,
         rooms: g.room_records.values().cloned().collect(),
         deposits: g.deposits.clone(),
@@ -871,6 +917,10 @@ async fn handle_escrow_deposit(
     };
     verify_deposit_quorum_via_proxy(&cert, &g.proxy_registry, epoch)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("proxy deposit quorum failed: {e}")))?;
+    // Enforce dynamic staked-UM security budget cap & advance TokenFactory MintCapability(seq)!
+    g.security_budget
+        .check_and_record_mint(is_btc, req.amount)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let receipt = EscrowDepositReceipt {
         chain: chain_tag,
@@ -937,6 +987,7 @@ async fn handle_escrow_withdraw(
         verified: sig.verified,
         timestamp_ms: now_unix_ms(),
     };
+    g.security_budget.record_burn(is_btc, req.amount);
     g.withdrawals.insert(0, receipt.clone());
     g.withdrawals.truncate(20);
     Ok(Json(receipt))
@@ -966,6 +1017,10 @@ async fn handle_escrow_room_open(
     );
     let room_id_hex = hex::encode(room_id);
     let fee_bps = req.escrow_fee_bps.unwrap_or(100);
+
+    g.security_budget
+        .check_and_record_room_open(is_btc, req.pot_amount)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let escrow_addr = if is_btc {
         let room = BitcoinNestedEscrowRoom::open(room_id, alloc.clone())
@@ -1120,6 +1175,7 @@ async fn handle_escrow_room_settle(
     dto.status = "settled".to_string();
     dto.settlement_path = Some(settlement.path);
     dto.signature_hex = Some(hex::encode(settlement.signature_bytes));
+    g.security_budget.record_room_close(is_btc, dto.pot_amount);
     g.room_records.insert(req.room_id, dto.clone());
     Ok(Json(dto))
 }
@@ -1197,6 +1253,8 @@ async fn handle_escrow_proxy_slash(
     g.proxy_registry
         .apply_escrow_slash(req.validator_index, gen, epoch, fault)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let total_vp: u64 = g.proxy_registry.vaults.values().map(|v| v.voting_power).sum();
+    g.security_budget.total_bonded_um = total_vp.saturating_mul(100);
     Ok(Json(build_escrow_info(&g)))
 }
 
@@ -1360,11 +1418,15 @@ pub async fn run_simplex_node(
         tx_submit: v1_tx_sender,
     };
 
+    let total_vp: u64 = default_stakes.iter().sum();
+    let security_budget = EscrowSecurityBudget::default_devnet(total_vp.saturating_mul(100));
+
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
         zcash_frost,
         bitcoin_frost,
         stake_allocation,
+        security_budget,
         proxy_registry,
         proxy_signers,
         proxy_view: 0,
