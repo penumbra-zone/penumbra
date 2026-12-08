@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{header, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -21,10 +22,11 @@ use penumbra_consensus_simplex::{
     BatchFillReceipt, BatchOrder, BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CurveType,
     CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert, DisputeClaim,
     DisputeVerdictCert, EscrowProxyRegistry, EscrowProxyScope, EscrowSecurityBudget,
-    EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken, SimplexBlockHeader,
-    SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation, TokenLaunchParams,
-    TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom,
-    ZodaConfig, ZodaEncodedBlock, SEAT_ALICE, SEAT_BOB,
+    EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken, OnChainRegistry,
+    OnChainRegistrySnapshot, SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode,
+    StakeWeightedAllocation, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity,
+    ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, RESERVED_TICKERS,
+    SEAT_ALICE, SEAT_BOB,
 };
 use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use penumbra_sdk_app::genesis::{AppState, Content as GenesisContent};
@@ -378,6 +380,21 @@ struct EscrowSlashProxyRequest {
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct LaunchCreateRequest {
+    name: String,
+    symbol: String,
+    quote_asset: String,
+    total_supply: u64,
+    start_price_micro: u64,
+    end_price_micro: u64,
+    curve: CurveType,
+    num_positions: u32,
+    fee_bps: u16,
+    description: Option<String>,
+    icon_svg: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct LaunchTradeRequest {
     token_id: String,
     trader: Option<String>,
@@ -430,6 +447,7 @@ struct PqBridgeState {
     deposits: Vec<EscrowDepositReceipt>,
     withdrawals: Vec<EscrowWithdrawReceipt>,
     launchpad: TokenLaunchpad,
+    registry: OnChainRegistry,
     custody_info: CustodyEpochInfo,
     zoda_cfg: ZodaConfig,
     height: u64,
@@ -1310,17 +1328,99 @@ async fn handle_launch_tokens(
     Ok(Json(list))
 }
 
+async fn handle_registry_json(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<OnChainRegistrySnapshot>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(g.registry.snapshot()))
+}
+
+async fn handle_icon_blob(
+    State(st): State<PqHttpState>,
+    Path(icon_hash): Path<String>,
+) -> impl IntoResponse {
+    let Ok(g) = st.bridge.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(blob) = g.registry.get_verified_icon(icon_hash.trim()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, blob.mime.clone()),
+            (
+                header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            ),
+        ],
+        blob.bytes.clone(),
+    )
+        .into_response()
+}
+
 async fn handle_launch_create(
     State(st): State<PqHttpState>,
-    Json(params): Json<TokenLaunchParams>,
+    Json(req): Json<LaunchCreateRequest>,
 ) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
     let mut g = st
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+
+    // Fail-closed reserved-ticker check BEFORE creating the token!
+    let sym_upper = req.symbol.trim().to_uppercase();
+    if RESERVED_TICKERS.contains(&sym_upper.as_str()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("symbol '{sym_upper}' is reserved for canonical protocol/bridge assets"),
+        ));
+    }
+    let icon_opt = req
+        .icon_svg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ("image/svg+xml", s.as_bytes().to_vec()));
+    if let Some((mime, ref bytes)) = icon_opt {
+        penumbra_consensus_simplex::validate_and_hash_icon(mime, bytes)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+
+    let params = TokenLaunchParams {
+        name: req.name.clone(),
+        symbol: req.symbol.clone(),
+        quote_asset: req.quote_asset,
+        total_supply: req.total_supply,
+        start_price_micro: req.start_price_micro,
+        end_price_micro: req.end_price_micro,
+        curve: req.curve,
+        num_positions: req.num_positions,
+        fee_bps: req.fee_bps,
+    };
     let tok = g
         .launchpad
         .launch_token(params, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let height = g.height;
+    let zoda_root = Some(hex::encode(g.last_zoda_root));
+    let desc = req
+        .description
+        .unwrap_or_else(|| format!("Fair-launch token ${} on Penumbra v2.", tok.symbol));
+    g.registry
+        .register_token_factory_asset(
+            &tok.token_id,
+            &tok.asset_id,
+            &tok.symbol,
+            &tok.name,
+            &desc,
+            icon_opt,
+            zoda_root,
+            height,
+        )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(tok))
 }
@@ -1358,6 +1458,10 @@ async fn handle_launch_trade(
         .get(&req.token_id)
         .cloned()
         .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".to_string()))?;
+    // Auto-graduate to Verified tier in the on-chain registry once bonding curve completes!
+    if token.progress_pct >= 99.9 {
+        let _ = g.registry.promote_to_verified(&token.asset_id);
+    }
     Ok(Json(LaunchTradeResponse { fills, token }))
 }
 
@@ -1573,6 +1677,9 @@ pub async fn run_simplex_node(
     let total_vp: u64 = default_stakes.iter().sum();
     let security_budget = EscrowSecurityBudget::default_devnet(total_vp.saturating_mul(100));
 
+    // Seed unified On-Chain Asset Registry (Canonical core assets + TokenFactory launches)!
+    let mut registry = OnChainRegistry::with_canonical_genesis(&chain_id);
+
     // Seed 2 live sniper-proof fair-launch tokens so Veil /launch immediately has live curves & treasuries!
     let mut launchpad = TokenLaunchpad::new();
     let boot_ms = now_unix_ms();
@@ -1590,6 +1697,16 @@ pub async fn run_simplex_node(
         },
         boot_ms,
     ) {
+        let _ = registry.register_token_factory_asset(
+            &zpoker.token_id,
+            &zpoker.asset_id,
+            &zpoker.symbol,
+            &zpoker.name,
+            "Mental poker guild backed by Penumbra 2-of-3 nested Zcash escrow.",
+            None,
+            None,
+            1,
+        );
         let _ = launchpad.execute_uniform_slot_batch(
             &zpoker.token_id,
             &[
@@ -1630,6 +1747,16 @@ pub async fn run_simplex_node(
         },
         boot_ms.saturating_add(1),
     ) {
+        let _ = registry.register_token_factory_asset(
+            &shield.token_id,
+            &shield.asset_id,
+            &shield.symbol,
+            &shield.name,
+            "Autonomous shielded agents funded by community-governed keyless treasury.",
+            None,
+            None,
+            1,
+        );
         let _ = launchpad.execute_uniform_slot_batch(
             &shield.token_id,
             &[BatchOrder {
@@ -1656,6 +1783,7 @@ pub async fn run_simplex_node(
         deposits: Vec::new(),
         withdrawals: Vec::new(),
         launchpad,
+        registry,
         custody_info,
         zoda_cfg,
         height: current_height,
@@ -1964,6 +2092,8 @@ pub async fn run_simplex_node(
         .route("/launch/propose", post(handle_launch_propose))
         .route("/launch/vote", post(handle_launch_vote))
         .route("/launch/execute", post(handle_launch_execute))
+        .route("/registry.json", get(handle_registry_json))
+        .route("/icon/:hash", get(handle_icon_blob))
         .layer(CorsLayer::permissive())
         .with_state(pq_http_state);
 

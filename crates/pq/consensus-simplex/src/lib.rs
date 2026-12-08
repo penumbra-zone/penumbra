@@ -8,6 +8,7 @@ pub mod p2p;
 pub mod pq_transport;
 pub mod proxy;
 pub mod qmdb;
+pub mod registry;
 pub mod simplex;
 pub mod watcher;
 pub mod zoda;
@@ -35,6 +36,11 @@ pub use proxy::{
     PendingProxyAnnouncement, ProxyError, SlashReceipt, UnbondingOperatorNft,
 };
 pub use qmdb::{verify_qmdb_inclusion, QmdbError, QmdbInclusionProof, QmdbOp, QmdbStore};
+pub use registry::{
+    generate_monogram_svg, validate_and_hash_icon, AssetOrigin, AssetTier, OnChainAssetMetadata,
+    OnChainRegistry, OnChainRegistrySnapshot, RegistryError, VerifiedIconBlob, MAX_ICON_BYTES,
+    RESERVED_TICKERS,
+};
 pub use watcher::{
     verify_bitcoin_deposit, verify_deposit_quorum, verify_deposit_quorum_via_proxy,
     verify_zcash_deposit, BitcoinChainSpec, DepositAttestation, DepositQuorumCert, WatcherError,
