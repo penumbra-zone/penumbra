@@ -19,8 +19,8 @@ use axum::{
 use cnidarium::Storage;
 use penumbra_consensus_simplex::{
     encode_block_da, reconstruct_and_verify, verify_deposit_quorum_via_proxy, verify_finality_cert,
-    BatchFillReceipt, BatchOrder, BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CurveType,
-    CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert, DisputeClaim,
+    BatchFillReceipt, BatchOrder, BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, ChainTapeEvent,
+    CurveType, CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert, DisputeClaim,
     DisputeVerdictCert, EscrowProxyRegistry, EscrowProxyScope, EscrowSecurityBudget,
     EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken, OnChainRegistry,
     OnChainRegistrySnapshot, SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode,
@@ -432,6 +432,15 @@ struct LaunchExecuteRequest {
     proposal_id: u64,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct LaunchAddLpRequest {
+    token_id: String,
+    owner: Option<String>,
+    price_micro_quote: u64,
+    token_reserve: u64,
+    quote_reserve: u64,
+}
+
 struct PqBridgeState {
     pool: PqShieldedPool,
     zcash_frost: ZcashFrostCommittee,
@@ -448,6 +457,8 @@ struct PqBridgeState {
     withdrawals: Vec<EscrowWithdrawReceipt>,
     launchpad: TokenLaunchpad,
     registry: OnChainRegistry,
+    chain_tape: Vec<ChainTapeEvent>,
+    next_tape_id: u64,
     custody_info: CustodyEpochInfo,
     zoda_cfg: ZodaConfig,
     height: u64,
@@ -1328,6 +1339,82 @@ async fn handle_launch_tokens(
     Ok(Json(list))
 }
 
+fn push_tape(
+    g: &mut PqBridgeState,
+    kind: &str,
+    symbol: &str,
+    quote_asset: &str,
+    summary: String,
+    token_id: Option<String>,
+) {
+    g.next_tape_id += 1;
+    let ev = ChainTapeEvent {
+        id: g.next_tape_id,
+        height: g.height,
+        timestamp_sec: now_unix_ms() / 1000,
+        kind: kind.to_string(),
+        symbol: symbol.to_string(),
+        quote_asset: quote_asset.to_string(),
+        summary,
+        token_id,
+    };
+    g.chain_tape.insert(0, ev);
+    g.chain_tape.truncate(40);
+}
+
+async fn handle_chain_tape(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<Vec<ChainTapeEvent>>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(g.chain_tape.clone()))
+}
+
+async fn handle_launch_add_lp(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchAddLpRequest>,
+) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let owner = req.owner.unwrap_or_else(|| "shielded_mm".to_string());
+    g.launchpad
+        .add_market_maker_lp(
+            &req.token_id,
+            owner.clone(),
+            req.price_micro_quote,
+            req.token_reserve,
+            req.quote_reserve,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let tok = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".to_string()))?;
+    let summary = format!(
+        "+LP @ {:.5} {} ({} tok / {:.2} {})",
+        req.price_micro_quote as f64 / 1_000_000.0,
+        tok.quote_asset,
+        req.token_reserve,
+        req.quote_reserve as f64 / 1_000_000.0,
+        tok.quote_asset
+    );
+    push_tape(
+        &mut g,
+        "lp",
+        &tok.symbol,
+        &tok.quote_asset,
+        summary,
+        Some(tok.token_id.clone()),
+    );
+    Ok(Json(tok))
+}
+
 async fn handle_registry_json(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<OnChainRegistrySnapshot>, StatusCode> {
@@ -1422,6 +1509,14 @@ async fn handle_launch_create(
             height,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "launch",
+        &tok.symbol,
+        &tok.quote_asset,
+        format!("Fair launched ${} · LP burned", tok.symbol),
+        Some(tok.token_id.clone()),
+    );
     Ok(Json(tok))
 }
 
@@ -1461,6 +1556,34 @@ async fn handle_launch_trade(
     // Auto-graduate to Verified tier in the on-chain registry once bonding curve completes!
     if token.progress_pct >= 99.9 {
         let _ = g.registry.promote_to_verified(&token.asset_id);
+    }
+    if let Some(last) = fills.last() {
+        let side = if last.is_buy { "buy" } else { "sell" };
+        let summary = if last.is_buy {
+            format!(
+                "{:.2} {} -> {} ${}",
+                last.amount_in as f64 / 1_000_000.0,
+                token.quote_asset,
+                last.amount_out,
+                token.symbol
+            )
+        } else {
+            format!(
+                "{} ${} -> {:.2} {}",
+                last.amount_in,
+                token.symbol,
+                last.amount_out as f64 / 1_000_000.0,
+                token.quote_asset
+            )
+        };
+        push_tape(
+            &mut g,
+            side,
+            &token.symbol,
+            &token.quote_asset,
+            summary,
+            Some(token.token_id.clone()),
+        );
     }
     Ok(Json(LaunchTradeResponse { fills, token }))
 }
@@ -1511,6 +1634,21 @@ async fn handle_launch_execute(
         .launchpad
         .execute_proposal(&req.token_id, req.proposal_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some((sym, quote)) = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .map(|t| (t.symbol.clone(), t.quote_asset.clone()))
+    {
+        push_tape(
+            &mut g,
+            "gov",
+            &sym,
+            &quote,
+            format!("Executed #{} · {}", prop.id, prop.title),
+            Some(req.token_id),
+        );
+    }
     Ok(Json(prop))
 }
 
@@ -1852,6 +1990,43 @@ pub async fn run_simplex_node(
         );
     }
 
+    // Seed 1 organic DEX market-maker bid LP right below spot on each coin to demonstrate
+    // that DEX market-making coexists with burned bonding-curve LPs from block 0!
+    let mm_seeds: Vec<(String, u64)> = launchpad
+        .tokens
+        .values()
+        .map(|t| (t.token_id.clone(), t.spot_price_micro))
+        .collect();
+    for (tid, spot) in mm_seeds {
+        let mm_bid_price = (spot.saturating_mul(95) / 100).max(1);
+        let _ = launchpad.add_market_maker_lp(&tid, "rotko-mm-lp".to_string(), mm_bid_price, 0, 8_000_000);
+    }
+
+    // Seed initial chain tape from the live seeded coins so the tape shows real on-chain history immediately!
+    let mut initial_tape = Vec::new();
+    let mut next_tape_id = 0u64;
+    for tok in launchpad.tokens.values() {
+        if let Some(last) = tok.recent_fills.first() {
+            next_tape_id += 1;
+            initial_tape.push(ChainTapeEvent {
+                id: next_tape_id,
+                height: last.slot_height,
+                timestamp_sec: last.timestamp_sec,
+                kind: if last.is_buy { "buy" } else { "sell" }.to_string(),
+                symbol: tok.symbol.clone(),
+                quote_asset: tok.quote_asset.clone(),
+                summary: format!(
+                    "{:.2} {} -> {} ${}",
+                    last.amount_in as f64 / 1_000_000.0,
+                    tok.quote_asset,
+                    last.amount_out,
+                    tok.symbol
+                ),
+                token_id: Some(tok.token_id.clone()),
+            });
+        }
+    }
+
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
         zcash_frost,
@@ -1868,6 +2043,8 @@ pub async fn run_simplex_node(
         withdrawals: Vec::new(),
         launchpad,
         registry,
+        chain_tape: initial_tape,
+        next_tape_id,
         custody_info,
         zoda_cfg,
         height: current_height,
@@ -2176,6 +2353,8 @@ pub async fn run_simplex_node(
         .route("/launch/propose", post(handle_launch_propose))
         .route("/launch/vote", post(handle_launch_vote))
         .route("/launch/execute", post(handle_launch_execute))
+        .route("/launch/lp", post(handle_launch_add_lp))
+        .route("/chain/tape", get(handle_chain_tape))
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob))
         .layer(CorsLayer::permissive())

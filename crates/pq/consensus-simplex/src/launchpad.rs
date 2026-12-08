@@ -54,6 +54,33 @@ pub struct CurveTranche {
     pub quote_reserve: u64,
     /// Deterministic LpNft asset ID (burned on fair launch!).
     pub lp_nft_id: Hash32,
+    /// True for immutable fair-launch bonding-curve LPs; false for organic DEX market-maker LPs!
+    #[serde(default = "default_true")]
+    pub is_burned_curve: bool,
+    /// Owner label (`"burned-curve"` or market maker address/tag).
+    #[serde(default = "default_curve_owner")]
+    pub owner: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_curve_owner() -> String {
+    "burned-curve".to_string()
+}
+
+/// Real on-chain activity event surfaced in the live chain tape across blocks, DEX, launchpad & escrow.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChainTapeEvent {
+    pub id: u64,
+    pub height: u64,
+    pub timestamp_sec: u64,
+    pub kind: String,
+    pub symbol: String,
+    pub quote_asset: String,
+    pub summary: String,
+    pub token_id: Option<String>,
 }
 
 /// Treasury action executable ONLY by shielded holder governance vote (zero founder private key!).
@@ -271,6 +298,8 @@ impl TokenLaunchpad {
                 token_reserve: per_tranche + extra,
                 quote_reserve: 0,
                 lp_nft_id,
+                is_burned_curve: true,
+                owner: "burned-curve".to_string(),
             });
         }
 
@@ -519,6 +548,62 @@ impl TokenLaunchpad {
         }
         token.recent_fills.truncate(30);
         Ok(receipts)
+    }
+
+    /// Add an organic concentrated DEX Market-Maker LP position directly onto a launched token's
+    /// unified orderbook (sorted by price alongside the burned bonding-curve LPs!).
+    ///
+    /// Anyone can market-make on Penumbra from block 0 — providing tighter bids (quote_reserve)
+    /// and/or tighter asks (token_reserve) that execute in the exact same 3 s batch auction!
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_market_maker_lp(
+        &mut self,
+        token_id: &str,
+        owner: String,
+        price_micro_quote: u64,
+        token_reserve: u64,
+        quote_reserve: u64,
+    ) -> Result<CurveTranche, LaunchpadError> {
+        if price_micro_quote == 0 || (token_reserve == 0 && quote_reserve == 0) {
+            return Err(LaunchpadError::InvalidParams(
+                "price > 0 and at least one of token_reserve or quote_reserve > 0 required".into(),
+            ));
+        }
+        let token = self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        let next_idx = token
+            .tranches
+            .iter()
+            .map(|t| t.index)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let lp_nft_id = blake3_hash(
+            b"penumbra2-mm-lpnft-v1",
+            format!("{token_id}:{owner}:{next_idx}:{price_micro_quote}").as_bytes(),
+        );
+        let pos = CurveTranche {
+            index: next_idx,
+            price_micro_quote,
+            token_reserve,
+            quote_reserve,
+            lp_nft_id,
+            is_burned_curve: false,
+            owner,
+        };
+        token.tranches.push(pos.clone());
+        // Keep unified DEX orderbook sorted by ascending price so batch swaps always sweep best price first!
+        token.tranches.sort_by_key(|t| (t.price_micro_quote, t.index));
+        token.spot_price_micro = token
+            .tranches
+            .iter()
+            .find(|t| t.token_reserve > 0)
+            .map(|t| t.price_micro_quote)
+            .unwrap_or(token.end_price_micro);
+        token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
+        Ok(pos)
     }
 
     /// Submit a shielded governance proposal over a launched token's Keyless Community Treasury.

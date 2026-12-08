@@ -23,8 +23,8 @@ pub use escrow::{
     SEAT_PENUMBRA,
 };
 pub use launchpad::{
-    BatchFillReceipt, BatchOrder, CurveTranche, CurveType, GovernanceAction, LaunchedToken,
-    LaunchpadError, TokenCandle, TokenLaunchParams, TokenLaunchpad, TokenProposal,
+    BatchFillReceipt, BatchOrder, ChainTapeEvent, CurveTranche, CurveType, GovernanceAction,
+    LaunchedToken, LaunchpadError, TokenCandle, TokenLaunchParams, TokenLaunchpad, TokenProposal,
 };
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
