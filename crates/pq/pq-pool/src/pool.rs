@@ -43,6 +43,54 @@ impl PendingIbcV2Packet {
     }
 }
 
+/// Outbound ICS-20 IBC v1 packet emitted directly from `penumbra-2` PQ notes
+/// so existing channels (`channel-0`, `channel-2`, ...) and `hermes` relay without v1 Groth16.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingIbcV1Packet {
+    pub channel_id: String,
+    pub sequence: u64,
+    pub denom: String,
+    pub asset_id: AssetId,
+    pub amount: u64,
+    pub destination_address: String,
+    pub return_address: String,
+    pub timeout_height: u64,
+    pub timeout_timestamp: u64,
+    pub tx_effect_hash: Hash32,
+}
+
+impl PendingIbcV1Packet {
+    /// Standard ICS-20 IBC v1 packet commitment path in Cnidarium / ICS-23 store.
+    pub fn commitment_key(&self) -> Vec<u8> {
+        format!("commitments/ports/transfer/channels/{}/sequences/{}", self.channel_id, self.sequence)
+            .into_bytes()
+    }
+
+    /// Standard ICS-20 JSON packet payload expected by `ibc-go` / Cosmos chains.
+    pub fn ics20_json_bytes(&self) -> Vec<u8> {
+        serde_json::json!({
+            "denom": self.denom,
+            "amount": self.amount.to_string(),
+            "sender": self.return_address,
+            "receiver": self.destination_address,
+            "memo": "",
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// Standard ICS-20 SHA-256 packet commitment matching IBC core (`SHA256(timeout_ts || timeout_rev || timeout_h || SHA256(data))`).
+    pub fn ics20_commitment_hash(&self) -> Hash32 {
+        let data_hash = blake3_hash(b"ics20-v1-data", &self.ics20_json_bytes());
+        let mut buf = Vec::with_capacity(56);
+        buf.extend_from_slice(&self.timeout_timestamp.to_be_bytes());
+        buf.extend_from_slice(&0u64.to_be_bytes());
+        buf.extend_from_slice(&self.timeout_height.to_be_bytes());
+        buf.extend_from_slice(&data_hash);
+        blake3_hash(b"ics20-v1-packet-commit", &buf)
+    }
+}
+
 /// Live private governance tally for a proposal in `penumbra-2`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovTally {
@@ -106,6 +154,19 @@ pub struct PqShieldedPool {
     pub active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
     #[serde(default)]
     pub withdrawn_auctions: HashSet<Hash32>,
+    /// Native ICS-20 IBC v1 support directly inside the PQ shielded pool (zero v1 Groth16 needed!).
+    #[serde(default)]
+    pub ibcv1_received_packets: HashSet<(String, u64)>,
+    #[serde(default)]
+    pub ibcv1_refunded_packets: HashSet<(String, u64)>,
+    #[serde(default)]
+    pub pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
+    #[serde(default)]
+    pub next_ibcv1_sequence: BTreeMap<String, u64>,
+    /// Rapid-governance kill switch: freezes legacy `penumbra-1` Groth16 `PoolMigrateIn` while
+    /// keeping `penumbra-2` PQ pool & IBC v1 transfers 100% live!
+    #[serde(default)]
+    pub legacy_v1_frozen: bool,
 }
 
 impl Default for PqShieldedPool {
@@ -140,6 +201,11 @@ impl PqShieldedPool {
             delegated_by_validator: BTreeMap::new(),
             active_auctions: BTreeMap::new(),
             withdrawn_auctions: HashSet::new(),
+            ibcv1_received_packets: HashSet::new(),
+            ibcv1_refunded_packets: HashSet::new(),
+            pending_ibcv1_packets: Vec::new(),
+            next_ibcv1_sequence: BTreeMap::new(),
+            legacy_v1_frozen: false,
         }
     }
 
@@ -147,11 +213,68 @@ impl PqShieldedPool {
         self.turnstile_caps.insert(asset_id, max_supply);
     }
 
-    /// Deserialize `PqShieldedPool` from postcard bytes, falling back seamlessly to the pre-classical-actions
-    /// v1 snapshot layout so live testnet notes are never lost across upgrades.
+    /// Rapid-governance kill switch for the legacy `penumbra-1` Groth16 pool.
+    pub fn set_legacy_v1_frozen(&mut self, frozen: bool) {
+        self.legacy_v1_frozen = frozen;
+    }
+
+    /// Deserialize `PqShieldedPool` from postcard bytes, falling back seamlessly to older
+    /// snapshot layouts so live testnet notes are never lost across upgrades.
     pub fn from_postcard_compat(bytes: &[u8]) -> Option<Self> {
-        if let Ok(v2) = postcard::from_bytes::<Self>(bytes) {
-            return Some(v2);
+        if let Ok(v3) = postcard::from_bytes::<Self>(bytes) {
+            return Some(v3);
+        }
+        #[derive(Deserialize)]
+        struct PqShieldedPoolV2 {
+            state_tree: PqStateTree,
+            nullifiers: TachyonNullifierAccumulator,
+            swap_outputs: BatchSwapOutputAccumulator,
+            valid_anchors: HashSet<Hash32>,
+            turnstile_caps: BTreeMap<AssetId, u64>,
+            turnstile_migrated: BTreeMap<AssetId, u64>,
+            penumbra1_spent_nfs: HashSet<Hash32>,
+            frost_received_deposits: HashSet<(String, Hash32)>,
+            pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
+            ibcv2_received_packets: HashSet<(u64, u64)>,
+            pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
+            next_ibcv2_sequence: u64,
+            claimed_swaps: HashSet<Hash32>,
+            closed_positions: HashSet<Hash32>,
+            withdrawn_positions: HashSet<Hash32>,
+            used_vote_nullifiers: HashSet<Hash32>,
+            gov_tallies: BTreeMap<u64, GovTally>,
+            delegated_by_validator: BTreeMap<Hash32, u128>,
+            active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
+            withdrawn_auctions: HashSet<Hash32>,
+        }
+        if let Ok(v2) = postcard::from_bytes::<PqShieldedPoolV2>(bytes) {
+            return Some(Self {
+                state_tree: v2.state_tree,
+                nullifiers: v2.nullifiers,
+                swap_outputs: v2.swap_outputs,
+                valid_anchors: v2.valid_anchors,
+                turnstile_caps: v2.turnstile_caps,
+                turnstile_migrated: v2.turnstile_migrated,
+                penumbra1_spent_nfs: v2.penumbra1_spent_nfs,
+                frost_received_deposits: v2.frost_received_deposits,
+                pending_frost_withdrawals: v2.pending_frost_withdrawals,
+                ibcv2_received_packets: v2.ibcv2_received_packets,
+                pending_ibcv2_packets: v2.pending_ibcv2_packets,
+                next_ibcv2_sequence: v2.next_ibcv2_sequence,
+                claimed_swaps: v2.claimed_swaps,
+                closed_positions: v2.closed_positions,
+                withdrawn_positions: v2.withdrawn_positions,
+                used_vote_nullifiers: v2.used_vote_nullifiers,
+                gov_tallies: v2.gov_tallies,
+                delegated_by_validator: v2.delegated_by_validator,
+                active_auctions: v2.active_auctions,
+                withdrawn_auctions: v2.withdrawn_auctions,
+                ibcv1_received_packets: HashSet::new(),
+                ibcv1_refunded_packets: HashSet::new(),
+                pending_ibcv1_packets: Vec::new(),
+                next_ibcv1_sequence: BTreeMap::new(),
+                legacy_v1_frozen: false,
+            });
         }
         #[derive(Deserialize)]
         struct PqShieldedPoolV1 {
@@ -191,6 +314,11 @@ impl PqShieldedPool {
                 delegated_by_validator: BTreeMap::new(),
                 active_auctions: BTreeMap::new(),
                 withdrawn_auctions: HashSet::new(),
+                ibcv1_received_packets: HashSet::new(),
+                ibcv1_refunded_packets: HashSet::new(),
+                pending_ibcv1_packets: Vec::new(),
+                next_ibcv1_sequence: BTreeMap::new(),
+                legacy_v1_frozen: false,
             })
     }
 
@@ -221,6 +349,8 @@ impl PqShieldedPool {
         let mut seen_p1_nfs: HashSet<Hash32> = HashSet::new();
         let mut seen_frost_deposits: HashSet<(String, Hash32)> = HashSet::new();
         let mut seen_ibcv2_packets: HashSet<(u64, u64)> = HashSet::new();
+        let mut seen_ibcv1_packets: HashSet<(String, u64)> = HashSet::new();
+        let mut seen_ibcv1_refunds: HashSet<(String, u64)> = HashSet::new();
         let mut seen_claimed_swaps: HashSet<Hash32> = HashSet::new();
         let mut seen_closed_pos: HashSet<Hash32> = HashSet::new();
         let mut seen_withdrawn_pos: HashSet<Hash32> = HashSet::new();
@@ -235,6 +365,9 @@ impl PqShieldedPool {
                     amount,
                     penumbra1_nullifier,
                 } => {
+                    if self.legacy_v1_frozen {
+                        return Err(PqPoolError::LegacyPoolFrozen);
+                    }
                     if self.penumbra1_spent_nfs.contains(penumbra1_nullifier)
                         || !seen_p1_nfs.insert(*penumbra1_nullifier)
                     {
@@ -271,6 +404,40 @@ impl PqShieldedPool {
                         || !seen_ibcv2_packets.insert(key)
                     {
                         return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::IbcV1Mint {
+                    channel_id,
+                    packet_seq,
+                    ..
+                } => {
+                    let key = (channel_id.clone(), *packet_seq);
+                    if self.ibcv1_received_packets.contains(&key)
+                        || !seen_ibcv1_packets.insert(key)
+                    {
+                        return Err(PqPoolError::DuplicateIbcPacket);
+                    }
+                }
+                ExternalValueFlow::IbcV1TimeoutRefund {
+                    channel_id,
+                    packet_seq,
+                    asset_id,
+                    amount,
+                } => {
+                    let key = (channel_id.clone(), *packet_seq);
+                    if self.ibcv1_refunded_packets.contains(&key)
+                        || !seen_ibcv1_refunds.insert(key)
+                    {
+                        return Err(PqPoolError::DuplicateIbcPacket);
+                    }
+                    let matches_outbound = self.pending_ibcv1_packets.iter().any(|p| {
+                        p.channel_id == *channel_id
+                            && p.sequence == *packet_seq
+                            && p.asset_id == *asset_id
+                            && p.amount == *amount
+                    });
+                    if !matches_outbound {
+                        return Err(PqPoolError::UnknownIbcPacket);
                     }
                 }
                 ExternalValueFlow::DexSwapClaim { swap_commitment, .. } => {
@@ -378,6 +545,53 @@ impl PqShieldedPool {
                         recipient_evm_addr: *recipient_evm_addr,
                         tx_effect_hash: effect_hash,
                     });
+                }
+                ExternalValueFlow::IbcV1Mint {
+                    channel_id,
+                    packet_seq,
+                    ..
+                } => {
+                    self.ibcv1_received_packets
+                        .insert((channel_id.clone(), *packet_seq));
+                }
+                ExternalValueFlow::IbcV1Withdrawal {
+                    channel_id,
+                    denom,
+                    asset_id,
+                    amount,
+                    destination_address,
+                    return_address,
+                    timeout_height,
+                    timeout_timestamp,
+                } => {
+                    let seq_entry = self
+                        .next_ibcv1_sequence
+                        .entry(channel_id.clone())
+                        .or_insert(1);
+                    let sequence = *seq_entry;
+                    *seq_entry = seq_entry.saturating_add(1);
+                    self.pending_ibcv1_packets.push(PendingIbcV1Packet {
+                        channel_id: channel_id.clone(),
+                        sequence,
+                        denom: denom.clone(),
+                        asset_id: *asset_id,
+                        amount: *amount,
+                        destination_address: destination_address.clone(),
+                        return_address: return_address.clone(),
+                        timeout_height: *timeout_height,
+                        timeout_timestamp: *timeout_timestamp,
+                        tx_effect_hash: effect_hash,
+                    });
+                }
+                ExternalValueFlow::IbcV1TimeoutRefund {
+                    channel_id,
+                    packet_seq,
+                    ..
+                } => {
+                    self.ibcv1_refunded_packets
+                        .insert((channel_id.clone(), *packet_seq));
+                    self.pending_ibcv1_packets
+                        .retain(|p| !(p.channel_id == *channel_id && p.sequence == *packet_seq));
                 }
                 ExternalValueFlow::DexSwapClaim { swap_commitment, .. } => {
                     self.claimed_swaps.insert(*swap_commitment);

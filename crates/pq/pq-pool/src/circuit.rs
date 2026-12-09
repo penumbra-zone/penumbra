@@ -634,7 +634,9 @@ impl PqR1csBuilder {
             match flow {
                 ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
                 | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
-                | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. } => {
+                | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. }
+                | ExternalValueFlow::IbcV1Mint { asset_id, amount, .. }
+                | ExternalValueFlow::IbcV1TimeoutRefund { asset_id, amount, .. } => {
                     assets.insert(*asset_id);
                     inflows.entry(*asset_id).or_default().push(*amount);
                 }
@@ -788,6 +790,7 @@ impl PqR1csBuilder {
                 }
                 ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
                 | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
+                | ExternalValueFlow::IbcV1Withdrawal { asset_id, amount, .. }
                 | ExternalValueFlow::Fee { asset_id, amount } => {
                     if *amount > 0 {
                         assets.insert(*asset_id);

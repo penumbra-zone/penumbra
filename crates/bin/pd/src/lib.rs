@@ -11,6 +11,7 @@ pub mod cli;
 pub mod migrate;
 pub mod network;
 pub mod pq;
+pub mod simplex_ibc;
 pub mod simplex_node;
 pub mod zipserve;
 

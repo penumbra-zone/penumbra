@@ -322,6 +322,55 @@ impl AppHandlerCheck for Ics20Transfer {
     }
 }
 
+/// Parsed ICS-20 transfer recipient: either a legacy `penumbra1...` address or a post-quantum
+/// `penumbra2_<64-hex>` address routed directly into the Ligerito PQ shielded pool.
+enum Ics20Receiver {
+    Legacy(Address),
+    Pq(String),
+}
+
+fn is_valid_pq_address(s: &str) -> bool {
+    let Some(hex_part) = s.trim().strip_prefix("penumbra2_") else {
+        return false;
+    };
+    hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Ics20Receiver {
+    fn parse(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        if is_valid_pq_address(trimmed) {
+            return Ok(Self::Pq(trimmed.to_string()));
+        }
+        Ok(Self::Legacy(Address::from_str(trimmed)?))
+    }
+}
+
+/// Queue an inbound ICS-20 IBC v1 mint (or timeout refund) directly for the `penumbra-2` PQ pool
+/// so Osmosis/Noble/Celestia/etc. can send straight to `penumbra2_...` without touching v1 Groth16.
+fn enqueue_pq_ibc_mint<S: StateWrite>(
+    state: &mut S,
+    channel_id: &str,
+    packet_seq: u64,
+    denom: &str,
+    amount: Amount,
+    pq_receiver: &str,
+    sender: &str,
+    is_refund: bool,
+) {
+    let key = format!("pq_pool/ibc_v1_mints/{channel_id}/{packet_seq}");
+    let payload = serde_json::json!({
+        "channel_id": channel_id,
+        "packet_seq": packet_seq,
+        "denom": denom,
+        "amount": amount.value().to_string(),
+        "receiver": pq_receiver,
+        "sender": sender,
+        "is_refund": is_refund,
+    });
+    state.put_raw(key, payload.to_string().into_bytes());
+}
+
 // the main entry point for ICS20 transfer packet handling
 async fn recv_transfer_packet_inner<S: StateWrite>(
     mut state: S,
@@ -345,7 +394,7 @@ async fn recv_transfer_packet_inner<S: StateWrite>(
         .amount
         .try_into()
         .context("couldnt decode amount in ICS20 transfer")?;
-    let receiver_address = Address::from_str(&packet_data.receiver)?;
+    let receiver_address = Ics20Receiver::parse(&packet_data.receiver)?;
 
     // NOTE: here we assume we are chain A.
 
@@ -394,19 +443,35 @@ async fn recv_transfer_packet_inner<S: StateWrite>(
             anyhow::bail!("transfer coins failed");
         }
 
-        state
-            .mint_note(
-                value,
-                &receiver_address,
-                CommitmentSource::Ics20Transfer {
-                    packet_seq: msg.packet.sequence.0,
-                    // We are chain A
-                    channel_id: msg.packet.chan_on_a.0.clone(),
-                    sender: packet_data.sender.clone(),
-                },
-            )
-            .await
-            .context("unable to mint note when receiving ics20 transfer packet")?;
+        match &receiver_address {
+            Ics20Receiver::Legacy(addr) => {
+                state
+                    .mint_note(
+                        value,
+                        addr,
+                        CommitmentSource::Ics20Transfer {
+                            packet_seq: msg.packet.sequence.0,
+                            // We are chain A
+                            channel_id: msg.packet.chan_on_a.0.clone(),
+                            sender: packet_data.sender.clone(),
+                        },
+                    )
+                    .await
+                    .context("unable to mint note when receiving ics20 transfer packet")?;
+            }
+            Ics20Receiver::Pq(pq_addr) => {
+                enqueue_pq_ibc_mint(
+                    &mut state,
+                    &msg.packet.chan_on_b.0,
+                    msg.packet.sequence.0,
+                    denom.base_denom().denom.as_str(),
+                    receiver_amount,
+                    pq_addr,
+                    &packet_data.sender,
+                    false,
+                );
+            }
+        }
 
         // update the value balance
         // note: this arithmetic was checked above, but we do it again anyway.
@@ -417,18 +482,20 @@ async fn recv_transfer_packet_inner<S: StateWrite>(
             state_key::ics20_value_balance::by_asset_id(&msg.packet.chan_on_b, &denom.id()),
             new_value_balance,
         );
-        state.record_proto(
-            event::EventInboundFungibleTokenTransfer {
-                value,
-                sender: packet_data.sender.clone(),
-                receiver: receiver_address,
-                meta: FungibleTokenTransferPacketMetadata {
-                    channel: msg.packet.chan_on_a.0.clone(),
-                    sequence: msg.packet.sequence.0,
-                },
-            }
-            .to_proto(),
-        );
+        if let Ics20Receiver::Legacy(addr) = receiver_address {
+            state.record_proto(
+                event::EventInboundFungibleTokenTransfer {
+                    value,
+                    sender: packet_data.sender.clone(),
+                    receiver: addr,
+                    meta: FungibleTokenTransferPacketMetadata {
+                        channel: msg.packet.chan_on_a.0.clone(),
+                        sequence: msg.packet.sequence.0,
+                    },
+                }
+                .to_proto(),
+            );
+        }
     } else {
         // create new denom:
         //
@@ -452,19 +519,35 @@ async fn recv_transfer_packet_inner<S: StateWrite>(
             asset_id: denom.id(),
         };
 
-        state
-            .mint_note(
-                value,
-                &receiver_address,
-                CommitmentSource::Ics20Transfer {
-                    packet_seq: msg.packet.sequence.0,
-                    // We are chain A
-                    channel_id: msg.packet.chan_on_a.0.clone(),
-                    sender: packet_data.sender.clone(),
-                },
-            )
-            .await
-            .context("failed to mint notes in ibc transfer")?;
+        match &receiver_address {
+            Ics20Receiver::Legacy(addr) => {
+                state
+                    .mint_note(
+                        value,
+                        addr,
+                        CommitmentSource::Ics20Transfer {
+                            packet_seq: msg.packet.sequence.0,
+                            // We are chain A
+                            channel_id: msg.packet.chan_on_a.0.clone(),
+                            sender: packet_data.sender.clone(),
+                        },
+                    )
+                    .await
+                    .context("failed to mint notes in ibc transfer")?;
+            }
+            Ics20Receiver::Pq(pq_addr) => {
+                enqueue_pq_ibc_mint(
+                    &mut state,
+                    &msg.packet.chan_on_b.0,
+                    msg.packet.sequence.0,
+                    &prefixed_denomination,
+                    receiver_amount,
+                    pq_addr,
+                    &packet_data.sender,
+                    false,
+                );
+            }
+        }
 
         // update the value balance
         let value_balance: Amount = state
@@ -480,18 +563,20 @@ async fn recv_transfer_packet_inner<S: StateWrite>(
             state_key::ics20_value_balance::by_asset_id(&msg.packet.chan_on_b, &denom.id()),
             new_value_balance,
         );
-        state.record_proto(
-            event::EventInboundFungibleTokenTransfer {
-                value,
-                sender: packet_data.sender.clone(),
-                receiver: receiver_address,
-                meta: FungibleTokenTransferPacketMetadata {
-                    channel: msg.packet.chan_on_a.0.clone(),
-                    sequence: msg.packet.sequence.0,
-                },
-            }
-            .to_proto(),
-        );
+        if let Ics20Receiver::Legacy(addr) = receiver_address {
+            state.record_proto(
+                event::EventInboundFungibleTokenTransfer {
+                    value,
+                    sender: packet_data.sender.clone(),
+                    receiver: addr,
+                    meta: FungibleTokenTransferPacketMetadata {
+                        channel: msg.packet.chan_on_a.0.clone(),
+                        sequence: msg.packet.sequence.0,
+                    },
+                }
+                .to_proto(),
+            );
+        }
     }
 
     Ok(())
@@ -517,8 +602,8 @@ async fn refund_tokens<S: StateWrite>(
 
     // packet_data.sender is the original sender for this packet that was not committed on the
     // other chain but was sent from penumbra. so, the penumbra refund receiver address is the
-    // sender
-    let receiver = Address::from_str(&packet_data.sender)
+    // sender (either legacy `penumbra1...` or PQ `penumbra2_...`)
+    let receiver = Ics20Receiver::parse(&packet_data.sender)
         .context("couldn't decode receiver address in ics20 timeout")?;
 
     let value: Value = Value {
@@ -540,18 +625,34 @@ async fn refund_tokens<S: StateWrite>(
             anyhow::bail!("couldn't return coins in timeout: not enough value balance");
         }
 
-        state
-            .mint_note(
-                value,
-                &receiver,
-                CommitmentSource::Ics20Transfer {
-                    packet_seq: packet.sequence.0,
-                    channel_id: packet.chan_on_a.0.clone(),
-                    sender: packet_data.sender.clone(),
-                },
-            )
-            .await
-            .context("couldn't mint note in timeout_packet_inner")?;
+        match &receiver {
+            Ics20Receiver::Legacy(addr) => {
+                state
+                    .mint_note(
+                        value,
+                        addr,
+                        CommitmentSource::Ics20Transfer {
+                            packet_seq: packet.sequence.0,
+                            channel_id: packet.chan_on_a.0.clone(),
+                            sender: packet_data.sender.clone(),
+                        },
+                    )
+                    .await
+                    .context("couldn't mint note in timeout_packet_inner")?;
+            }
+            Ics20Receiver::Pq(pq_addr) => {
+                enqueue_pq_ibc_mint(
+                    &mut state,
+                    &packet.chan_on_a.0,
+                    packet.sequence.0,
+                    &packet_data.denom,
+                    amount,
+                    pq_addr,
+                    &packet_data.sender,
+                    true,
+                );
+            }
+        }
 
         // update the value balance
         // note: this arithmetic was checked above, but we do it again anyway.
@@ -562,20 +663,22 @@ async fn refund_tokens<S: StateWrite>(
             state_key::ics20_value_balance::by_asset_id(&packet.chan_on_a, &denom.id()),
             new_value_balance,
         );
-        state.record_proto(
-            event::EventOutboundFungibleTokenRefund {
-                value,
-                sender: receiver, // note, this comes from packet_data.sender
-                receiver: packet_data.receiver.clone(),
-                reason,
-                // Use the destination channel, i.e. our name for it, to be consistent across events.
-                meta: FungibleTokenTransferPacketMetadata {
-                    channel: packet.chan_on_b.0.clone(),
-                    sequence: packet.sequence.0,
-                },
-            }
-            .to_proto(),
-        );
+        if let Ics20Receiver::Legacy(addr) = receiver {
+            state.record_proto(
+                event::EventOutboundFungibleTokenRefund {
+                    value,
+                    sender: addr, // note, this comes from packet_data.sender
+                    receiver: packet_data.receiver.clone(),
+                    reason,
+                    // Use the destination channel, i.e. our name for it, to be consistent across events.
+                    meta: FungibleTokenTransferPacketMetadata {
+                        channel: packet.chan_on_b.0.clone(),
+                        sequence: packet.sequence.0,
+                    },
+                }
+                .to_proto(),
+            );
+        }
     } else {
         let value_balance: Amount = state
             .get(&state_key::ics20_value_balance::by_asset_id(
@@ -585,39 +688,57 @@ async fn refund_tokens<S: StateWrite>(
             .await?
             .unwrap_or_else(Amount::zero);
 
-        state
-            .mint_note(
-                value,
-                &receiver,
-                // NOTE: should this be Ics20TransferTimeout?
-                CommitmentSource::Ics20Transfer {
-                    packet_seq: packet.sequence.0,
-                    channel_id: packet.chan_on_a.0.clone(),
-                    sender: packet_data.sender.clone(),
-                },
-            )
-            .await
-            .context("failed to mint return voucher in ics20 transfer timeout")?;
+        match &receiver {
+            Ics20Receiver::Legacy(addr) => {
+                state
+                    .mint_note(
+                        value,
+                        addr,
+                        // NOTE: should this be Ics20TransferTimeout?
+                        CommitmentSource::Ics20Transfer {
+                            packet_seq: packet.sequence.0,
+                            channel_id: packet.chan_on_a.0.clone(),
+                            sender: packet_data.sender.clone(),
+                        },
+                    )
+                    .await
+                    .context("failed to mint return voucher in ics20 transfer timeout")?;
+            }
+            Ics20Receiver::Pq(pq_addr) => {
+                enqueue_pq_ibc_mint(
+                    &mut state,
+                    &packet.chan_on_a.0,
+                    packet.sequence.0,
+                    &packet_data.denom,
+                    amount,
+                    pq_addr,
+                    &packet_data.sender,
+                    true,
+                );
+            }
+        }
 
         let new_value_balance = value_balance.saturating_add(&value.amount);
         state.put(
             state_key::ics20_value_balance::by_asset_id(&packet.chan_on_a, &denom.id()),
             new_value_balance,
         );
-        state.record_proto(
-            event::EventOutboundFungibleTokenRefund {
-                value,
-                sender: receiver, // note, this comes from packet_data.sender
-                receiver: packet_data.receiver.clone(),
-                reason,
-                // Use the destination channel, i.e. our name for it, to be consistent across events.
-                meta: FungibleTokenTransferPacketMetadata {
-                    channel: packet.chan_on_b.0.clone(),
-                    sequence: packet.sequence.0,
-                },
-            }
-            .to_proto(),
-        );
+        if let Ics20Receiver::Legacy(addr) = receiver {
+            state.record_proto(
+                event::EventOutboundFungibleTokenRefund {
+                    value,
+                    sender: addr, // note, this comes from packet_data.sender
+                    receiver: packet_data.receiver.clone(),
+                    reason,
+                    // Use the destination channel, i.e. our name for it, to be consistent across events.
+                    meta: FungibleTokenTransferPacketMetadata {
+                        channel: packet.chan_on_b.0.clone(),
+                        sequence: packet.sequence.0,
+                    },
+                }
+                .to_proto(),
+            );
+        }
     }
 
     Ok(())

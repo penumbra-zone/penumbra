@@ -158,6 +158,32 @@ pub enum PqSubcmd {
         #[clap(long, default_value_t = 10)]
         fee: u64,
     },
+    /// Credit an inbound ICS-20 IBC v1 packet directly into `penumbra-2` PQ notes (zero v1 Groth16).
+    IbcRecv {
+        #[clap(long, default_value = "channel-2")]
+        channel: String,
+        #[clap(long)]
+        seq: u64,
+        #[clap(long, default_value = "USDC")]
+        asset: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long, default_value = "noble1sender")]
+        sender: String,
+    },
+    /// Withdraw a `penumbra-2` PQ note directly over an IBC v1 channel (`channel-0`, `channel-2`, ...).
+    IbcWithdraw {
+        #[clap(long, default_value = "channel-2")]
+        channel: String,
+        #[clap(long)]
+        to: String,
+        #[clap(long, default_value = "USDC")]
+        asset: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long, default_value_t = 0)]
+        fee: u64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -998,6 +1024,123 @@ impl PqCmd {
                 wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
                 println!(
                     "[pcli pq auction] OK height={} epoch={} scheduled={amount} {from} -> {to} nft={auc_denom} prove={:.1}ms block={:.1}ms ({profile:?})",
+                    res.height, res.epoch, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::IbcRecv {
+                channel,
+                seq,
+                asset,
+                amount,
+                sender,
+            } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let st = get_status(&client, &self.rpc).await?;
+                let anchor = hex_decode_32(&st.anchor_root).map_err(|e| anyhow!("{e}"))?;
+                let asset_id = asset_id_from_denom(asset);
+                let out_note = PqNote::new(
+                    asset_id,
+                    *amount,
+                    wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                    random_32(),
+                );
+                let plan = PqTransactionPlan {
+                    epoch: st.epoch,
+                    spends: vec![],
+                    outputs: vec![out_note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::IbcV1Mint {
+                        channel_id: channel.clone(),
+                        packet_seq: *seq,
+                        denom: asset.clone(),
+                        asset_id,
+                        amount: *amount,
+                        sender: sender.clone(),
+                    }],
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &[], &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.record_note(asset, out_note, res.first_output_pos);
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq ibc-recv] OK height={} epoch={} channel={channel} seq={seq} minted={amount} {asset} pos={} prove={:.1}ms block={:.1}ms ({profile:?})",
+                    res.height, res.epoch, res.first_output_pos, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::IbcWithdraw {
+                channel,
+                to,
+                asset,
+                amount,
+                fee,
+            } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let st = get_status(&client, &self.rpc).await?;
+                let needed = amount.saturating_add(*fee);
+                let (spends, spent_idxs, total_in) =
+                    wf.select_notes(asset, needed).map_err(|e| anyhow!("{e}"))?;
+                let mut anchor = [0u8; 32];
+                let mut epoch = 0u64;
+                let mut witnesses = Vec::with_capacity(spends.len());
+                for sp in &spends {
+                    let (a, ep, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                    anchor = a;
+                    epoch = ep;
+                    witnesses.push(path);
+                }
+                let asset_id = asset_id_from_denom(asset);
+                let mut outputs = Vec::new();
+                let change = total_in - needed;
+                let change_note = if change > 0 {
+                    let cn = PqNote::new(
+                        asset_id,
+                        change,
+                        wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                        random_32(),
+                    );
+                    outputs.push(cn.clone());
+                    Some(cn)
+                } else {
+                    None
+                };
+                let mut flows = vec![ExternalValueFlow::IbcV1Withdrawal {
+                    channel_id: channel.clone(),
+                    denom: asset.clone(),
+                    asset_id,
+                    amount: *amount,
+                    destination_address: to.clone(),
+                    return_address: sk.address(0).to_penumbra2_string(),
+                    timeout_height: st.height + 1_000,
+                    timeout_timestamp: 0,
+                }];
+                if *fee > 0 {
+                    flows.push(ExternalValueFlow::Fee {
+                        asset_id,
+                        amount: *fee,
+                    });
+                }
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs,
+                    swaps: vec![],
+                    external_flows: flows,
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.mark_spent(&spent_idxs);
+                if let Some(cn) = change_note {
+                    wf.record_note(asset, cn, res.first_output_pos);
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq ibc-withdraw] OK height={} epoch={} channel={channel} to={to} amount={amount} {asset} prove={:.1}ms block={:.1}ms ({profile:?})",
                     res.height, res.epoch, pm.prove_ms, res.block_ms
                 );
             }

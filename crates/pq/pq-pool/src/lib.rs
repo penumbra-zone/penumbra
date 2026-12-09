@@ -21,7 +21,8 @@ pub use memo::{
     DaMemoTier, MemoError, PqEncryptedMemo, MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD,
 };
 pub use pool::{
-    DutchAuctionRecord, GovTally, PendingFrostWithdrawal, PendingIbcV2Packet, PqShieldedPool,
+    DutchAuctionRecord, GovTally, PendingFrostWithdrawal, PendingIbcV1Packet, PendingIbcV2Packet,
+    PqShieldedPool,
 };
 pub use tree::{
     merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,
@@ -722,5 +723,126 @@ mod tests {
         pool.apply_tx(&auc_wd_tx).unwrap();
         assert!(!pool.active_auctions.contains_key(&auction_id));
         assert!(pool.withdrawn_auctions.contains(&auction_id));
+    }
+
+    #[test]
+    fn test_ibc_v1_in_pq_pool_and_legacy_freeze() {
+        let usdc = asset_id_from_denom("transfer/channel-2/uusdc");
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0x66u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        let prover = PqTxProver::new();
+
+        // 1. Freeze legacy penumbra-1 Groth16 migration via rapid governance switch
+        pool.set_legacy_v1_frozen(true);
+        let (blocked_mig, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(um, 1_000, alice.address(0), [1u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: um,
+                        amount: 1_000,
+                        penumbra1_nullifier: [0x11u8; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        assert!(matches!(
+            pool.apply_tx(&blocked_mig),
+            Err(PqPoolError::LegacyPoolFrozen)
+        ));
+
+        // 2. Inbound ICS-20 IBC v1 deposit from Osmosis/Noble works EVEN WHILE legacy v1 is frozen!
+        let usdc_note = PqNote::new(usdc, 5_000_000, alice.address(0), [2u8; 32]);
+        let (ibc_in_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![usdc_note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::IbcV1Mint {
+                        channel_id: "channel-2".into(),
+                        packet_seq: 42,
+                        denom: "transfer/channel-2/uusdc".into(),
+                        asset_id: usdc,
+                        amount: 5_000_000,
+                        sender: "noble1senderxyz".into(),
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&ibc_in_tx).unwrap();
+        // Replay of (channel-2, seq 42) must fail
+        assert!(matches!(
+            pool.apply_tx(&ibc_in_tx),
+            Err(PqPoolError::DuplicateIbcPacket)
+        ));
+
+        // 3. Outbound ICS-20 IBC v1 withdrawal directly from PQ note (2 USDC out + 3 USDC change)
+        let change_note = PqNote::new(usdc, 3_000_000, alice.address(0), [3u8; 32]);
+        let (ibc_out_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: usdc_note,
+                        position: 0,
+                    }],
+                    outputs: vec![change_note],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::IbcV1Withdrawal {
+                        channel_id: "channel-2".into(),
+                        denom: "transfer/channel-2/uusdc".into(),
+                        asset_id: usdc,
+                        amount: 2_000_000,
+                        destination_address: "osmo1receiverxyz".into(),
+                        return_address: alice.address(0).to_penumbra2_string(),
+                        timeout_height: 99_999,
+                        timeout_timestamp: 1_900_000_000_000_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&ibc_out_tx).unwrap();
+        assert_eq!(pool.pending_ibcv1_packets.len(), 1);
+        assert_eq!(pool.pending_ibcv1_packets[0].sequence, 1);
+        assert_eq!(pool.pending_ibcv1_packets[0].channel_id, "channel-2");
+
+        // 4. Timeout refund re-mints straight into PQ wallet & rejects double refund
+        let refund_note = PqNote::new(usdc, 2_000_000, alice.address(0), [4u8; 32]);
+        let (refund_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![refund_note],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::IbcV1TimeoutRefund {
+                        channel_id: "channel-2".into(),
+                        packet_seq: 1,
+                        asset_id: usdc,
+                        amount: 2_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&refund_tx).unwrap();
+        assert!(pool.pending_ibcv1_packets.is_empty());
+        assert!(matches!(
+            pool.apply_tx(&refund_tx),
+            Err(PqPoolError::DuplicateIbcPacket)
+        ));
     }
 }

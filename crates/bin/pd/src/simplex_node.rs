@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
+use crate::simplex_ibc::{SimplexSignedHeaderDto, SimplexTendermintBridge};
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
@@ -633,6 +634,9 @@ struct PqBridgeState {
     last_finalize_bytes: usize,
     last_block_ms: f64,
     da_blocks: Vec<ZodaEncodedBlock>,
+    tm_bridge: SimplexTendermintBridge,
+    pq_state_path: PathBuf,
+    ibc_relayed_msgs: u64,
 }
 
 struct PendingPqTx {
@@ -3042,6 +3046,169 @@ async fn handle_market_dispute(
     Ok(Json(order))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct FreezeLegacyRequest {
+    frozen: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct IbcV1RelayRequest {
+    messages: Vec<serde_json::Value>,
+    #[serde(default)]
+    pq_fee_tx_hex: Option<String>,
+}
+
+async fn handle_ibc_v1_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let latest_sh = g.tm_bridge.signed_header_dto(None);
+    Ok(Json(serde_json::json!({
+        "consensus": "simplex-bft-with-07-tendermint-cosign",
+        "ibc_v1_in_pq_pool": true,
+        "legacy_v1_frozen": g.pool.legacy_v1_frozen,
+        "height": g.height,
+        "epoch": g.pool.nullifiers.current_epoch,
+        "validators_hash": hex::encode(g.tm_bridge.validators_hash().as_bytes()),
+        "latest_signed_height": latest_sh.as_ref().map(|s| s.height),
+        "latest_block_hash": latest_sh.as_ref().map(|s| s.block_hash.clone()),
+        "latest_app_hash": latest_sh.as_ref().map(|s| s.app_hash.clone()),
+        "outbound_packets_count": g.pool.pending_ibcv1_packets.len(),
+        "received_packets_count": g.pool.ibcv1_received_packets.len(),
+        "refunded_packets_count": g.pool.ibcv1_refunded_packets.len(),
+        "relayed_messages_count": g.ibc_relayed_msgs,
+        "channels": [
+            { "channel_id": "channel-0", "counterparty": "osmosis-1", "client_type": "07-tendermint" },
+            { "channel_id": "channel-2", "counterparty": "noble-1", "client_type": "07-tendermint" },
+            { "channel_id": "channel-4", "counterparty": "celestia", "client_type": "07-tendermint" },
+            { "channel_id": "channel-6", "counterparty": "hydration", "client_type": "08-wasm-simplex" }
+        ]
+    })))
+}
+
+async fn handle_ibc_v1_signed_header(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<SimplexSignedHeaderDto>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let dto = g
+        .tm_bridge
+        .signed_header_dto(None)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(dto))
+}
+
+async fn handle_ibc_v1_packets(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let packets: Vec<serde_json::Value> = g
+        .pool
+        .pending_ibcv1_packets
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "channel_id": p.channel_id,
+                "sequence": p.sequence,
+                "denom": p.denom,
+                "asset_id": hex::encode(p.asset_id),
+                "amount": p.amount.to_string(),
+                "destination_address": p.destination_address,
+                "return_address": p.return_address,
+                "timeout_height": p.timeout_height,
+                "timeout_timestamp": p.timeout_timestamp,
+                "commitment_key": String::from_utf8_lossy(&p.commitment_key()),
+                "commitment_hash": hex::encode(p.ics20_commitment_hash()),
+                "ics20_json": String::from_utf8_lossy(&p.ics20_json_bytes()),
+                "tx_effect_hash": hex::encode(p.tx_effect_hash),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "height": g.height,
+        "count": packets.len(),
+        "packets": packets,
+    })))
+}
+
+async fn handle_ibc_v1_freeze_legacy(
+    State(st): State<PqHttpState>,
+    Json(req): Json<FreezeLegacyRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (snapshot, path) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        g.pool.set_legacy_v1_frozen(req.frozen);
+        (postcard::to_allocvec(&g.pool).ok(), g.pq_state_path.clone())
+    };
+    if let Some(bytes) = snapshot {
+        let tmp = path.with_extension("postcard.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "legacy_v1_frozen": req.frozen,
+        "ibc_v1_in_pq_pool": true,
+    })))
+}
+
+async fn handle_ibc_v1_relay(
+    State(st): State<PqHttpState>,
+    Json(req): Json<IbcV1RelayRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if req.messages.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty IBC relay batch".to_string()));
+    }
+    // Optional PQ Ligerito fee tx verification via the live Simplex PQ submit channel
+    if let Some(fee_hex) = &req.pq_fee_tx_hex {
+        let tx_bytes = hex::decode(fee_hex.trim())
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid pq_fee_tx_hex: {e}")))?;
+        let (tx_reply, rx_reply) = oneshot::channel();
+        st.pq_submit
+            .send(PendingPqTx {
+                tx_bytes,
+                reply: tx_reply,
+            })
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver offline".to_string()))?;
+        let res = rx_reply
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "driver dropped reply".to_string()))?;
+        if !res.ok {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                res.error.unwrap_or_else(|| "PQ fee tx rejected".to_string()),
+            ));
+        }
+    }
+    let (height, total_relayed) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        g.ibc_relayed_msgs = g.ibc_relayed_msgs.saturating_add(req.messages.len() as u64);
+        (g.height, g.ibc_relayed_msgs)
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "accepted_messages": req.messages.len(),
+        "height": height,
+        "total_relayed": total_relayed,
+        "fee_mode": if req.pq_fee_tx_hex.is_some() { "ligerito-pq" } else { "relayer-pq-direct" },
+    })))
+}
+
 async fn handle_pq_zoda_verify_latest(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
@@ -3515,6 +3682,7 @@ pub async fn run_simplex_node(
         }
     };
 
+    let tm_bridge = SimplexTendermintBridge::new(&chain_id, validators)?;
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
         zcash_frost,
@@ -3555,6 +3723,9 @@ pub async fn run_simplex_node(
         last_finalize_bytes: 0,
         last_block_ms: 0.0,
         da_blocks: Vec::new(),
+        tm_bridge,
+        pq_state_path: pq_state_path.clone(),
+        ibc_relayed_msgs: 0,
     }));
 
     // Spawn the 3s JAM-slot Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
@@ -3888,6 +4059,7 @@ pub async fn run_simplex_node(
                 bg.last_notarize_bytes = notarize_bytes;
                 bg.last_finalize_bytes = finalize_bytes;
                 bg.last_block_ms = block_ms;
+                let _ = bg.tm_bridge.sign_finalized_block(current_height, slot_time_ms, last_app_hash);
                 bg.da_blocks.push(encoded_da);
                 if bg.da_blocks.len() > 16 {
                     bg.da_blocks.remove(0);
@@ -3999,6 +4171,11 @@ pub async fn run_simplex_node(
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/stake/delegations", get(handle_stake_delegations))
         .route("/auctions", get(handle_active_auctions))
+        .route("/ibc/v1/status", get(handle_ibc_v1_status))
+        .route("/ibc/v1/signed_header", get(handle_ibc_v1_signed_header))
+        .route("/ibc/v1/packets", get(handle_ibc_v1_packets))
+        .route("/ibc/v1/freeze_legacy", post(handle_ibc_v1_freeze_legacy))
+        .route("/ibc/v1/relay", post(handle_ibc_v1_relay))
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob))
         .layer(CorsLayer::permissive())

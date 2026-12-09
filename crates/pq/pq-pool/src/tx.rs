@@ -79,6 +79,12 @@ pub enum PqPoolError {
     LigeritoError(String),
     #[error("PoolMigrate turnstile cap exceeded")]
     TurnstileCapExceeded,
+    #[error("legacy penumbra-1 pool is frozen by governance (use PQ seed-recovery)")]
+    LegacyPoolFrozen,
+    #[error("IBC v1 packet already processed or refunded")]
+    DuplicateIbcPacket,
+    #[error("unknown IBC v1 outbound packet for timeout refund")]
+    UnknownIbcPacket,
     #[error("transaction epoch mismatch: expected active epoch {expected}, got {got}")]
     InvalidEpoch { expected: u64, got: u64 },
     #[error("external bridge/migrate flow must have non-zero amount")]
@@ -146,6 +152,36 @@ pub enum ExternalValueFlow {
         asset_id: AssetId,
         amount: u64,
         recipient_evm_addr: [u8; 20],
+    },
+    /// Inbound ICS-20 IBC v1 transfer packet (from Osmosis, Noble, Celestia, Injective, etc.)
+    /// minting directly into the `penumbra-2` PQ shielded pool (zero v1 Groth16 touched!).
+    IbcV1Mint {
+        channel_id: String,
+        packet_seq: u64,
+        denom: String,
+        asset_id: AssetId,
+        amount: u64,
+        sender: String,
+    },
+    /// Outbound ICS-20 IBC v1 withdrawal burning `penumbra-2` PQ notes and committing a standard
+    /// IBC v1 packet on an existing channel (`channel-0`, `channel-2`, ...) for Hermes relaying.
+    IbcV1Withdrawal {
+        channel_id: String,
+        denom: String,
+        asset_id: AssetId,
+        amount: u64,
+        destination_address: String,
+        return_address: String,
+        timeout_height: u64,
+        timeout_timestamp: u64,
+    },
+    /// ICS-20 IBC v1 timeout refund re-minting an unacknowledged outbound withdrawal back into
+    /// the sender's `penumbra-2` PQ shielded wallet.
+    IbcV1TimeoutRefund {
+        channel_id: String,
+        packet_seq: u64,
+        asset_id: AssetId,
+        amount: u64,
     },
     /// Open a real Penumbra DEX liquidity position funded directly from `penumbra-2` PQ notes.
     /// Market makers can pack N positions (e.g. 10-30 quote levels) into ONE ~20ms Ligerito proof!
@@ -401,7 +437,9 @@ fn compute_and_check_balance(
         match flow {
             ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
             | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. } => {
+            | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV1Mint { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV1TimeoutRefund { asset_id, amount, .. } => {
                 if *amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -411,7 +449,8 @@ fn compute_and_check_balance(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. } => {
+            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV1Withdrawal { asset_id, amount, .. } => {
                 if *amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -1058,7 +1097,9 @@ pub fn verify_tx_independent(
         match flow {
             ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
             | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. } => {
+            | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV1Mint { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV1TimeoutRefund { asset_id, amount, .. } => {
                 if *amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -1068,7 +1109,8 @@ pub fn verify_tx_independent(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. } => {
+            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
+            | ExternalValueFlow::IbcV1Withdrawal { asset_id, amount, .. } => {
                 if *amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }

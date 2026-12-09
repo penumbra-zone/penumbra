@@ -1072,6 +1072,95 @@ pub fn pq_prove_position_withdraw(
     .map_err(err_js)
 }
 
+/// Prove an outbound ICS-20 IBC v1 withdrawal directly from a `penumbra-2` PQ note in browser WASM.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_ibc_withdraw(
+    seed_hex: &str,
+    note_json: &str,
+    witness_hex: &str,
+    channel_id: &str,
+    destination_address: &str,
+    amount: u64,
+    fee: u64,
+    timeout_height: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    if amount == 0 {
+        return Err(err_js("IBC withdrawal amount must be > 0"));
+    }
+    let sk = PqSpendKey::from_seed(hex_decode_32(seed_hex.trim()).map_err(err_js)?);
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let (dto, spend_note) = decode_note_dto(note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
+    if spend_note.amount < total_needed {
+        return Err(err_js(format!(
+            "insufficient note balance for IBC withdrawal: have {}, need {}",
+            spend_note.amount, total_needed
+        )));
+    }
+    let change = spend_note.amount - total_needed;
+    let mut outputs = vec![];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(spend_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+    let mut flows = vec![ExternalValueFlow::IbcV1Withdrawal {
+        channel_id: channel_id.to_string(),
+        denom: dto.denom.clone(),
+        asset_id: spend_note.asset_id,
+        amount,
+        destination_address: destination_address.to_string(),
+        return_address: sk.address(0).to_penumbra2_string(),
+        timeout_height,
+        timeout_timestamp: 0,
+    }];
+    if fee > 0 {
+        flows.push(ExternalValueFlow::Fee {
+            asset_id: spend_note.asset_id,
+            amount: fee,
+        });
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: spend_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows: flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
 /// Standalone zero-trust independent verifier in browser WASM (zero witness / prover access!).
 #[wasm_bindgen]
 pub fn pq_verify_tx_standalone(tx_hex: &str, anchor_hex: &str) -> Result<String, JsValue> {

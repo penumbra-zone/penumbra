@@ -44,6 +44,42 @@ pub struct PqAddress {
     pub spend_tag: [u8; 16],
 }
 
+impl PqAddress {
+    /// Canonical `penumbra2_<64-hex>` wire representation (used in ICS-20 IBC v1/v2 receivers, Zafu, & CLI).
+    pub fn to_penumbra2_string(&self) -> String {
+        let mut raw = [0u8; 32];
+        raw[..16].copy_from_slice(&self.diversifier);
+        raw[16..].copy_from_slice(&self.spend_tag);
+        let mut out = String::with_capacity(10 + 64);
+        out.push_str("penumbra2_");
+        for b in raw {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Parse a `penumbra2_<64-hex>` string into a `PqAddress`.
+    pub fn from_penumbra2_string(s: &str) -> Option<Self> {
+        let hex_part = s.trim().strip_prefix("penumbra2_")?;
+        if hex_part.len() != 64 {
+            return None;
+        }
+        let mut raw = [0u8; 32];
+        for i in 0..32 {
+            raw[i] = u8::from_str_radix(&hex_part[2 * i..2 * i + 2], 16).ok()?;
+        }
+        let mut diversifier = [0u8; 16];
+        let mut spend_tag = [0u8; 16];
+        diversifier.copy_from_slice(&raw[..16]);
+        spend_tag.copy_from_slice(&raw[16..]);
+        Some(Self {
+            diversifier,
+            spend_tag,
+        })
+    }
+}
+
 impl PqSpendKey {
     /// Derive `spend_auth_seed`, nullifier key `nk`, and `spend_tag` from a 32-byte seed.
     pub fn from_seed(seed: [u8; 32]) -> Self {
