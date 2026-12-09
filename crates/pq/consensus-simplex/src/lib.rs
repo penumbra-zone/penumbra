@@ -8,6 +8,7 @@ pub mod p2p;
 pub mod pq_transport;
 pub mod proxy;
 pub mod qmdb;
+pub mod quantum_recovery;
 pub mod registry;
 pub mod simplex;
 pub mod watcher;
@@ -36,6 +37,11 @@ pub use proxy::{
     PendingProxyAnnouncement, ProxyError, SlashReceipt, UnbondingOperatorNft,
 };
 pub use qmdb::{verify_qmdb_inclusion, QmdbError, QmdbInclusionProof, QmdbOp, QmdbStore};
+pub use quantum_recovery::{
+    bip341_tagged_hash, derive_orchard_qr_keys, orchard_prf_expand, prove_quantum_recovery_hvzk,
+    verify_quantum_recovery_hvzk, Bip341PqTapLeaf, Gf32ShamirVault, OrchardQrMetadata,
+    QuantumRecoveryProof, QuantumRecoveryStatement,
+};
 pub use registry::{
     generate_monogram_svg, validate_and_hash_icon, AssetOrigin, AssetTier, OnChainAssetMetadata,
     OnChainRegistry, OnChainRegistrySnapshot, RegistryError, VerifiedIconBlob, MAX_ICON_BYTES,
@@ -650,6 +656,150 @@ mod tests {
                 5
             ),
             Err(RegistryError::InvalidMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn test_quantum_recoverable_zcash_and_bitcoin_67_of_100_vault_reshare_and_qday_recovery() {
+        // Epoch 0: 7 validators with realistic PoS stakes = 100 total (67-of-100 threshold)
+        let epoch0_stakes = vec![
+            (0, 30_000),
+            (1, 22_000),
+            (2, 16_000),
+            (3, 12_000),
+            (4, 10_000),
+            (5, 6_000),
+            (6, 4_000),
+        ];
+        let alloc0 = StakeWeightedAllocation::from_stakes(&epoch0_stakes, 100).unwrap();
+        let val_pq_root = blake3_hash(b"penumbra2-validator-pq-epoch-root", b"epoch-0");
+
+        // 1. Initialize Quantum-Recoverable 67-of-100 vaults for BOTH Zcash Orchard & Bitcoin Taproot!
+        let zec0 = ZcashFrostCommittee::run_quantum_recoverable_dkg(0, alloc0.clone()).unwrap();
+        let btc0 =
+            BitcoinTaprootCommittee::run_quantum_recoverable_dkg(0, alloc0, val_pq_root).unwrap();
+        assert!(zec0.is_quantum_recoverable());
+        assert!(btc0.is_quantum_recoverable());
+        let zec_ak_e0 = zec0.group_key_bytes();
+        let zec_qr_commit_e0 = zec0.qr_metadata.as_ref().unwrap().qr_commitment;
+        let btc_spk_e0 = btc0.taproot_p2tr_script_pubkey_hex();
+        let btc_leaf_e0 = btc0.pq_tapleaf.as_ref().unwrap().tapleaf_merkle_root;
+        assert!(btc0.pq_tapleaf.as_ref().unwrap().verify_leaf_hash());
+        // Verify canonical Orchard ỹ == 0 sign bit on ak!
+        assert_eq!(zec_ak_e0[31] & 0x80, 0);
+
+        // 2. Normal pre-Q-day withdrawals work identically (RedPallas & BIP-341 TapLeaf-tweaked key-path)!
+        let zsig0 = zec0
+            .sign_withdrawal_by_validators(&[0, 1, 2], b"pre-qday-pZEC-withdrawal")
+            .unwrap();
+        assert!(zsig0.verified);
+        let bsig0 = btc0
+            .sign_withdrawal_by_validators(&[0, 1, 2], b"pre-qday-pBTC-taproot-sighash32!")
+            .unwrap();
+        assert!(bsig0.verified);
+
+        // 3. Epoch 1 stake shift (new validator #7 joins with 28% stake; #0 drops to 10%)!
+        //    Dealerless reshare rotates BOTH FROST shares AND GF(2^32) PQ recovery shares WITHOUT reconstructing sk!
+        let epoch1_stakes = vec![
+            (0, 10_000),
+            (1, 18_000),
+            (2, 14_000),
+            (3, 12_000),
+            (4, 10_000),
+            (5, 5_000),
+            (6, 3_000),
+            (7, 28_000),
+        ];
+        let alloc1 = StakeWeightedAllocation::from_stakes(&epoch1_stakes, 100).unwrap();
+        let mut zec1 = zec0
+            .reshare_stake_weighted(1, alloc1.clone(), &[0, 1, 2])
+            .unwrap();
+        let btc1 = btc0
+            .reshare_stake_weighted(1, alloc1, &[0, 1, 2])
+            .unwrap();
+
+        // Exact same L1 addresses & PQ recovery commitments preserved across epoch reshare!
+        assert_eq!(zec1.group_key_bytes(), zec_ak_e0);
+        assert_eq!(zec1.qr_metadata.as_ref().unwrap().qr_commitment, zec_qr_commit_e0);
+        assert_eq!(btc1.taproot_p2tr_script_pubkey_hex(), btc_spk_e0);
+        assert_eq!(btc1.pq_tapleaf.as_ref().unwrap().tapleaf_merkle_root, btc_leaf_e0);
+
+        // 4. Q-DAY RECOVERY: Minority/stale coalition [0, 1, 2] (42% stake in Epoch 1) MUST be rejected!
+        let frozen_orchard_root = blake3_hash(b"zcash-frozen-orchard-root", b"qday-block");
+        let frozen_btc_block = blake3_hash(b"btc-frozen-block", b"qday-block");
+        assert!(matches!(
+            zec1.execute_quantum_recovery_by_validators(
+                &[0, 1, 2],
+                frozen_orchard_root,
+                "penumbra2_pq_vault_v2"
+            ),
+            Err(CustodyError::InsufficientSigners { needed: 67, got: 42 })
+        ));
+        assert!(matches!(
+            btc1.execute_quantum_recovery_by_validators(
+                &[0, 1, 2],
+                frozen_btc_block,
+                "penumbra2_pq_vault_v2"
+            ),
+            Err(CustodyError::InsufficientSigners { needed: 67, got: 42 })
+        ));
+
+        // 5. Q-DAY RECOVERY: New Epoch-1 >=67% coalition [1, 2, 3, 7] (72% stake) recovers sk from
+        //    reshared GF(2^32) shares, proves ak == [orchard_expand(sk)]*G, and emits verified Ligerito QROM-128 proof!
+        let zec_qr_proof = zec1
+            .execute_quantum_recovery_by_validators(
+                &[1, 2, 3, 7],
+                frozen_orchard_root,
+                "penumbra2_pq_orchard_recovery_pool",
+            )
+            .unwrap();
+        assert!(zec_qr_proof.verified);
+        assert!(verify_quantum_recovery_hvzk(&zec_qr_proof).is_ok());
+
+        let btc_qr_proof = btc1
+            .execute_quantum_recovery_by_validators(
+                &[1, 2, 3, 7],
+                frozen_btc_block,
+                "penumbra2_pq_taproot_recovery_pool",
+            )
+            .unwrap();
+        assert!(btc_qr_proof.verified);
+        assert!(verify_quantum_recovery_hvzk(&btc_qr_proof).is_ok());
+
+        // 6. Adversarial checks:
+        // (a) Redirecting destination_pq_addr MUST fail standalone Ligerito QROM-128 verification!
+        let mut redirected = zec_qr_proof.clone();
+        redirected.statement.destination_pq_addr = "penumbra2_attacker_address".into();
+        assert!(verify_quantum_recovery_hvzk(&redirected).is_err());
+
+        // (b) 1-bit flip in Ligerito QROM-128 HVZK proof MUST fail!
+        let mut bad_proof = zec_qr_proof.clone();
+        let mid = bad_proof.ligerito_hvzk_proof.len() / 2;
+        bad_proof.ligerito_hvzk_proof[mid] ^= 1;
+        assert!(verify_quantum_recovery_hvzk(&bad_proof).is_err());
+
+        // (c) Corrupting 1 GF(2^32) recovery share MUST fail closed!
+        let first_v1_share = zec1.allocation.validator_shares[&1][0];
+        zec1.corrupt_qr_share_for_test(first_v1_share);
+        assert!(matches!(
+            zec1.execute_quantum_recovery_by_validators(
+                &[1, 2, 3, 7],
+                frozen_orchard_root,
+                "penumbra2_pq_orchard_recovery_pool"
+            ),
+            Err(CustodyError::QuantumRecoveryFailed(_))
+        ));
+
+        // (d) Legacy non-QR FROST committee MUST fail with NotQuantumRecoverable!
+        let legacy = ZcashFrostCommittee::run_dkg(0, 5, 7).unwrap();
+        assert!(!legacy.is_quantum_recoverable());
+        assert!(matches!(
+            legacy.execute_quantum_recovery_by_validators(
+                &[1, 2, 3, 4, 5],
+                frozen_orchard_root,
+                "penumbra2_pq"
+            ),
+            Err(CustodyError::NotQuantumRecoverable)
         ));
     }
 }

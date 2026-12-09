@@ -324,6 +324,10 @@ struct SecurityBudgetDto {
 struct EscrowInfoResponse {
     zcash_escrow_pk: String,
     bitcoin_p2tr_spk: String,
+    zcash_quantum_recoverable: bool,
+    zcash_qr_commitment: Option<String>,
+    bitcoin_quantum_recoverable: bool,
+    bitcoin_pq_tapleaf_root: Option<String>,
     total_shares: u32,
     threshold: u32,
     epoch: u64,
@@ -332,6 +336,28 @@ struct EscrowInfoResponse {
     rooms: Vec<EscrowRoomDto>,
     deposits: Vec<EscrowDepositReceipt>,
     withdrawals: Vec<EscrowWithdrawReceipt>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EscrowQuantumRecoveryRequest {
+    chain: String,
+    destination_pq_addr: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct EscrowQuantumRecoveryResponse {
+    chain: String,
+    epoch: u64,
+    profile: String,
+    qr_commitment: String,
+    sk_commitment: String,
+    destination_pq_addr: String,
+    recovering_validators: Vec<usize>,
+    recovery_shares_used: usize,
+    proof_bytes: usize,
+    prove_ms: f64,
+    verify_ms: f64,
+    verified: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -901,6 +927,18 @@ fn build_escrow_info(g: &PqBridgeState) -> EscrowInfoResponse {
     EscrowInfoResponse {
         zcash_escrow_pk: hex::encode(g.zcash_frost.group_key_bytes()),
         bitcoin_p2tr_spk: g.bitcoin_frost.taproot_p2tr_script_pubkey_hex(),
+        zcash_quantum_recoverable: g.zcash_frost.is_quantum_recoverable(),
+        zcash_qr_commitment: g
+            .zcash_frost
+            .qr_metadata
+            .as_ref()
+            .map(|m| hex::encode(m.qr_commitment)),
+        bitcoin_quantum_recoverable: g.bitcoin_frost.is_quantum_recoverable(),
+        bitcoin_pq_tapleaf_root: g
+            .bitcoin_frost
+            .pq_tapleaf
+            .as_ref()
+            .map(|l| hex::encode(l.tapleaf_merkle_root)),
         total_shares: g.stake_allocation.total_shares,
         threshold: g.stake_allocation.threshold,
         epoch: g.pool.nullifiers.current_epoch,
@@ -1405,6 +1443,85 @@ async fn handle_escrow_proxy_slash(
     Ok(Json(build_escrow_info(&g)))
 }
 
+async fn handle_escrow_quantum_recovery(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EscrowQuantumRecoveryRequest>,
+) -> std::result::Result<Json<EscrowQuantumRecoveryResponse>, (StatusCode, String)> {
+    let dest = req.destination_pq_addr.trim().to_string();
+    if dest.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "destination_pq_addr must be non-empty".to_string(),
+        ));
+    }
+    let is_btc = req.chain.eq_ignore_ascii_case("bitcoin") || req.chain.eq_ignore_ascii_case("btc");
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let epoch = g.pool.nullifiers.current_epoch;
+    let authorized_validators: Vec<usize> = g
+        .proxy_registry
+        .vaults
+        .keys()
+        .copied()
+        .filter(|&i| {
+            g.proxy_registry
+                .is_authorized(i, EscrowProxyScope::FROST_SIGNER, epoch)
+        })
+        .collect();
+    let frozen_anchor = blake3_hash(
+        if is_btc {
+            b"penumbra2-btc-frozen-qday-block"
+        } else {
+            b"penumbra2-zec-frozen-orchard-root"
+        },
+        &g.height.to_le_bytes(),
+    );
+    let proof = if is_btc {
+        g.bitcoin_frost
+            .execute_quantum_recovery_by_validators(&authorized_validators, frozen_anchor, dest.clone())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        g.zcash_frost
+            .execute_quantum_recovery_by_validators(&authorized_validators, frozen_anchor, dest.clone())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    let verify_ms = penumbra_consensus_simplex::verify_quantum_recovery_hvzk(&proof)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let sym = if is_btc { "pBTC" } else { "pZEC" };
+    push_tape(
+        &mut g,
+        "qr",
+        sym,
+        "PQ",
+        format!(
+            "Q-Day Recovery {} ({} shares · {:.1}KB QROM-128 · {:.1}ms)",
+            sym,
+            proof.statement.recovery_shares_used,
+            proof.proof_bytes as f64 / 1024.0,
+            verify_ms
+        ),
+        None,
+    );
+
+    Ok(Json(EscrowQuantumRecoveryResponse {
+        chain: proof.statement.chain.tag().to_string(),
+        epoch: proof.statement.epoch,
+        profile: format!("{:?}", proof.profile),
+        qr_commitment: hex::encode(proof.statement.qr_commitment),
+        sk_commitment: hex::encode(proof.statement.sk_commitment),
+        destination_pq_addr: proof.statement.destination_pq_addr,
+        recovering_validators: proof.statement.recovering_validators,
+        recovery_shares_used: proof.statement.recovery_shares_used,
+        proof_bytes: proof.proof_bytes,
+        prove_ms: proof.prove_ms,
+        verify_ms,
+        verified: true,
+    }))
+}
+
 async fn handle_launch_tokens(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<Vec<LaunchedToken>>, StatusCode> {
@@ -1883,14 +2000,22 @@ pub async fn run_simplex_node(
         validators,
         frost_threshold = stake_allocation.threshold,
         frost_total_shares = stake_allocation.total_shares,
-        "running stake-weighted 67-of-100 frostito DKG for pZEC Orchard & pBTC Taproot"
+        "running Quantum-Recoverable stake-weighted 67-of-100 DKG (GF(2^32) + Orchard BLAKE2b + BIP-341 TapLeaf)"
     );
+    let mut val_roots_buf = Vec::with_capacity(identities.len() * 16);
+    for id in &identities {
+        val_roots_buf.extend_from_slice(&id.epoch_root);
+    }
+    let validator_pq_root = blake3_hash(b"penumbra2-validator-pq-epoch-root", &val_roots_buf);
     let zcash_frost =
-        ZcashFrostCommittee::run_stake_weighted_dkg(0, stake_allocation.clone())
-            .map_err(|e| anyhow!("zcash frost DKG: {e}"))?;
-    let bitcoin_frost =
-        BitcoinTaprootCommittee::run_stake_weighted_dkg(0, stake_allocation.clone())
-            .map_err(|e| anyhow!("bitcoin frost DKG: {e}"))?;
+        ZcashFrostCommittee::run_quantum_recoverable_dkg(0, stake_allocation.clone())
+            .map_err(|e| anyhow!("zcash QR frost DKG: {e}"))?;
+    let bitcoin_frost = BitcoinTaprootCommittee::run_quantum_recoverable_dkg(
+        0,
+        stake_allocation.clone(),
+        validator_pq_root,
+    )
+    .map_err(|e| anyhow!("bitcoin QR frost DKG: {e}"))?;
 
     let mut pq_pool = PqShieldedPool::new();
     pq_pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
@@ -2452,6 +2577,7 @@ pub async fn run_simplex_node(
         .route("/escrow/room/settle", post(handle_escrow_room_settle))
         .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
         .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
+        .route("/escrow/quantum-recovery", post(handle_escrow_quantum_recovery))
         .route("/launch/tokens", get(handle_launch_tokens))
         .route("/launch/create", post(handle_launch_create))
         .route("/launch/trade", post(handle_launch_trade))

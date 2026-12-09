@@ -16,9 +16,17 @@ use frostito::curve::pallas::SpendAuthPoint as PallasSpendAuth;
 use frostito::curve::{CurvePoint, CurveScalar};
 use frostito::dkg::{Aggregator as DkgAggregator, Dealer as DkgDealer, DkgState};
 use frostito::reshare::{Aggregator as ReshareAggregator, Dealer as ReshareDealer};
+use penumbra_pq_pool::Hash32;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::quantum_recovery::{
+    derive_orchard_qr_keys, prove_quantum_recovery_hvzk, sample_distributed_orchard_sk,
+    split_pallas_ask_feldman, Bip341PqTapLeaf, Gf32ShamirVault, OrchardQrMetadata,
+    QuantumRecoveryProof, QuantumRecoveryStatement,
+};
 
 #[derive(Debug, Error)]
 pub enum CustodyError {
@@ -34,6 +42,10 @@ pub enum CustodyError {
     InvalidSignature,
     #[error("group key changed during reshare!")]
     GroupKeyMismatch,
+    #[error("vault was not initialized with a Quantum Recovery preimage commitment")]
+    NotQuantumRecoverable,
+    #[error("quantum recovery failed: {0}")]
+    QuantumRecoveryFailed(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +246,10 @@ pub struct ZcashFrostCommittee {
     pub allocation: StakeWeightedAllocation,
     pub group_key: PallasP,
     shares: BTreeMap<u32, PallasS>,
+    /// Optional ZIP-32 / Orchard §4.2.3 Quantum Recovery metadata (`ak, nk, rivk, sk_commitment, qr_commitment`).
+    pub qr_metadata: Option<OrchardQrMetadata>,
+    /// Optional stake-weighted `GF(2^32)` Shamir vault holding the 32-byte `sk` recovery preimage.
+    qr_vault: Option<Gf32ShamirVault>,
 }
 
 fn redpallas_challenge(r: &PallasP, pk: &PallasP, msg: &[u8]) -> PallasS {
@@ -359,7 +375,101 @@ impl ZcashFrostCommittee {
             allocation,
             group_key,
             shares,
+            qr_metadata: None,
+            qr_vault: None,
         })
+    }
+
+    /// Run a **Quantum-Recoverable** stake-weighted Zcash Orchard DKG (`67-of-100`):
+    /// - Derives canonical Orchard `(ask, ak, nk, rivk)` from a distributively-generated 32-byte
+    ///   master preimage `sk` via exact Zcash `BLAKE2b-512("Zcash_ExpandSeed", sk || domain)`.
+    /// - Splits `sk` across `1..=total_shares` over `GF(2^32)` (`Gf32ShamirVault`) for Q-day
+    ///   STARK recovery, AND splits `ask` into Feldman-verified Pallas FROST shares for normal
+    ///   RedPallas signing.
+    /// - Both layers reshare dealerlessly across epoch stake shifts while preserving the exact
+    ///   same Zcash Orchard vault address (`ak`) and `qr_commitment` forever!
+    pub fn run_quantum_recoverable_dkg(
+        epoch: u64,
+        allocation: StakeWeightedAllocation,
+    ) -> Result<Self, CustodyError> {
+        let num_dealers = allocation.active_validators().len();
+        if num_dealers == 0 {
+            return Err(CustodyError::InvalidAllocation("no active validators".into()));
+        }
+        let (sk, ask, ak, meta) = sample_distributed_orchard_sk(num_dealers);
+        let qr_vault = Gf32ShamirVault::split_secret(epoch, &sk, &allocation)?;
+        let shares = split_pallas_ask_feldman(&ask, &ak, &allocation)?;
+
+        Ok(Self {
+            epoch,
+            threshold: allocation.threshold,
+            num_validators: allocation.total_shares,
+            allocation,
+            group_key: ak,
+            shares,
+            qr_metadata: Some(meta),
+            qr_vault: Some(qr_vault),
+        })
+    }
+
+    pub fn is_quantum_recoverable(&self) -> bool {
+        self.qr_metadata.is_some() && self.qr_vault.is_some()
+    }
+
+    /// Execute a Q-day **Post-Quantum Recovery** for this Zcash Orchard vault using a `>= threshold`
+    /// stake-weighted validator coalition:
+    /// 1. Reconstructs the 32-byte `sk` preimage from the coalition's `GF(2^32)` Shamir shares.
+    /// 2. Re-derives `(ask, ak, nk, rivk)` via exact Orchard `BLAKE2b("Zcash_ExpandSeed")` and
+    ///    verifies `ak == self.group_key` and `qr_commitment` match!
+    /// 3. Generates & verifies a real **Ligerito `Qrom128` (220-query) HVZK proof** binding `sk`
+    ///    to the frozen Orchard tree anchor & post-quantum destination address.
+    pub fn execute_quantum_recovery_by_validators(
+        &self,
+        validator_ids: &[usize],
+        frozen_orchard_root: Hash32,
+        destination_pq_addr: impl Into<String>,
+    ) -> Result<QuantumRecoveryProof, CustodyError> {
+        let (Some(meta), Some(vault)) = (&self.qr_metadata, &self.qr_vault) else {
+            return Err(CustodyError::NotQuantumRecoverable);
+        };
+        let share_indices = self.allocation.share_indices_for_validators(validator_ids);
+        let sk = vault.reconstruct_from_shares(&share_indices)?;
+
+        let (_, ak_recomputed, recomputed_meta) = derive_orchard_qr_keys(&sk).ok_or_else(|| {
+            CustodyError::QuantumRecoveryFailed("recovered sk yielded invalid Orchard key".into())
+        })?;
+        if ak_recomputed != self.group_key || recomputed_meta.qr_commitment != meta.qr_commitment {
+            return Err(CustodyError::QuantumRecoveryFailed(
+                "recovered sk does not derive this vault's Orchard ak / qr_commitment".into(),
+            ));
+        }
+
+        let mut unique_vals: Vec<usize> = validator_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        unique_vals.sort_unstable();
+        let stmt = QuantumRecoveryStatement {
+            chain: CustodyChain::ZcashOrchard,
+            epoch: self.epoch,
+            group_key_bytes: self.group_key_bytes(),
+            qr_commitment: meta.qr_commitment,
+            sk_commitment: meta.sk_commitment,
+            frozen_l1_anchor: frozen_orchard_root,
+            destination_pq_addr: destination_pq_addr.into(),
+            recovering_validators: unique_vals,
+            recovery_shares_used: self.threshold as usize,
+        };
+        prove_quantum_recovery_hvzk(stmt, &sk)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_qr_share_for_test(&mut self, share_idx: u32) {
+        if let Some(v) = self.qr_vault.as_mut() {
+            v.corrupt_share_for_test(share_idx);
+        }
     }
 
     /// Dealerless key-preserving equal-weight reshare via `frostito::reshare` (e.g. `5-of-7 -> 6-of-11`).
@@ -444,6 +554,13 @@ impl ZcashFrostCommittee {
             return Err(CustodyError::GroupKeyMismatch);
         }
 
+        // If this vault is Quantum-Recoverable, dealerlessly reshare the GF(2^32) recovery shares
+        // alongside the Pallas FROST shares (WITHOUT reconstructing sk!).
+        let new_qr_vault = match &self.qr_vault {
+            Some(v) => Some(v.reshare_dealerless(new_epoch, &new_allocation, dealer_set)?),
+            None => None,
+        };
+
         Ok(Self {
             epoch: new_epoch,
             threshold: new_t,
@@ -451,6 +568,8 @@ impl ZcashFrostCommittee {
             allocation: new_allocation,
             group_key: self.group_key.clone(),
             shares: new_shares,
+            qr_metadata: self.qr_metadata.clone(),
+            qr_vault: new_qr_vault,
         })
     }
 
@@ -564,6 +683,10 @@ pub struct BitcoinTaprootCommittee {
     shares: BTreeMap<u32, SecpS>,
     pub pubkeys: frost_secp256k1_tr::keys::PublicKeyPackage,
     key_packages: BTreeMap<u32, frost_secp256k1_tr::keys::KeyPackage>,
+    /// Optional BIP-341 Tapscript PQ recovery leaf committed inside the Taproot tweak!
+    pub pq_tapleaf: Option<Bip341PqTapLeaf>,
+    /// Optional stake-weighted `GF(2^32)` Shamir vault holding the 32-byte PQ recovery preimage `sk`.
+    qr_vault: Option<Gf32ShamirVault>,
 }
 
 impl BitcoinTaprootCommittee {
@@ -667,7 +790,97 @@ impl BitcoinTaprootCommittee {
             shares,
             pubkeys,
             key_packages,
+            pq_tapleaf: None,
+            qr_vault: None,
         })
+    }
+
+    /// Run a **Quantum-Recoverable** stake-weighted Bitcoin Taproot DKG (`67-of-100`):
+    /// - Runs hardened `frostito` DKG for the internal `secp256k1` group key.
+    /// - Generates a distributed 32-byte PQ recovery preimage `sk` split across `GF(2^32)` shares
+    ///   (`Gf32ShamirVault`) and commits a real **BIP-341 TapLeaf** (`validator_pq_root || sk_commitment`)
+    ///   into the Taproot tweak `tweak(Some(&merkle_root))`!
+    /// - Normal withdrawals stay 100% invisible **key-path** 64-byte Schnorr signatures; Q-day
+    ///   recovery reveals the pre-committed TapLeaf + Ligerito `Qrom128` HVZK proof!
+    pub fn run_quantum_recoverable_dkg(
+        epoch: u64,
+        allocation: StakeWeightedAllocation,
+        validator_pq_root: Hash32,
+    ) -> Result<Self, CustodyError> {
+        let mut comm = Self::run_stake_weighted_dkg(epoch, allocation.clone())?;
+        let contributors = allocation.active_validators().len().max(1);
+        let mut rng = OsRng;
+        let mut sk = [0u8; 32];
+        for _ in 0..contributors {
+            let mut part = [0u8; 32];
+            rng.fill_bytes(&mut part);
+            for i in 0..32 {
+                sk[i] ^= part[i];
+            }
+        }
+        let qr_vault = Gf32ShamirVault::split_secret(epoch, &sk, &allocation)?;
+        let tapleaf = Bip341PqTapLeaf::new(&validator_pq_root, &qr_vault.sk_commitment);
+        comm.pq_tapleaf = Some(tapleaf);
+        comm.qr_vault = Some(qr_vault);
+        Ok(comm)
+    }
+
+    pub fn is_quantum_recoverable(&self) -> bool {
+        self.pq_tapleaf.is_some() && self.qr_vault.is_some()
+    }
+
+    fn taproot_merkle_root(&self) -> Option<&[u8]> {
+        self.pq_tapleaf
+            .as_ref()
+            .map(|l| l.tapleaf_merkle_root.as_slice())
+    }
+
+    /// Execute a Q-day **Post-Quantum Recovery** for this Bitcoin Taproot vault using a `>= threshold`
+    /// stake-weighted validator coalition, verifying the pre-committed BIP-341 TapLeaf & generating
+    /// a **Ligerito `Qrom128` (220-query) HVZK proof** over the `GF(2^32)`-reconstructed `sk`.
+    pub fn execute_quantum_recovery_by_validators(
+        &self,
+        validator_ids: &[usize],
+        frozen_btc_block_hash: Hash32,
+        destination_pq_addr: impl Into<String>,
+    ) -> Result<QuantumRecoveryProof, CustodyError> {
+        let (Some(leaf), Some(vault)) = (&self.pq_tapleaf, &self.qr_vault) else {
+            return Err(CustodyError::NotQuantumRecoverable);
+        };
+        if !leaf.verify_leaf_hash() {
+            return Err(CustodyError::QuantumRecoveryFailed(
+                "BIP-341 PQ TapLeaf hash verification failed".into(),
+            ));
+        }
+        let share_indices = self.allocation.share_indices_for_validators(validator_ids);
+        let sk = vault.reconstruct_from_shares(&share_indices)?;
+        let mut unique_vals: Vec<usize> = validator_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        unique_vals.sort_unstable();
+
+        let tweaked_pk = self
+            .pubkeys
+            .clone()
+            .tweak(self.taproot_merkle_root())
+            .verifying_key()
+            .serialize()
+            .unwrap_or_default();
+        let stmt = QuantumRecoveryStatement {
+            chain: CustodyChain::BitcoinTaproot,
+            epoch: self.epoch,
+            group_key_bytes: tweaked_pk,
+            qr_commitment: leaf.tapleaf_merkle_root,
+            sk_commitment: leaf.sk_commitment,
+            frozen_l1_anchor: frozen_btc_block_hash,
+            destination_pq_addr: destination_pq_addr.into(),
+            recovering_validators: unique_vals,
+            recovery_shares_used: self.threshold as usize,
+        };
+        prove_quantum_recovery_hvzk(stmt, &sk)
     }
 
     /// Dealerless key-preserving **stake-weighted epoch reshare** for Bitcoin Taproot (`pBTC`):
@@ -734,6 +947,10 @@ impl BitcoinTaprootCommittee {
         }
 
         let (pubkeys, key_packages) = Self::build_zf_packages(new_t, &self.group_key, &new_shares)?;
+        let new_qr_vault = match &self.qr_vault {
+            Some(v) => Some(v.reshare_dealerless(new_epoch, &new_allocation, dealer_set)?),
+            None => None,
+        };
         Ok(Self {
             epoch: new_epoch,
             threshold: new_t,
@@ -743,6 +960,8 @@ impl BitcoinTaprootCommittee {
             shares: new_shares,
             pubkeys,
             key_packages,
+            pq_tapleaf: self.pq_tapleaf.clone(),
+            qr_vault: new_qr_vault,
         })
     }
 
@@ -761,7 +980,7 @@ impl BitcoinTaprootCommittee {
         let tweaked_pk = self
             .pubkeys
             .clone()
-            .tweak(None::<&[u8]>)
+            .tweak(self.taproot_merkle_root())
             .verifying_key()
             .serialize()
             .unwrap_or_default();
@@ -822,6 +1041,7 @@ impl BitcoinTaprootCommittee {
             commitments.insert(id, c);
         }
 
+        let merkle_root = self.taproot_merkle_root();
         let signing_package = tr::SigningPackage::new(commitments, sighash);
         let mut sig_shares = BTreeMap::new();
         for &idx in active {
@@ -829,14 +1049,15 @@ impl BitcoinTaprootCommittee {
                 CustodyError::InvalidAllocation(format!("missing Bitcoin key package {idx}"))
             })?;
             let id = *kp.identifier();
-            let share = tr::round2::sign_with_tweak(&signing_package, &nonces[&id], kp, None)
+            let share = tr::round2::sign_with_tweak(&signing_package, &nonces[&id], kp, merkle_root)
                 .map_err(|e| CustodyError::ZfFrost(format!("{e:?}")))?;
             sig_shares.insert(id, share);
         }
 
-        let group_sig = tr::aggregate_with_tweak(&signing_package, &sig_shares, &self.pubkeys, None)
-            .map_err(|e| CustodyError::ZfFrost(format!("{e:?}")))?;
-        let tweaked_pubkeys = self.pubkeys.clone().tweak(None::<&[u8]>);
+        let group_sig =
+            tr::aggregate_with_tweak(&signing_package, &sig_shares, &self.pubkeys, merkle_root)
+                .map_err(|e| CustodyError::ZfFrost(format!("{e:?}")))?;
+        let tweaked_pubkeys = self.pubkeys.clone().tweak(merkle_root);
         tweaked_pubkeys
             .verifying_key()
             .verify(sighash, &group_sig)
