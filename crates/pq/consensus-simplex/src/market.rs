@@ -209,6 +209,7 @@ pub struct BuyListingReceipt {
     pub review_token: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredListing {
     public: EncryptedListing,
     ciphertext: Vec<u8>,
@@ -217,6 +218,7 @@ struct StoredListing {
     validator_shards: Vec<ZodaVssShard>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptedMarketplace {
     zoda_cfg: ZodaConfig,
     next_listing_seq: u64,
@@ -241,6 +243,10 @@ impl EncryptedMarketplace {
             order_review_hashes: BTreeMap::new(),
             spent_review_nullifiers: HashSet::new(),
         }
+    }
+
+    pub fn vss_config(&self) -> ZodaConfig {
+        self.zoda_cfg
     }
 
     fn vendor_id_for_handle(handle: &str) -> String {
@@ -633,7 +639,8 @@ mod tests {
 
     #[test]
     fn test_vendor_nft_um_auto_swap_bond_fee_burn_and_nullifier_reviews() {
-        let mut mkt = EncryptedMarketplace::new(ZodaConfig::validators_7());
+        // Stake-weighted 67-of-100 ZODA-VSS (matches BFT security: >= 67% staked UM required!)
+        let mut mkt = EncryptedMarketplace::new(ZodaConfig { k: 67, n: 100 });
         let secret = "LICENSE-KEY: PENUMBRA-PRO-2026-9F8A-44C1";
 
         // Seller posts bond in USDC (100 USDC) -> auto-swapped to 200 UM behind VendorNFT!

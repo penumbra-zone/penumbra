@@ -2,6 +2,7 @@
 
 pub mod circuit;
 pub mod keys;
+pub mod memo;
 pub mod pool;
 pub mod tree;
 pub mod tx;
@@ -12,6 +13,9 @@ pub use circuit::{PqR1csBuilder, R1csZeroCheckProof};
 pub use keys::{
     asset_id_from_denom, blake3_hash, derive_canonical_nullifier, derive_epoch_nullifier, AssetId,
     Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqAddress, PqNote, PqSpendKey,
+};
+pub use memo::{
+    DaMemoTier, MemoError, PqEncryptedMemo, MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD,
 };
 pub use pool::{PendingFrostWithdrawal, PendingIbcV2Packet, PqShieldedPool};
 pub use tree::{

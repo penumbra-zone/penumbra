@@ -616,6 +616,7 @@ struct PqBridgeState {
     migration_receipts: Vec<PoolMigrateReceiptDto>,
     migration_seq: u64,
     launchpad: TokenLaunchpad,
+    market_state_path: PathBuf,
     marketplace: EncryptedMarketplace,
     registry: OnChainRegistry,
     chain_tape: Vec<ChainTapeEvent>,
@@ -2791,12 +2792,13 @@ async fn handle_market_listings(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let vcfg = g.marketplace.vss_config();
     Ok(Json(MarketListResponse {
         listings: g.marketplace.list_public(),
         orders: g.marketplace.list_orders(),
         vendors: g.marketplace.list_vendors(),
-        zoda_vss_k: g.zoda_cfg.k,
-        zoda_vss_n: g.zoda_cfg.n,
+        zoda_vss_k: vcfg.k,
+        zoda_vss_n: vcfg.n,
     }))
 }
 
@@ -2808,6 +2810,15 @@ async fn handle_market_vendors(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     Ok(Json(g.marketplace.list_vendors()))
+}
+
+fn persist_marketplace(g: &PqBridgeState) {
+    if let Ok(bytes) = postcard::to_allocvec(&g.marketplace) {
+        let tmp = g.market_state_path.with_extension("postcard.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &g.market_state_path);
+        }
+    }
 }
 
 async fn handle_market_review(
@@ -2828,6 +2839,7 @@ async fn handle_market_review(
             now_unix_ms(),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
     Ok(Json(vp))
 }
 
@@ -2843,13 +2855,14 @@ async fn handle_market_create(
         .marketplace
         .create_listing(req, now_unix_ms())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
     push_tape(
         &mut g,
         "market",
         &listing.nft_asset_id,
         &listing.quote_asset,
         format!(
-            "Listed '{}' ({:.2} {} · ZODA-VSS {}/{})",
+            "Listed '{}' ({:.2} {} · {}/{} shares)",
             listing.title,
             listing.price_micro as f64 / 1_000_000.0,
             listing.quote_asset,
@@ -2877,14 +2890,15 @@ async fn handle_market_buy(
             now_unix_ms(),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let total_n = g.zoda_cfg.n;
+    persist_marketplace(&g);
+    let total_n = g.marketplace.vss_config().n;
     push_tape(
         &mut g,
         "market",
         &receipt.order.nft_asset_id,
         &receipt.order.quote_asset,
         format!(
-            "Escrow funded {} · {}/{} VSS shards released -> '{}'",
+            "Escrow funded {} · {}/{} shares released -> '{}'",
             receipt.order.order_id,
             receipt.order.vss_shards_released,
             total_n,
@@ -2907,12 +2921,13 @@ async fn handle_market_confirm(
         .marketplace
         .confirm_delivery(&req.order_id, now_unix_ms())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
     push_tape(
         &mut g,
         "market",
         &order.nft_asset_id,
         &order.quote_asset,
-        format!("2-of-3 escrow released {} -> {}", order.order_id, order.seller_label),
+        format!("Escrow released {} -> {}", order.order_id, order.seller_label),
         None,
     );
     Ok(Json(order))
@@ -2934,6 +2949,7 @@ async fn handle_market_dispute(
             now_unix_ms(),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
     push_tape(
         &mut g,
         "market",
@@ -3353,53 +3369,74 @@ pub async fn run_simplex_node(
     let evm_qmdb = penumbra_consensus_simplex::QmdbStore::open(&evm_qmdb_dir)
         .map_err(|e| anyhow!("open evm qmdb: {e}"))?;
 
-    // Seed 3 clean encrypted digital-goods listings (bonds auto-swapped into UM behind VendorNFTs!)
-    let mut marketplace = EncryptedMarketplace::new(zoda_cfg);
-    let _ = marketplace.create_listing(
-        CreateListingParams {
-            title: "GPU Prover Cluster · 30-Day API Pass".to_string(),
-            description: "Dedicated high-speed proving endpoint and API credentials delivered instantly upon purchase.".to_string(),
-            category: "Software / Keys".to_string(),
-            seller_label: "rotko-compute".to_string(),
-            price_micro: 45_000_000,
-            quote_asset: "USDC".to_string(),
-            seller_bond_micro: 100_000_000,
-            bond_asset: Some("USDC".to_string()),
-            quantity_total: 25,
-            secret_payload: "ENDPOINT=https://prover.rotko.net/v2 | API_KEY=pk_live_ligerito_9f8a44c1d2e7 | QUOTA=50000_proofs".to_string(),
-        },
-        boot_ms.saturating_sub(15 * 60_000),
-    );
-    let _ = marketplace.create_listing(
-        CreateListingParams {
-            title: "ZK Poker Sunday High-Roller Table Invite".to_string(),
-            description: "Private seat voucher and room invite for the Sunday high-roller tournament.".to_string(),
-            category: "Access / Tickets".to_string(),
-            seller_label: "zk-poker-guild".to_string(),
-            price_micro: 1_500_000,
-            quote_asset: "opZEC".to_string(),
-            seller_bond_micro: 5_000_000,
-            bond_asset: Some("opZEC".to_string()),
-            quantity_total: 12,
-            secret_payload: "ROOM=zkpoker-sunday-042 | SEAT_TICKET=ZKP-9921-ALPHA | RELAY=wss://relay.zafu.pro/room/zkp042".to_string(),
-        },
-        boot_ms.saturating_sub(10 * 60_000),
-    );
-    let _ = marketplace.create_listing(
-        CreateListingParams {
-            title: "DEX Market-Making & Liquidity Dataset".to_string(),
-            description: "Quantitative research report and historical batch-auction spread models.".to_string(),
-            category: "Research / Data".to_string(),
-            seller_label: "shielded-quant".to_string(),
-            price_micro: 120_000_000,
-            quote_asset: "UM".to_string(),
-            seller_bond_micro: 250_000_000,
-            bond_asset: Some("UM".to_string()),
-            quantity_total: 50,
-            secret_payload: "REPORT_URI=ipfs://bafybeigpenumbra2quant2026 | DECRYPT_PASS=pq-simplex-alpha-7741 | CHECKSUM=sha256:8c3f...91a".to_string(),
-        },
-        boot_ms.saturating_sub(5 * 60_000),
-    );
+    // Restore or seed stake-weighted 67-of-100 ZODA-VSS Encrypted Marketplace!
+    let market_state_path = data_dir.join("marketplace_state.postcard");
+    let market_vss_cfg = ZodaConfig {
+        k: stake_allocation.threshold as usize,
+        n: stake_allocation.total_shares as usize,
+    };
+    let marketplace = match std::fs::read(&market_state_path)
+        .ok()
+        .and_then(|bytes| postcard::from_bytes::<EncryptedMarketplace>(&bytes).ok())
+    {
+        Some(restored) => {
+            tracing::info!(
+                path = %market_state_path.display(),
+                listings = restored.list_public().len(),
+                "restored persisted stake-weighted 67-of-100 marketplace state from disk"
+            );
+            restored
+        }
+        None => {
+            let mut m = EncryptedMarketplace::new(market_vss_cfg);
+            let _ = m.create_listing(
+                CreateListingParams {
+                    title: "GPU Prover Cluster · 30-Day API Pass".to_string(),
+                    description: "Dedicated high-speed proving endpoint and API credentials delivered instantly upon purchase.".to_string(),
+                    category: "Software / Keys".to_string(),
+                    seller_label: "rotko-compute".to_string(),
+                    price_micro: 45_000_000,
+                    quote_asset: "USDC".to_string(),
+                    seller_bond_micro: 100_000_000,
+                    bond_asset: Some("USDC".to_string()),
+                    quantity_total: 25,
+                    secret_payload: "DEMO-API-KEY=pk_demo_9f8a44c1d2e7 | QUOTA=50000_proofs (sample encrypted payload)".to_string(),
+                },
+                boot_ms.saturating_sub(15 * 60_000),
+            );
+            let _ = m.create_listing(
+                CreateListingParams {
+                    title: "ZK Poker Sunday High-Roller Table Invite".to_string(),
+                    description: "Private seat voucher and room invite for the Sunday high-roller tournament.".to_string(),
+                    category: "Access / Tickets".to_string(),
+                    seller_label: "zk-poker-guild".to_string(),
+                    price_micro: 1_500_000,
+                    quote_asset: "opZEC".to_string(),
+                    seller_bond_micro: 5_000_000,
+                    bond_asset: Some("opZEC".to_string()),
+                    quantity_total: 12,
+                    secret_payload: "ROOM=zkpoker-sunday-042 | SEAT_TICKET=ZKP-9921-ALPHA | RELAY=wss://relay.zafu.pro/room/zkp042".to_string(),
+                },
+                boot_ms.saturating_sub(10 * 60_000),
+            );
+            let _ = m.create_listing(
+                CreateListingParams {
+                    title: "DEX Market-Making & Liquidity Dataset".to_string(),
+                    description: "Quantitative research report and historical batch-auction spread models.".to_string(),
+                    category: "Research / Data".to_string(),
+                    seller_label: "shielded-quant".to_string(),
+                    price_micro: 120_000_000,
+                    quote_asset: "UM".to_string(),
+                    seller_bond_micro: 250_000_000,
+                    bond_asset: Some("UM".to_string()),
+                    quantity_total: 50,
+                    secret_payload: "REPORT_URI=ipfs://bafybeigpenumbra2quant2026 | DECRYPT_PASS=alpha-7741 | CHECKSUM=sha256:8c3f91a".to_string(),
+                },
+                boot_ms.saturating_sub(5 * 60_000),
+            );
+            m
+        }
+    };
 
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
@@ -3424,6 +3461,7 @@ pub async fn run_simplex_node(
         migration_receipts: Vec::new(),
         migration_seq: 0,
         launchpad,
+        market_state_path,
         marketplace,
         registry,
         chain_tape: initial_tape,
