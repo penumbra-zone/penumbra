@@ -108,6 +108,27 @@ pub fn pq_init_wallet(seed_hex: &str) -> Result<String, JsValue> {
     .map_err(err_js)
 }
 
+/// Deterministically derive a `penumbra-2` PQ wallet from a Zafu vault mnemonic / seed phrase.
+#[wasm_bindgen]
+pub fn pq_derive_wallet(secret_material: &str, account_index: u32) -> Result<String, JsValue> {
+    let clean = secret_material.trim();
+    if clean.is_empty() {
+        return Err(err_js("secret material must not be empty"));
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"penumbra-2:zafu-pq-seed:v1");
+    h.update(&account_index.to_le_bytes());
+    h.update(clean.as_bytes());
+    let seed: [u8; 32] = *h.finalize().as_bytes();
+    let sk = PqSpendKey::from_seed(seed);
+    let addr = encode_address(&sk.address(0));
+    serde_json::to_string(&serde_json::json!({
+        "seed_hex": hex::encode(seed),
+        "address": addr,
+    }))
+    .map_err(err_js)
+}
+
 /// Prove a `penumbra-1 -> penumbra-2` turnstile migration in browser WASM.
 #[wasm_bindgen]
 pub fn pq_prove_migrate(
@@ -275,6 +296,8 @@ pub fn pq_prove_send(
         .map_err(err_js)?;
     let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
     let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let out_dto = encode_note_dto(&dto.denom, &out_to, 0)?;
+    let is_self = recipient == sk.address(0);
     let change_dto = match change_note {
         Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
         None => None,
@@ -286,6 +309,119 @@ pub fn pq_prove_send(
         "wots_bytes": metrics.wots_bytes,
         "proof_bytes": metrics.proof_bytes,
         "profile": profile,
+        "is_self": is_self,
+        "out_note": out_dto,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove opening 1..=64 concentrated DEX LP positions in ONE ~20ms Ligerito HVZK proof in WASM.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_lp_ladder(
+    seed_hex: &str,
+    note_json: &str,
+    witness_hex: &str,
+    quote_asset: &str,
+    amount: u64,
+    levels: u32,
+    start_price_bps: u64,
+    step_bps: u64,
+    fee_bps: u32,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    if levels == 0 || levels > 64 {
+        return Err(err_js("levels must be in 1..=64"));
+    }
+    if amount == 0 {
+        return Err(err_js("ladder amount must be > 0"));
+    }
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, spend_note) = decode_note_dto(note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+
+    let per_level = amount / (levels as u64);
+    if per_level == 0 {
+        return Err(err_js("amount must be >= levels"));
+    }
+    let deployed = per_level * (levels as u64);
+    let total_needed = deployed
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
+    if spend_note.amount < total_needed {
+        return Err(err_js(format!(
+            "insufficient note balance for lp-ladder: have {}, need {}",
+            spend_note.amount, total_needed
+        )));
+    }
+    let change = spend_note.amount - total_needed;
+    let mut outputs = vec![];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(spend_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let quote_id = asset_id_from_denom(quote_asset);
+    let mut external_flows = Vec::with_capacity(levels as usize + 1);
+    for i in 0..levels {
+        let p = start_price_bps.saturating_add((i as u64).saturating_mul(step_bps));
+        external_flows.push(ExternalValueFlow::DexPositionOpen {
+            asset_1: spend_note.asset_id,
+            asset_2: quote_id,
+            r1: per_level,
+            r2: 0,
+            p,
+            q: 10_000,
+            fee_bps,
+            nonce: random_32(),
+        });
+    }
+    if fee > 0 {
+        external_flows.push(ExternalValueFlow::Fee {
+            asset_id: spend_note.asset_id,
+            amount: fee,
+        });
+    }
+
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: spend_note.clone(),
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "levels": levels,
+        "deployed": deployed,
         "change_note": change_dto,
     }))
     .map_err(err_js)

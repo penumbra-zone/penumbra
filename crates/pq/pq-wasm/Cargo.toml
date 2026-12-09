@@ -9,6 +9,7 @@ description = "Browser WASM client prover & zero-trust verifier for penumbra-2 (
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+blake3 = "1.5"
 getrandom = { version = "0.2", features = ["js"] }
 hex = { workspace = true }
 js-sys = "0.3"
