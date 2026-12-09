@@ -600,6 +600,13 @@ struct LaunchAttachLegalRequest {
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct LaunchTreasuryAllocateRequest {
+    token_id: String,
+    asset_symbol: String,
+    quote_amount: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct LaunchTradeRequest {
     token_id: String,
     trader: Option<String>,
@@ -2526,10 +2533,11 @@ async fn handle_migrate_pool(
 async fn handle_launch_tokens(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<Vec<LaunchedToken>>, StatusCode> {
-    let g = st
+    let mut g = st
         .bridge
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    g.launchpad.refresh_all_navs();
     let mut list: Vec<LaunchedToken> = g.launchpad.tokens.values().cloned().collect();
     list.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
     Ok(Json(list))
@@ -3018,6 +3026,36 @@ async fn handle_launch_attach_legal(
             Some(tok.token_id.clone()),
         );
     }
+    Ok(Json(tok))
+}
+
+async fn handle_launch_treasury_allocate(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchTreasuryAllocateRequest>,
+) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let tok = g
+        .launchpad
+        .allocate_treasury_asset(&req.token_id, &req.asset_symbol, req.quote_amount)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "treasury",
+        &tok.symbol,
+        &tok.quote_asset,
+        format!(
+            "Co-owned treasury acquired {:.2} {} of {} (NAV {:.2} {})",
+            req.quote_amount as f64 / 1_000_000.0,
+            tok.quote_asset,
+            req.asset_symbol.to_uppercase(),
+            tok.total_nav_quote_micro as f64 / 1_000_000.0,
+            tok.quote_asset
+        ),
+        Some(tok.token_id.clone()),
+    );
     Ok(Json(tok))
 }
 
@@ -4207,6 +4245,10 @@ pub async fn run_simplex_node(
                 quote_amount: 25_000_000,
             },
         );
+        // Allocate portion of $VOC permanent treasury into co-owned hard assets (Bitcoin, Gold, S&P 500)
+        let _ = launchpad.allocate_treasury_asset(&voc.token_id, "pBTC", 40_000_000);
+        let _ = launchpad.allocate_treasury_asset(&voc.token_id, "tGOLD", 25_000_000);
+        let _ = launchpad.allocate_treasury_asset(&voc.token_id, "tSPY", 20_000_000);
         // Pre-attach a Delaware DAO LLC statutory wrapper onto flagship $VOC so users see a wrapped Syndicate
         let _ = launchpad.attest_legal_entity(
             &voc.token_id,
@@ -4216,6 +4258,64 @@ pub async fn run_simplex_node(
             "wilmington-dao-agents".to_string(),
             None,
             1,
+        );
+    }
+
+    // Co-Ownership Hard Asset & Equity Syndicate ($HARD): pools capital to co-own Bitcoin, NVDA, S&P 500 & Gold
+    if let Ok(hard) = launchpad.launch_token(
+        TokenLaunchParams {
+            name: "Hard Asset & Equity Syndicate".to_string(),
+            symbol: "HARD".to_string(),
+            quote_asset: "USDC".to_string(),
+            total_supply: 1_000_000,
+            start_price_micro: 1_000,
+            end_price_micro: 5_000,
+            curve: CurveType::Exponential,
+            num_positions: 24,
+            fee_bps: 40,
+            charter_mode: CharterMode::PermanentCapital,
+            subscription_target_quote: Some(400_000_000), // 400 USDC target
+            permanent_treasury_bps: Some(8_000),          // 80% permanent asset treasury, 20% secondary LP
+        },
+        boot_ms.saturating_sub(23 * 60_000),
+    ) {
+        let _ = registry.register_token_factory_asset(
+            &hard.token_id,
+            &hard.asset_id,
+            &hard.symbol,
+            &hard.name,
+            "Co-owned permanent-capital portfolio holding Bitcoin, tokenized NVIDIA, S&P 500, and Gold.",
+            None,
+            None,
+            1,
+        );
+        let _ = launchpad.subscribe_voc_ipo(&hard.token_id, "zurich_desk".to_string(), 180_000_000, 1);
+        let _ = launchpad.subscribe_voc_ipo(&hard.token_id, "singapore_coop".to_string(), 140_000_000, 2);
+        let _ = launchpad.allocate_treasury_asset(&hard.token_id, "pBTC", 100_000_000);
+        let _ = launchpad.allocate_treasury_asset(&hard.token_id, "tNVDA", 65_000_000);
+        let _ = launchpad.allocate_treasury_asset(&hard.token_id, "tSPY", 45_000_000);
+        let _ = launchpad.allocate_treasury_asset(&hard.token_id, "tGOLD", 25_000_000);
+        seed_candles(
+            &mut launchpad,
+            &hard.token_id,
+            &[
+                (true, 16_000_000),
+                (true, 22_000_000),
+                (false, 6_000),
+                (true, 28_000_000),
+                (true, 34_000_000),
+                (false, 8_000),
+                (true, 39_000_000),
+            ],
+        );
+        let _ = launchpad.create_proposal(
+            &hard.token_id,
+            "Acquire +15 USDC of Tokenized Apple (tAAPL)".to_string(),
+            "Diversify co-owned treasury portfolio into tokenized Apple equity from cash reserve.".to_string(),
+            GovernanceAction::AllocateTreasuryAsset {
+                asset_symbol: "tAAPL".to_string(),
+                quote_amount: 15_000_000,
+            },
         );
     }
 
@@ -4249,6 +4349,8 @@ pub async fn run_simplex_node(
         );
         let _ = launchpad.subscribe_voc_ipo(&comp.token_id, "helsinki_datacenter".to_string(), 65_000_000, 2);
         let _ = launchpad.subscribe_voc_ipo(&comp.token_id, "bangkok_operators".to_string(), 45_000_000, 3);
+        let _ = launchpad.allocate_treasury_asset(&comp.token_id, "tNVDA", 35_000_000);
+        let _ = launchpad.allocate_treasury_asset(&comp.token_id, "pBTC", 20_000_000);
         seed_candles(
             &mut launchpad,
             &comp.token_id,
@@ -5396,6 +5498,7 @@ pub async fn run_simplex_node(
         .route("/launch/derivative/open", post(handle_launch_derivative_open))
         .route("/launch/derivative/settle", post(handle_launch_derivative_settle))
         .route("/launch/legal", post(handle_launch_attach_legal))
+        .route("/launch/treasury/allocate", post(handle_launch_treasury_allocate))
         .route("/perps/markets", get(handle_perps_markets))
         .route("/perps/open", post(handle_perps_open))
         .route("/perps/margin", post(handle_perps_margin))

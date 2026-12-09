@@ -69,6 +69,38 @@ pub struct DividendDeclaration {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TreasuryHolding {
+    pub symbol: String,
+    pub name: String,
+    /// Asset class: `"Crypto"`, `"Tokenized Equity"`, `"Commodity"`, or `"Fixed Income"`.
+    pub asset_class: String,
+    /// Quantity held scaled by 1e6 (`1_000_000 == 1.000000` units).
+    pub quantity_micro: u64,
+    /// Total cost basis spent from treasury in micro-quote (`1e6`).
+    pub cost_basis_quote_micro: u64,
+    /// Current mark price per 1.0 unit in micro-quote (`1e6`).
+    pub mark_price_quote_micro: u64,
+    /// Current market value in micro-quote (`quantity_micro * mark_price / 1e6`).
+    pub value_quote_micro: u64,
+}
+
+/// Catalog of real-world & crypto assets a Syndicate treasury can co-own (mark prices in micro-USDC).
+pub fn treasury_asset_spec(symbol: &str) -> Option<(&'static str, &'static str, &'static str, u64)> {
+    match symbol.trim().to_uppercase().as_str() {
+        "PBTC" | "BTC" => Some(("pBTC", "Bitcoin", "Crypto", 80_000_000_000)),
+        "OPZEC" | "ZEC" => Some(("opZEC", "Zcash", "Crypto", 40_000_000)),
+        "UM" => Some(("UM", "Penumbra", "Crypto", 500_000)),
+        "TSPY" | "SPY" => Some(("tSPY", "S&P 500 ETF (Tokenized)", "Tokenized Equity", 585_000_000)),
+        "TNVDA" | "NVDA" => Some(("tNVDA", "NVIDIA Corp. (Tokenized)", "Tokenized Equity", 138_000_000)),
+        "TAAPL" | "AAPL" => Some(("tAAPL", "Apple Inc. (Tokenized)", "Tokenized Equity", 232_000_000)),
+        "TTSLA" | "TSLA" => Some(("tTSLA", "Tesla Inc. (Tokenized)", "Tokenized Equity", 345_000_000)),
+        "TGOLD" | "GOLD" => Some(("tGOLD", "Physical Gold oz (Tokenized)", "Commodity", 2_680_000_000)),
+        "TTBILL" | "TBILL" => Some(("tTBILL", "US Treasury 3M Bill (Tokenized)", "Fixed Income", 100_000_000)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LegalEntityAttestation {
     pub jurisdiction: String,
     pub entity_name: String,
@@ -207,6 +239,12 @@ pub enum GovernanceAction {
         file_number: String,
         registered_agent: String,
     },
+    /// Co-ownership allocation: convert cash from the Syndicate's programmatic treasury into
+    /// Bitcoin, tokenized equities (tSPY/tNVDA/tAAPL/tTSLA), gold (tGOLD), or T-Bills (tTBILL).
+    AllocateTreasuryAsset {
+        asset_symbol: String,
+        quote_amount: u64,
+    },
 }
 
 /// Shielded token governance proposal over a coin's keyless treasury.
@@ -315,6 +353,15 @@ pub struct LaunchedToken {
     /// (e.g., Delaware DAO LLC under § 18-1101, Wyoming DUNA, Marshall Islands DAO LLC).
     #[serde(default)]
     pub legal_entity: Option<LegalEntityAttestation>,
+    /// Co-owned multi-asset holdings inside this Syndicate's programmatic treasury (pBTC, tNVDA, tSPY, tGOLD, etc.).
+    #[serde(default)]
+    pub treasury_holdings: Vec<TreasuryHolding>,
+    /// Total Net Asset Value (cash `treasury_quote_balance` + sum of `treasury_holdings` market values) in micro-quote.
+    #[serde(default)]
+    pub total_nav_quote_micro: u64,
+    /// Net Asset Value per circulating share in micro-quote (`total_nav_quote_micro / circulating_supply`).
+    #[serde(default)]
+    pub nav_per_share_micro: u64,
 }
 
 /// Parameters to fair-launch a new sniper-proof bonding-curve token.
@@ -499,6 +546,9 @@ impl TokenLaunchpad {
             derivatives: Vec::new(),
             storefront_revenue_quote: 0,
             legal_entity: None,
+            treasury_holdings: Vec::new(),
+            total_nav_quote_micro: 0,
+            nav_per_share_micro: 0,
         };
         self.tokens.insert(token_id, token.clone());
         Ok(token)
@@ -1028,6 +1078,59 @@ impl TokenLaunchpad {
                     "Attached legal wrapper: {entity_name} ({jurisdiction}, File #{file_number}, Agent: {registered_agent})"
                 )
             }
+            GovernanceAction::AllocateTreasuryAsset {
+                asset_symbol,
+                quote_amount,
+            } => {
+                let Some((canon_sym, asset_name, asset_class, mark_price)) =
+                    treasury_asset_spec(&asset_symbol)
+                else {
+                    return Err(LaunchpadError::InvalidParams(format!(
+                        "unsupported treasury asset '{asset_symbol}'"
+                    )));
+                };
+                if token.treasury_quote_balance < quote_amount {
+                    return Err(LaunchpadError::InsufficientTreasury {
+                        needed: quote_amount,
+                        have: token.treasury_quote_balance,
+                    });
+                }
+                token.treasury_quote_balance -= quote_amount;
+                let qty_micro = ((quote_amount as u128).saturating_mul(1_000_000)
+                    / (mark_price.max(1) as u128))
+                    .max(1) as u64;
+                if let Some(existing) = token
+                    .treasury_holdings
+                    .iter_mut()
+                    .find(|h| h.symbol == canon_sym)
+                {
+                    existing.quantity_micro = existing.quantity_micro.saturating_add(qty_micro);
+                    existing.cost_basis_quote_micro =
+                        existing.cost_basis_quote_micro.saturating_add(quote_amount);
+                    existing.mark_price_quote_micro = mark_price;
+                    existing.value_quote_micro = ((existing.quantity_micro as u128)
+                        .saturating_mul(mark_price as u128)
+                        / 1_000_000) as u64;
+                } else {
+                    token.treasury_holdings.push(TreasuryHolding {
+                        symbol: canon_sym.to_string(),
+                        name: asset_name.to_string(),
+                        asset_class: asset_class.to_string(),
+                        quantity_micro: qty_micro,
+                        cost_basis_quote_micro: quote_amount,
+                        mark_price_quote_micro: mark_price,
+                        value_quote_micro: quote_amount,
+                    });
+                }
+                Self::recompute_nav(token);
+                format!(
+                    "Acquired {:.6} {} ({asset_name}) for {:.2} {} inside permanent treasury",
+                    qty_micro as f64 / 1_000_000.0,
+                    canon_sym,
+                    quote_amount as f64 / 1_000_000.0,
+                    token.quote_asset
+                )
+            }
         };
 
         let prop = &mut token.proposals[idx];
@@ -1320,6 +1423,87 @@ impl TokenLaunchpad {
             attested_height: height,
             formation_order_id,
         });
+        Self::recompute_nav(token);
+        Ok(token.clone())
+    }
+
+    pub fn recompute_nav(token: &mut LaunchedToken) {
+        let holdings_val: u64 = token
+            .treasury_holdings
+            .iter()
+            .map(|h| h.value_quote_micro)
+            .fold(0u64, |acc, v| acc.saturating_add(v));
+        token.total_nav_quote_micro = token.treasury_quote_balance.saturating_add(holdings_val);
+        token.nav_per_share_micro = if token.circulating_supply > 0 {
+            token.total_nav_quote_micro / token.circulating_supply
+        } else {
+            0
+        };
+    }
+
+    /// Recompute NAV across all tokens (call before serving snapshots).
+    pub fn refresh_all_navs(&mut self) {
+        for tok in self.tokens.values_mut() {
+            Self::recompute_nav(tok);
+        }
+    }
+
+    /// Directly allocate cash from a Syndicate's programmatic treasury into a co-owned hard asset
+    /// or tokenized equity (`pBTC`, `tSPY`, `tNVDA`, `tAAPL`, `tTSLA`, `tGOLD`, `tTBILL`, `opZEC`, `UM`).
+    pub fn allocate_treasury_asset(
+        &mut self,
+        token_id: &str,
+        asset_symbol: &str,
+        quote_amount: u64,
+    ) -> Result<LaunchedToken, LaunchpadError> {
+        if quote_amount == 0 {
+            return Err(LaunchpadError::InvalidParams("quote_amount must be > 0".into()));
+        }
+        let Some((canon_sym, asset_name, asset_class, mark_price)) =
+            treasury_asset_spec(asset_symbol)
+        else {
+            return Err(LaunchpadError::InvalidParams(format!(
+                "unsupported treasury asset '{asset_symbol}' (supported: pBTC, opZEC, UM, tSPY, tNVDA, tAAPL, tTSLA, tGOLD, tTBILL)"
+            )));
+        };
+        let token = self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        if token.treasury_quote_balance < quote_amount {
+            return Err(LaunchpadError::InsufficientTreasury {
+                needed: quote_amount,
+                have: token.treasury_quote_balance,
+            });
+        }
+        token.treasury_quote_balance -= quote_amount;
+        let qty_micro = ((quote_amount as u128).saturating_mul(1_000_000)
+            / (mark_price.max(1) as u128))
+            .max(1) as u64;
+        if let Some(existing) = token
+            .treasury_holdings
+            .iter_mut()
+            .find(|h| h.symbol == canon_sym)
+        {
+            existing.quantity_micro = existing.quantity_micro.saturating_add(qty_micro);
+            existing.cost_basis_quote_micro =
+                existing.cost_basis_quote_micro.saturating_add(quote_amount);
+            existing.mark_price_quote_micro = mark_price;
+            existing.value_quote_micro = ((existing.quantity_micro as u128)
+                .saturating_mul(mark_price as u128)
+                / 1_000_000) as u64;
+        } else {
+            token.treasury_holdings.push(TreasuryHolding {
+                symbol: canon_sym.to_string(),
+                name: asset_name.to_string(),
+                asset_class: asset_class.to_string(),
+                quantity_micro: qty_micro,
+                cost_basis_quote_micro: quote_amount,
+                mark_price_quote_micro: mark_price,
+                value_quote_micro: quote_amount,
+            });
+        }
+        Self::recompute_nav(token);
         Ok(token.clone())
     }
 }
