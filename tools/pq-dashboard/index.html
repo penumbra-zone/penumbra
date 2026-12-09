@@ -203,6 +203,27 @@
       <!-- TAB 1: OVERVIEW -->
       <section id="tab-overview" class="tab-panel active">
         <div class="grid-4" id="overview-stats"></div>
+        <div class="card" style="border-color: rgba(83, 174, 168, 0.45)">
+          <h3>
+            <span>Old Pool Testnet Faucet (Mint Real Shielded Notes to Zafu)</span>
+            <span class="badge teal">penumbra-1 → Migrate to penumbra-2 → DEX</span>
+          </h3>
+          <div class="muted">
+            Paste your <code>penumbra1…</code> address from Zafu (switched to <strong>Penumbra testnet</strong>).
+            Mints real encrypted shielded notes directly into the next 3s Simplex block:
+            <strong>10,000 UM + 25,000 USDC + 100 opZEC + 2 pBTC</strong>.
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>Zafu Penumbra Address (penumbra1…)</label>
+              <input id="faucet-addr" placeholder="penumbra1..." />
+            </div>
+            <button class="primary" id="btn-faucet-mint" style="align-self: flex-end">
+              Mint Old-Pool Testnet Kit
+            </button>
+          </div>
+          <pre class="log" id="faucet-log">Ready. Paste your Zafu penumbra1… address and click "Mint Old-Pool Testnet Kit".</pre>
+        </div>
         <div class="grid-2">
           <div class="card">
             <h3>

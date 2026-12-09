@@ -34,11 +34,12 @@ use penumbra_pq_pool::{
 };
 use penumbra_sdk_app::genesis::{AppState, Content as GenesisContent};
 use penumbra_sdk_app::{app::App, SUBSTORE_PREFIXES};
-use penumbra_sdk_asset::asset::REGISTRY;
+use penumbra_sdk_asset::{asset::REGISTRY, Value as SdkValue};
 use penumbra_sdk_dex::{
     lp::{position::Position, Reserves},
     DirectedTradingPair, TradingPair,
 };
+use penumbra_sdk_keys::Address as SdkAddress;
 use penumbra_sdk_num::Amount;
 use penumbra_sdk_proto::tendermint::p2p::DefaultNodeInfo;
 use penumbra_sdk_proto::util::tendermint_proxy::v1::{
@@ -632,10 +633,43 @@ struct PendingPqTx {
     reply: oneshot::Sender<PqSubmitTxResponse>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct FaucetRequest {
+    address: String,
+    um: Option<u64>,
+    usdc: Option<u64>,
+    opzec: Option<u64>,
+    pbtc: Option<u64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct FaucetMintedItem {
+    symbol: String,
+    denom: String,
+    amount_base: u64,
+    display_amount: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct FaucetResponse {
+    ok: bool,
+    address: String,
+    height: u64,
+    minted: Vec<FaucetMintedItem>,
+}
+
+struct PendingFaucetMint {
+    address: SdkAddress,
+    address_str: String,
+    notes: Vec<(String, penumbra_sdk_asset::asset::Metadata, u64, String)>,
+    reply: oneshot::Sender<Result<FaucetResponse, String>>,
+}
+
 #[derive(Clone)]
 struct PqHttpState {
     bridge: Arc<Mutex<PqBridgeState>>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
+    faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -1937,6 +1971,72 @@ async fn handle_evm_withdraw(
     Ok(Json(receipt))
 }
 
+async fn handle_testnet_faucet(
+    State(st): State<PqHttpState>,
+    Json(req): Json<FaucetRequest>,
+) -> std::result::Result<Json<FaucetResponse>, (StatusCode, String)> {
+    let addr_str = req.address.trim().to_string();
+    let address: SdkAddress = addr_str.parse().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid Penumbra address (expected penumbra1…): {e}"),
+        )
+    })?;
+
+    // Default generous testnet kit: 10,000 UM + 25,000 USDC + 100 opZEC + 2 pBTC
+    let um_amt = req.um.unwrap_or(10_000_000_000).min(1_000_000_000_000);
+    let usdc_amt = req.usdc.unwrap_or(25_000_000_000).min(1_000_000_000_000);
+    let opzec_amt = req.opzec.unwrap_or(10_000_000_000).min(1_000_000_000_000);
+    let pbtc_amt = req.pbtc.unwrap_or(200_000_000).min(100_000_000_000);
+
+    let specs = [
+        ("UM", "upenumbra", um_amt, 1_000_000.0),
+        ("USDC", NOBLE_USDC_DENOM, usdc_amt, 1_000_000.0),
+        ("opZEC", "opZEC", opzec_amt, 100_000_000.0),
+        ("pBTC", "pBTC", pbtc_amt, 100_000_000.0),
+    ];
+
+    let mut notes = Vec::new();
+    for (sym, denom_str, amt, scale) in specs {
+        if amt == 0 {
+            continue;
+        }
+        let meta = REGISTRY.parse_denom(denom_str).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("unknown denom {denom_str}"),
+            )
+        })?;
+        notes.push((
+            sym.to_string(),
+            meta,
+            amt,
+            format!("{:.4} {}", amt as f64 / scale, sym),
+        ));
+    }
+    if notes.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "request at least one non-zero asset".to_string()));
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    st.faucet_submit
+        .send(PendingFaucetMint {
+            address,
+            address_str: addr_str,
+            notes,
+            reply: reply_tx,
+        })
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver stopped".to_string()))?;
+
+    let resp = tokio::time::timeout(Duration::from_secs(20), reply_rx)
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "timed out waiting for faucet block".to_string()))?
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "driver dropped faucet reply".to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(resp))
+}
+
 const TURNSTILE_ASSETS: &[(&str, &str, u64)] = &[
     ("UM", "upenumbra", 100_000_000_000),
     ("USDC", "USDC", 100_000_000_000_000),
@@ -2756,6 +2856,7 @@ pub async fn run_simplex_node(
     let (v1_tx_sender, mut v1_tx_rx) =
         mpsc::unbounded_channel::<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>();
     let (pq_tx_sender, mut pq_tx_rx) = mpsc::unbounded_channel::<PendingPqTx>();
+    let (faucet_sender, mut faucet_rx) = mpsc::unbounded_channel::<PendingFaucetMint>();
 
     let proxy_state = Arc::new(RwLock::new(SharedProxyState {
         chain_id: chain_id.clone(),
@@ -3053,6 +3154,10 @@ pub async fn run_simplex_node(
             while let Ok(item) = pq_tx_rx.try_recv() {
                 pq_batch.push(item);
             }
+            let mut faucet_batch = Vec::new();
+            while let Ok(item) = faucet_rx.try_recv() {
+                faucet_batch.push(item);
+            }
 
             let begin_req = match make_begin_block(&driver_chain_id, next_height, slot_time_ms, last_app_hash) {
                 Ok(r) => r,
@@ -3062,6 +3167,66 @@ pub async fn run_simplex_node(
                 }
             };
             app.begin_block(&begin_req).await;
+
+            // 0. Mint real old-pool (penumbra-1) testnet faucet shielded notes into this block!
+            let mut faucet_results: Vec<(
+                oneshot::Sender<Result<FaucetResponse, String>>,
+                Result<FaucetResponse, String>,
+            )> = Vec::with_capacity(faucet_batch.len());
+            for item in faucet_batch {
+                let mut minted = Vec::with_capacity(item.notes.len());
+                let mut mint_err: Option<String> = None;
+                for (symbol, meta, amt, display_amount) in &item.notes {
+                    app.register_asset_denom(meta).await;
+                    let val = SdkValue {
+                        amount: Amount::from(*amt as u128),
+                        asset_id: meta.id(),
+                    };
+                    match app.mint_testnet_note(val, &item.address).await {
+                        Ok(()) => {
+                            minted.push(FaucetMintedItem {
+                                symbol: symbol.clone(),
+                                denom: meta.base_denom().denom.clone(),
+                                amount_base: *amt,
+                                display_amount: display_amount.clone(),
+                            });
+                        }
+                        Err(e) => {
+                            mint_err = Some(format!("mint {symbol}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                match mint_err {
+                    None => {
+                        if let Ok(mut bg) = driver_bridge.lock() {
+                            let short_addr: String = item.address_str.chars().take(18).collect();
+                            let summary_items: Vec<String> =
+                                minted.iter().map(|m| m.display_amount.clone()).collect();
+                            push_tape(
+                                &mut bg,
+                                "faucet",
+                                "UM",
+                                "penumbra-1",
+                                format!("Minted {} -> {}...", summary_items.join(" + "), short_addr),
+                                None,
+                            );
+                        }
+                        faucet_results.push((
+                            item.reply,
+                            Ok(FaucetResponse {
+                                ok: true,
+                                address: item.address_str,
+                                height: next_height,
+                                minted,
+                            }),
+                        ));
+                    }
+                    Some(e) => {
+                        faucet_results.push((item.reply, Err(e)));
+                    }
+                }
+            }
 
             let mut included_tx_blobs: Vec<Vec<u8>> = Vec::new();
 
@@ -3251,6 +3416,10 @@ pub async fn run_simplex_node(
                 }
             }
 
+            for (reply, res) in faucet_results {
+                let _ = reply.send(res);
+            }
+
             for (reply, res) in pq_results {
                 let resp = match res {
                     Ok((first_output_pos, output_count)) => PqSubmitTxResponse {
@@ -3305,9 +3474,11 @@ pub async fn run_simplex_node(
     let pq_http_state = PqHttpState {
         bridge: pq_bridge,
         pq_submit: pq_tx_sender,
+        faucet_submit: faucet_sender,
     };
     let pq_router = Router::new()
         .route("/status", get(handle_pq_status))
+        .route("/faucet", post(handle_testnet_faucet))
         .route("/witness/:pos", get(handle_pq_witness))
         .route("/submit_tx", post(handle_pq_submit_tx))
         .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))

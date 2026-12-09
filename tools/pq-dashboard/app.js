@@ -422,6 +422,33 @@ $('btn-sniper-race').addEventListener('click', async () => {
   refreshAll();
 });
 
+// ---- Old-Pool Testnet Faucet ----
+$('btn-faucet-mint').addEventListener('click', async () => {
+  const addr = $('faucet-addr').value.trim();
+  if (!addr) {
+    showBanner('Paste a penumbra1… address from Zafu first.', 'err');
+    return;
+  }
+  const btn = $('btn-faucet-mint');
+  btn.disabled = true;
+  $('faucet-log').textContent = 'Submitting faucet mint to next 3s Simplex block…';
+  try {
+    const r = await api('/faucet', { address: addr });
+    $('faucet-log').textContent = r.json ? JSON.stringify(r.json, null, 2) : `HTTP ${r.status}: ${r.text}`;
+    if (r.ok && r.json) {
+      showBanner(
+        `Minted 10,000 UM + 25,000 USDC + 100 opZEC + 2 pBTC at height #${r.json.height}! Open Veil /portfolio to migrate to penumbra-2.`,
+        'ok',
+      );
+      refreshAll();
+    } else {
+      showBanner(`Faucet failed (HTTP ${r.status}): ${r.text}`, 'err');
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 initWasm();
 refreshAll();
 setInterval(refreshAll, 5000);

@@ -661,6 +661,25 @@ impl App {
         state_tx.apply();
     }
 
+    /// Mint a shielded `penumbra-1` note directly into an address (used by testnet faucet).
+    pub async fn mint_testnet_note(
+        &mut self,
+        value: penumbra_sdk_asset::Value,
+        address: &penumbra_sdk_keys::Address,
+    ) -> Result<()> {
+        use penumbra_sdk_sct::CommitmentSource;
+        use penumbra_sdk_shielded_pool::component::NoteManager as _;
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .ok_or_else(|| anyhow::anyhow!("state Arc referenced elsewhere"))?;
+        state_tx
+            .mint_note(value, address, CommitmentSource::Genesis)
+            .await?;
+        state_tx.apply();
+        Ok(())
+    }
+
     /// Open a DEX liquidity position directly in `penumbra_sdk_dex` (used for testnet genesis seeding).
     pub async fn seed_dex_position(
         &mut self,
