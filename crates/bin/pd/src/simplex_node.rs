@@ -27,7 +27,7 @@ use penumbra_consensus_simplex::{
     StakeWeightedAllocation, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity,
     ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, RESERVED_TICKERS,
     SEAT_ALICE, SEAT_BOB, BuyListingReceipt, CreateListingParams, EncryptedListing,
-    EncryptedMarketplace, MarketOrder,
+    EncryptedMarketplace, MarketOrder, VendorProfile,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -2767,10 +2767,19 @@ struct MarketDisputeRequest {
     reason: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct MarketReviewRequest {
+    order_id: String,
+    review_token: String,
+    stars: u8,
+    comment: Option<String>,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 struct MarketListResponse {
     listings: Vec<EncryptedListing>,
     orders: Vec<MarketOrder>,
+    vendors: Vec<VendorProfile>,
     zoda_vss_k: usize,
     zoda_vss_n: usize,
 }
@@ -2785,9 +2794,41 @@ async fn handle_market_listings(
     Ok(Json(MarketListResponse {
         listings: g.marketplace.list_public(),
         orders: g.marketplace.list_orders(),
+        vendors: g.marketplace.list_vendors(),
         zoda_vss_k: g.zoda_cfg.k,
         zoda_vss_n: g.zoda_cfg.n,
     }))
+}
+
+async fn handle_market_vendors(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<Vec<VendorProfile>>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    Ok(Json(g.marketplace.list_vendors()))
+}
+
+async fn handle_market_review(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketReviewRequest>,
+) -> std::result::Result<Json<VendorProfile>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let vp = g
+        .marketplace
+        .submit_review(
+            &req.order_id,
+            &req.review_token,
+            req.stars,
+            req.comment.unwrap_or_default(),
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(vp))
 }
 
 async fn handle_market_create(
@@ -2897,12 +2938,11 @@ async fn handle_market_dispute(
         &mut g,
         "market",
         &order.nft_asset_id,
-        &order.quote_asset,
+        "UM",
         format!(
-            "Dispute refunded {} (bond slashed {:.2} {})",
+            "Dispute refunded {} ({:.2} UM bond slashed)",
             order.order_id,
-            order.bond_slashed_micro as f64 / 1_000_000.0,
-            order.quote_asset
+            order.bond_slashed_um_micro as f64 / 1_000_000.0,
         ),
         None,
     );
@@ -3313,17 +3353,18 @@ pub async fn run_simplex_node(
     let evm_qmdb = penumbra_consensus_simplex::QmdbStore::open(&evm_qmdb_dir)
         .map_err(|e| anyhow!("open evm qmdb: {e}"))?;
 
-    // Seed 3 realistic ZODA-VSS encrypted digital-goods NFT listings!
+    // Seed 3 clean encrypted digital-goods listings (bonds auto-swapped into UM behind VendorNFTs!)
     let mut marketplace = EncryptedMarketplace::new(zoda_cfg);
     let _ = marketplace.create_listing(
         CreateListingParams {
-            title: "Ligerito GPU Prover Cluster · 30-Day API Pass".to_string(),
-            description: "Dedicated sub-15ms Ligerito HVZK + R1CS proving endpoint credential, ChaCha20-Poly1305 encrypted in ZODA DA with 3-of-7 ZODA-VSS key release.".to_string(),
+            title: "GPU Prover Cluster · 30-Day API Pass".to_string(),
+            description: "Dedicated high-speed proving endpoint and API credentials delivered instantly upon purchase.".to_string(),
             category: "Software / Keys".to_string(),
             seller_label: "rotko-compute".to_string(),
             price_micro: 45_000_000,
             quote_asset: "USDC".to_string(),
             seller_bond_micro: 100_000_000,
+            bond_asset: Some("USDC".to_string()),
             quantity_total: 25,
             secret_payload: "ENDPOINT=https://prover.rotko.net/v2 | API_KEY=pk_live_ligerito_9f8a44c1d2e7 | QUOTA=50000_proofs".to_string(),
         },
@@ -3331,13 +3372,14 @@ pub async fn run_simplex_node(
     );
     let _ = marketplace.create_listing(
         CreateListingParams {
-            title: "ZK Poker Sunday High-Roller Private Table Invite".to_string(),
-            description: "Shielded seat voucher + table encryption seed for the 2-of-3 nested Zcash escrow Sunday tournament.".to_string(),
+            title: "ZK Poker Sunday High-Roller Table Invite".to_string(),
+            description: "Private seat voucher and room invite for the Sunday high-roller tournament.".to_string(),
             category: "Access / Tickets".to_string(),
             seller_label: "zk-poker-guild".to_string(),
             price_micro: 1_500_000,
             quote_asset: "opZEC".to_string(),
             seller_bond_micro: 5_000_000,
+            bond_asset: Some("opZEC".to_string()),
             quantity_total: 12,
             secret_payload: "ROOM=zkpoker-sunday-042 | SEAT_TICKET=ZKP-9921-ALPHA | RELAY=wss://relay.zafu.pro/room/zkp042".to_string(),
         },
@@ -3345,13 +3387,14 @@ pub async fn run_simplex_node(
     );
     let _ = marketplace.create_listing(
         CreateListingParams {
-            title: "Penumbra v2 Market-Making & Batch-Auction Alpha Report".to_string(),
-            description: "Private quantitative research dataset + historical DEX clearing spread models delivered via ZODA-VSS fair exchange.".to_string(),
+            title: "DEX Market-Making & Liquidity Dataset".to_string(),
+            description: "Quantitative research report and historical batch-auction spread models.".to_string(),
             category: "Research / Data".to_string(),
             seller_label: "shielded-quant".to_string(),
             price_micro: 120_000_000,
             quote_asset: "UM".to_string(),
             seller_bond_micro: 250_000_000,
+            bond_asset: Some("UM".to_string()),
             quantity_total: 50,
             secret_payload: "REPORT_URI=ipfs://bafybeigpenumbra2quant2026 | DECRYPT_PASS=pq-simplex-alpha-7741 | CHECKSUM=sha256:8c3f...91a".to_string(),
         },
@@ -3788,10 +3831,12 @@ pub async fn run_simplex_node(
         .route("/launch/execute", post(handle_launch_execute))
         .route("/launch/lp", post(handle_launch_add_lp))
         .route("/market/listings", get(handle_market_listings))
+        .route("/market/vendors", get(handle_market_vendors))
         .route("/market/create", post(handle_market_create))
         .route("/market/buy", post(handle_market_buy))
         .route("/market/confirm", post(handle_market_confirm))
         .route("/market/dispute", post(handle_market_dispute))
+        .route("/market/review", post(handle_market_review))
         .route("/chain/tape", get(handle_chain_tape))
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob))
