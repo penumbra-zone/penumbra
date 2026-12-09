@@ -106,7 +106,7 @@ impl PqWalletFile {
         let mut indices = Vec::new();
         let mut total = 0u64;
         for (i, tn) in self.notes.iter().enumerate() {
-            if !tn.spent && tn.note.asset_id == target_asset {
+            if !tn.spent && (tn.denom == denom || tn.note.asset_id == target_asset) {
                 plans.push(SpendPlan {
                     note: tn.note.clone(),
                     position: tn.position,
