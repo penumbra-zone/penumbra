@@ -31,8 +31,10 @@ pub use evm_bridge::{
     CHAIN_ID_ARB_SEPOLIA, CHAIN_ID_BASE_SEPOLIA, CHAIN_ID_BSC_TESTNET, CHAIN_ID_ETH_SEPOLIA,
 };
 pub use launchpad::{
-    BatchFillReceipt, BatchOrder, ChainTapeEvent, CurveTranche, CurveType, GovernanceAction,
-    LaunchedToken, LaunchpadError, TokenCandle, TokenLaunchParams, TokenLaunchpad, TokenProposal,
+    BatchFillReceipt, BatchOrder, ChainTapeEvent, CharterMode, CurveTranche, CurveType,
+    DerivativeKind, DerivativePosition, DividendDeclaration, GovernanceAction, LaunchedToken,
+    LaunchpadError, TokenCandle, TokenLaunchParams, TokenLaunchpad, TokenProposal, VocCharterState,
+    VocSubscriberEntry,
 };
 pub use market::{
     swap_to_um_micro, BuyListingReceipt, CreateListingParams, EncryptedListing,
@@ -617,6 +619,9 @@ mod tests {
                     curve: CurveType::Linear,
                     num_positions: 10,
                     fee_bps: 100,
+                    charter_mode: CharterMode::BondingCurve,
+                    subscription_target_quote: None,
+                    permanent_treasury_bps: None,
                 },
                 1_700_000_000_000,
             )

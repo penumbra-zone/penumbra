@@ -21,14 +21,14 @@ use cnidarium::Storage;
 use penumbra_consensus_simplex::{
     encode_block_da, reconstruct_and_verify, verify_deposit_quorum_via_proxy, verify_finality_cert,
     BatchFillReceipt, BatchOrder, BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, ChainTapeEvent,
-    CurveType, CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert, DisputeClaim,
-    DisputeVerdictCert, EscrowProxyRegistry, EscrowProxyScope, EscrowSecurityBudget,
-    EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken, OnChainRegistry,
-    OnChainRegistrySnapshot, SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode,
-    StakeWeightedAllocation, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity,
-    ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, RESERVED_TICKERS,
-    SEAT_ALICE, SEAT_BOB, BuyListingReceipt, CreateListingParams, EncryptedListing,
-    EncryptedMarketplace, MarketOrder, VendorProfile,
+    CharterMode, CurveType, CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert,
+    DerivativeKind, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry, EscrowProxyScope,
+    EscrowSecurityBudget, EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken,
+    OnChainRegistry, OnChainRegistrySnapshot, SimplexBlockHeader, SimplexFinalityCert,
+    SimplexValidatorNode, StakeWeightedAllocation, TokenLaunchParams, TokenLaunchpad,
+    TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
+    ZodaEncodedBlock, RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt,
+    CreateListingParams, EncryptedListing, EncryptedMarketplace, MarketOrder, VendorProfile,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -545,6 +545,47 @@ struct LaunchCreateRequest {
     fee_bps: u16,
     description: Option<String>,
     icon_svg: Option<String>,
+    #[serde(default)]
+    charter_mode: CharterMode,
+    #[serde(default)]
+    subscription_target_quote: Option<u64>,
+    #[serde(default)]
+    permanent_treasury_bps: Option<u16>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LaunchSubscribeRequest {
+    token_id: String,
+    subscriber: Option<String>,
+    quote_amount: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LaunchFinalizeRequest {
+    token_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LaunchOpenDerivativeRequest {
+    token_id: String,
+    kind: DerivativeKind,
+    owner: Option<String>,
+    shares: u64,
+    #[serde(default)]
+    strike_price_micro: u64,
+    collateral_micro: u64,
+    #[serde(default = "default_deriv_duration")]
+    duration_blocks: u64,
+}
+
+fn default_deriv_duration() -> u64 {
+    300
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LaunchSettleDerivativeRequest {
+    token_id: String,
+    position_id: u64,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -2678,6 +2719,9 @@ async fn handle_launch_create(
         curve: req.curve,
         num_positions: req.num_positions,
         fee_bps: req.fee_bps,
+        charter_mode: req.charter_mode,
+        subscription_target_quote: req.subscription_target_quote,
+        permanent_treasury_bps: req.permanent_treasury_bps,
     };
     let tok = g
         .launchpad
@@ -2701,12 +2745,169 @@ async fn handle_launch_create(
         g.launchpad.tokens.remove(&tok.token_id);
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
+    let tape_msg = if tok.charter_mode == CharterMode::PermanentCapital {
+        format!("Chartered permanent-capital ${} · open subscription", tok.symbol)
+    } else {
+        format!("Fair launched ${} · LP burned", tok.symbol)
+    };
     push_tape(
         &mut g,
         "launch",
         &tok.symbol,
         &tok.quote_asset,
-        format!("Fair launched ${} · LP burned", tok.symbol),
+        tape_msg,
+        Some(tok.token_id.clone()),
+    );
+    Ok(Json(tok))
+}
+
+async fn handle_launch_subscribe(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchSubscribeRequest>,
+) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let entry = g
+        .launchpad
+        .subscribe_voc_ipo(
+            &req.token_id,
+            req.subscriber.unwrap_or_else(|| "shielded-subscriber".to_string()),
+            req.quote_amount,
+            height,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let tok = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".to_string()))?;
+    push_tape(
+        &mut g,
+        "ipo",
+        &tok.symbol,
+        &tok.quote_asset,
+        format!(
+            "Subscribed {:.2} {} -> {} ${} shares",
+            entry.quote_committed as f64 / 1_000_000.0,
+            tok.quote_asset,
+            entry.shares_allocated,
+            tok.symbol
+        ),
+        Some(tok.token_id.clone()),
+    );
+    Ok(Json(tok))
+}
+
+async fn handle_launch_finalize(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchFinalizeRequest>,
+) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let _ = g
+        .launchpad
+        .finalize_voc_subscription(&req.token_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let tok = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".to_string()))?;
+    push_tape(
+        &mut g,
+        "ipo",
+        &tok.symbol,
+        &tok.quote_asset,
+        format!("Finalized ${} charter subscription · secondary market live", tok.symbol),
+        Some(tok.token_id.clone()),
+    );
+    Ok(Json(tok))
+}
+
+async fn handle_launch_derivative_open(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchOpenDerivativeRequest>,
+) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let pos = g
+        .launchpad
+        .open_derivative(
+            &req.token_id,
+            req.kind,
+            req.owner.unwrap_or_else(|| "shielded-trader".to_string()),
+            req.shares,
+            req.strike_price_micro,
+            req.collateral_micro,
+            req.duration_blocks,
+            height,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let tok = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".to_string()))?;
+    push_tape(
+        &mut g,
+        "deriv",
+        &tok.symbol,
+        &tok.quote_asset,
+        format!(
+            "Opened {:?} #{} ({} ${}, isolated collateral {:.2} {})",
+            pos.kind,
+            pos.id,
+            pos.shares,
+            tok.symbol,
+            pos.collateral_locked_micro as f64 / 1_000_000.0,
+            tok.quote_asset
+        ),
+        Some(tok.token_id.clone()),
+    );
+    Ok(Json(tok))
+}
+
+async fn handle_launch_derivative_settle(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchSettleDerivativeRequest>,
+) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let pos = g
+        .launchpad
+        .settle_derivative(&req.token_id, req.position_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let tok = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".to_string()))?;
+    push_tape(
+        &mut g,
+        "deriv",
+        &tok.symbol,
+        &tok.quote_asset,
+        format!(
+            "Settled #{} ({}) PnL {:+.2} {}",
+            pos.id,
+            pos.status,
+            pos.realized_pnl_micro as f64 / 1_000_000.0,
+            tok.quote_asset
+        ),
         Some(tok.token_id.clone()),
     );
     Ok(Json(tok))
@@ -3579,6 +3780,104 @@ pub async fn run_simplex_node(
         }
     };
 
+    // Flagship 1602 VOC Permanent-Capital Joint-Stock Charter:
+    // Permanent non-redeemable treasury + freely transferable shares + continuous secondary market
+    // (Forwards / Covered Options / Isolated-Margin Shorts) + strict Limited Liability!
+    if let Ok(voc) = launchpad.launch_token(
+        TokenLaunchParams {
+            name: "East Indies Shielded Co.".to_string(),
+            symbol: "VOC".to_string(),
+            quote_asset: "USDC".to_string(),
+            total_supply: 1_000_000,
+            start_price_micro: 1_000, // 0.001 USDC/share
+            end_price_micro: 6_000,   // 0.006 USDC/share
+            curve: CurveType::Exponential,
+            num_positions: 24,
+            fee_bps: 50,
+            charter_mode: CharterMode::PermanentCapital,
+            subscription_target_quote: Some(250_000_000), // 250 USDC open subscription target
+            permanent_treasury_bps: Some(7_000),          // 70% permanent treasury, 30% burned secondary LP
+        },
+        boot_ms.saturating_sub(24 * 60_000),
+    ) {
+        let _ = registry.register_token_factory_asset(
+            &voc.token_id,
+            &voc.asset_id,
+            &voc.symbol,
+            &voc.name,
+            "Permanent-capital joint-stock company with transferable shares, dividends, and limited-liability secondary derivatives.",
+            None,
+            None,
+            1,
+        );
+        // Initial 1602 public subscription allocations (leaves room for users to subscribe live too!)
+        let _ = launchpad.subscribe_voc_ipo(&voc.token_id, "amsterdam_chamber".to_string(), 90_000_000, 1);
+        let _ = launchpad.subscribe_voc_ipo(&voc.token_id, "zeeland_guild".to_string(), 55_000_000, 2);
+        let _ = launchpad.subscribe_voc_ipo(&voc.token_id, "rotterdam_merchants".to_string(), 30_000_000, 3);
+        // Active continuous secondary market candles
+        seed_candles(
+            &mut launchpad,
+            &voc.token_id,
+            &[
+                (true, 18_000_000),
+                (true, 24_000_000),
+                (false, 8_000),
+                (true, 32_000_000),
+                (false, 12_000),
+                (true, 41_000_000),
+                (true, 29_000_000),
+                (false, 9_500),
+                (true, 38_000_000),
+                (true, 45_000_000),
+            ],
+        );
+        let voc_spot = launchpad
+            .tokens
+            .get(&voc.token_id)
+            .map(|t| t.spot_price_micro)
+            .unwrap_or(1_200);
+        // Seed live 1609 secondary-market derivatives (strictly isolated collateral / limited liability)
+        let _ = launchpad.open_derivative(
+            &voc.token_id,
+            DerivativeKind::CoveredCall,
+            "amsterdam_desk".to_string(),
+            15_000,
+            (voc_spot.saturating_mul(110) / 100).max(1),
+            15_000u64.saturating_mul((voc_spot.saturating_mul(110) / 100).max(1)),
+            600,
+            10,
+        );
+        let _ = launchpad.open_derivative(
+            &voc.token_id,
+            DerivativeKind::ShortSale,
+            "le_maire_syndicate".to_string(),
+            12_000,
+            voc_spot,
+            12_000u64.saturating_mul(voc_spot).saturating_mul(3) / 2,
+            450,
+            11,
+        );
+        let _ = launchpad.open_derivative(
+            &voc.token_id,
+            DerivativeKind::ForwardLong,
+            "batavia_traders".to_string(),
+            20_000,
+            voc_spot,
+            20_000u64.saturating_mul(voc_spot) / 2,
+            500,
+            12,
+        );
+        // Seed a governance Dividend Declaration proposal (keeps principal capital permanently in treasury!)
+        let _ = launchpad.create_proposal(
+            &voc.token_id,
+            "Declare Q1 Voyage Profit Dividend (25 USDC)".to_string(),
+            "Distribute 25 USDC trading profits pro-rata across transferable shares while keeping permanent capital principal untouched.".to_string(),
+            GovernanceAction::DeclareDividend {
+                quote_amount: 25_000_000,
+            },
+        );
+    }
+
     if let Ok(zpoker) = launchpad.launch_token(
         TokenLaunchParams {
             name: "ZK Poker Guild".to_string(),
@@ -3590,6 +3889,9 @@ pub async fn run_simplex_node(
             curve: CurveType::Exponential,
             num_positions: 24,
             fee_bps: 100,
+            charter_mode: CharterMode::BondingCurve,
+            subscription_target_quote: None,
+            permanent_treasury_bps: None,
         },
         boot_ms.saturating_sub(20 * 60_000),
     ) {
@@ -3646,6 +3948,9 @@ pub async fn run_simplex_node(
             curve: CurveType::Linear,
             num_positions: 24,
             fee_bps: 100,
+            charter_mode: CharterMode::BondingCurve,
+            subscription_target_quote: None,
+            permanent_treasury_bps: None,
         },
         boot_ms.saturating_sub(18 * 60_000),
     ) {
@@ -3691,6 +3996,9 @@ pub async fn run_simplex_node(
             curve: CurveType::Exponential,
             num_positions: 24,
             fee_bps: 100,
+            charter_mode: CharterMode::BondingCurve,
+            subscription_target_quote: None,
+            permanent_treasury_bps: None,
         },
         boot_ms.saturating_sub(16 * 60_000),
     ) {
@@ -4457,6 +4765,10 @@ pub async fn run_simplex_node(
         .route("/launch/vote", post(handle_launch_vote))
         .route("/launch/execute", post(handle_launch_execute))
         .route("/launch/lp", post(handle_launch_add_lp))
+        .route("/launch/subscribe", post(handle_launch_subscribe))
+        .route("/launch/finalize", post(handle_launch_finalize))
+        .route("/launch/derivative/open", post(handle_launch_derivative_open))
+        .route("/launch/derivative/settle", post(handle_launch_derivative_settle))
         .route("/market/listings", get(handle_market_listings))
         .route("/market/vendors", get(handle_market_vendors))
         .route("/market/create", post(handle_market_create))

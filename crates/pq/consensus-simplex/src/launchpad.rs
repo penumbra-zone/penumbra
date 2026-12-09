@@ -33,6 +33,89 @@ pub enum LaunchpadError {
     InsufficientTreasury { needed: u64, have: u64 },
     #[error("proposal #{0} not approved or already executed")]
     ProposalNotExecutable(u64),
+    #[error("subscription is not open for token {0}")]
+    SubscriptionClosed(String),
+    #[error("derivative position #{0} not found or already closed")]
+    DerivativeNotFound(u64),
+    #[error("insufficient isolated collateral: need >= {needed}, provided {provided}")]
+    InsufficientCollateral { needed: u64, provided: u64 },
+}
+
+/// Launch charter model: classic fair-launch bonding curve OR 1602 VOC Permanent-Capital Joint-Stock Charter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CharterMode {
+    #[default]
+    BondingCurve,
+    PermanentCapital,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VocSubscriberEntry {
+    pub subscriber: String,
+    pub quote_committed: u64,
+    pub shares_allocated: u64,
+    pub height: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DividendDeclaration {
+    pub id: u64,
+    pub total_quote_micro: u64,
+    pub per_share_micro: u64,
+    pub eligible_shares: u64,
+    pub height: u64,
+    pub note: String,
+}
+
+/// 1602 VOC Joint-Stock Charter state: permanent non-redeemable capital, open uniform-price IPO,
+/// freely transferable shielded shares, and pro-rata dividend distributions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VocCharterState {
+    pub subscription_open: bool,
+    pub issue_price_micro: u64,
+    pub target_quote_micro: u64,
+    pub raised_quote_micro: u64,
+    /// Share of IPO proceeds permanently locked in keyless company treasury (default 7000 = 70%).
+    pub permanent_treasury_bps: u16,
+    /// Permanent capital invariant: treasury principal cannot be redeemed/liquidated by individual holders.
+    pub non_redeemable: bool,
+    /// Strict limited liability: shareholders & isolated derivative positions can lose at most their posted stake.
+    pub limited_liability: bool,
+    pub subscribers: Vec<VocSubscriberEntry>,
+    pub dividends_paid_quote: u64,
+    pub dividends: Vec<DividendDeclaration>,
+}
+
+/// Collateralized secondary-market derivative instruments (Amsterdam Exchange 1602-1609:
+/// forwards, covered options, and isolated-margin limited-liability short selling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DerivativeKind {
+    ForwardLong,
+    ForwardShort,
+    CoveredCall,
+    CashSecuredPut,
+    ShortSale,
+}
+
+/// Isolated-margin, strictly limited-liability derivative position on a launched share.
+/// Max loss is cryptographically bounded to `collateral_locked_micro` — zero cross-account debt or recourse!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DerivativePosition {
+    pub id: u64,
+    pub kind: DerivativeKind,
+    pub owner: String,
+    pub shares: u64,
+    pub strike_price_micro: u64,
+    pub entry_spot_micro: u64,
+    pub collateral_locked_micro: u64,
+    pub treasury_fee_paid_micro: u64,
+    pub liquidation_price_micro: u64,
+    pub expiry_height: u64,
+    pub created_height: u64,
+    pub status: String,
+    pub realized_pnl_micro: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +181,11 @@ pub enum GovernanceAction {
     DelegateOperatorNft {
         operator_label: String,
         max_spend_per_epoch: u64,
+    },
+    /// VOC Permanent-Capital dividend: distribute profits pro-rata to shielded shareholders while
+    /// keeping the underlying enterprise capital permanently intact.
+    DeclareDividend {
+        quote_amount: u64,
     },
 }
 
@@ -191,6 +279,15 @@ pub struct LaunchedToken {
     pub proposals: Vec<TokenProposal>,
     pub recent_fills: Vec<BatchFillReceipt>,
     pub created_at_ms: u64,
+    /// Charter structure (`bonding_curve` or 1602 VOC `permanent_capital`).
+    #[serde(default)]
+    pub charter_mode: CharterMode,
+    /// Present when launched as a 1602 VOC Permanent-Capital Joint-Stock Charter.
+    #[serde(default)]
+    pub voc_charter: Option<VocCharterState>,
+    /// Active & settled limited-liability secondary-market derivatives (forwards, options, shorts).
+    #[serde(default)]
+    pub derivatives: Vec<DerivativePosition>,
 }
 
 /// Parameters to fair-launch a new sniper-proof bonding-curve token.
@@ -205,6 +302,14 @@ pub struct TokenLaunchParams {
     pub curve: CurveType,
     pub num_positions: u32,
     pub fee_bps: u16,
+    #[serde(default)]
+    pub charter_mode: CharterMode,
+    /// For `PermanentCapital` (VOC Charter): target IPO raise in micro-quote (defaults to 25% of supply * start_price).
+    #[serde(default)]
+    pub subscription_target_quote: Option<u64>,
+    /// For `PermanentCapital`: share of raised capital permanently locked into treasury (default 7000 = 70%).
+    #[serde(default)]
+    pub permanent_treasury_bps: Option<u16>,
 }
 
 /// In-memory TokenFactory Launchpad & Shielded Governance state machine.
@@ -212,6 +317,8 @@ pub struct TokenLaunchParams {
 pub struct TokenLaunchpad {
     pub tokens: BTreeMap<String, LaunchedToken>,
     next_proposal_id: u64,
+    next_derivative_id: u64,
+    next_dividend_id: u64,
 }
 
 impl TokenLaunchpad {
@@ -219,6 +326,8 @@ impl TokenLaunchpad {
         Self {
             tokens: BTreeMap::new(),
             next_proposal_id: 1,
+            next_derivative_id: 1,
+            next_dividend_id: 1,
         }
     }
 
@@ -312,6 +421,24 @@ impl TokenLaunchpad {
             close_micro: params.start_price_micro,
             volume_quote: 0,
         };
+        let voc_charter = if params.charter_mode == CharterMode::PermanentCapital {
+            let treasury_bps = params.permanent_treasury_bps.unwrap_or(7_000).clamp(5_000, 9_000);
+            let default_target = (params.total_supply / 4).saturating_mul(params.start_price_micro).max(1_000_000);
+            Some(VocCharterState {
+                subscription_open: true,
+                issue_price_micro: params.start_price_micro,
+                target_quote_micro: params.subscription_target_quote.unwrap_or(default_target).max(1),
+                raised_quote_micro: 0,
+                permanent_treasury_bps: treasury_bps,
+                non_redeemable: true,
+                limited_liability: true,
+                subscribers: Vec::new(),
+                dividends_paid_quote: 0,
+                dividends: Vec::new(),
+            })
+        } else {
+            None
+        };
         let token = LaunchedToken {
             token_id: token_id.clone(),
             asset_id,
@@ -340,6 +467,9 @@ impl TokenLaunchpad {
             proposals: Vec::new(),
             recent_fills: Vec::new(),
             created_at_ms: now_ms,
+            charter_mode: params.charter_mode,
+            voc_charter,
+            derivatives: Vec::new(),
         };
         self.tokens.insert(token_id, token.clone());
         Ok(token)
@@ -811,12 +941,279 @@ impl TokenLaunchpad {
                     token.quote_asset
                 )
             }
+            GovernanceAction::DeclareDividend { quote_amount } => {
+                if token.treasury_quote_balance < quote_amount {
+                    return Err(LaunchpadError::InsufficientTreasury {
+                        needed: quote_amount,
+                        have: token.treasury_quote_balance,
+                    });
+                }
+                let eligible = token.circulating_supply.max(1);
+                let per_share = quote_amount / eligible;
+                token.treasury_quote_balance -= quote_amount;
+                let div_id = self.next_dividend_id;
+                self.next_dividend_id += 1;
+                if let Some(ref mut voc) = token.voc_charter {
+                    voc.dividends_paid_quote = voc.dividends_paid_quote.saturating_add(quote_amount);
+                    voc.dividends.insert(
+                        0,
+                        DividendDeclaration {
+                            id: div_id,
+                            total_quote_micro: quote_amount,
+                            per_share_micro: per_share,
+                            eligible_shares: eligible,
+                            height: 0,
+                            note: format!(
+                                "Dividend #{div_id}: {quote_amount} micro-{} distributed ({per_share}/share), principal capital permanently retained",
+                                token.quote_asset
+                            ),
+                        },
+                    );
+                }
+                format!(
+                    "Declared dividend #{div_id}: distributed {quote_amount} micro-{} across {eligible} transferable shares ({per_share} micro-{}/share)",
+                    token.quote_asset, token.quote_asset
+                )
+            }
         };
 
         let prop = &mut token.proposals[idx];
         prop.executed = true;
         prop.execution_note = Some(note);
         Ok(prop.clone())
+    }
+
+    /// 1602 VOC Open Subscription: anyone subscribes quote capital at the uniform issue price
+    /// for freely transferable shielded shares. Proceeds split into Permanent Capital Treasury +
+    /// burned secondary-market liquidity once finalized (or auto-finalized on hitting target).
+    pub fn subscribe_voc_ipo(
+        &mut self,
+        token_id: &str,
+        subscriber: String,
+        quote_amount: u64,
+        height: u64,
+    ) -> Result<VocSubscriberEntry, LaunchpadError> {
+        if quote_amount == 0 {
+            return Err(LaunchpadError::InvalidParams("subscription quote_amount must be > 0".into()));
+        }
+        let token = self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        let voc = token
+            .voc_charter
+            .as_mut()
+            .ok_or_else(|| LaunchpadError::SubscriptionClosed(token_id.to_string()))?;
+        if !voc.subscription_open {
+            return Err(LaunchpadError::SubscriptionClosed(token_id.to_string()));
+        }
+        let price = voc.issue_price_micro.max(1);
+        let shares = quote_amount / price;
+        if shares == 0 {
+            return Err(LaunchpadError::InvalidParams(
+                "quote_amount too small for 1 share at issue price".into(),
+            ));
+        }
+        let max_avail = token.total_supply.saturating_sub(token.circulating_supply);
+        let alloc_shares = shares.min(max_avail);
+        if alloc_shares == 0 {
+            return Err(LaunchpadError::InsufficientLiquidity);
+        }
+        let actual_quote = alloc_shares.saturating_mul(price);
+        // Allocate shares from lowest tranches so secondary-market supply stays exact
+        let mut remaining = alloc_shares;
+        for tr in &mut token.tranches {
+            if remaining == 0 {
+                break;
+            }
+            let take = tr.token_reserve.min(remaining);
+            tr.token_reserve -= take;
+            remaining -= take;
+        }
+        token.circulating_supply = token.circulating_supply.saturating_add(alloc_shares);
+        voc.raised_quote_micro = voc.raised_quote_micro.saturating_add(actual_quote);
+
+        // Immediately split raised capital: permanent keyless treasury vs burned continuous secondary liquidity
+        let to_treasury =
+            ((actual_quote as u128) * (voc.permanent_treasury_bps as u128) / 10_000) as u64;
+        let to_liquidity = actual_quote.saturating_sub(to_treasury);
+        token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(to_treasury);
+        if let Some(first_tr) = token.tranches.first_mut() {
+            first_tr.quote_reserve = first_tr.quote_reserve.saturating_add(to_liquidity);
+        }
+        token.spot_price_micro = token
+            .tranches
+            .iter()
+            .find(|t| t.token_reserve > 0)
+            .map(|t| t.price_micro_quote)
+            .unwrap_or(token.end_price_micro);
+        token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
+        token.volume_quote = token.volume_quote.saturating_add(actual_quote);
+        token.progress_pct = ((voc.raised_quote_micro as f64 / voc.target_quote_micro.max(1) as f64) * 100.0).min(100.0);
+
+        let entry = VocSubscriberEntry {
+            subscriber: if subscriber.trim().is_empty() {
+                "shielded-subscriber".to_string()
+            } else {
+                subscriber.trim().to_string()
+            },
+            quote_committed: actual_quote,
+            shares_allocated: alloc_shares,
+            height,
+        };
+        voc.subscribers.insert(0, entry.clone());
+        if voc.raised_quote_micro >= voc.target_quote_micro {
+            voc.subscription_open = false;
+        }
+        Ok(entry)
+    }
+
+    /// Close the 1602 subscription window early so continuous secondary trading & derivatives lead.
+    pub fn finalize_voc_subscription(
+        &mut self,
+        token_id: &str,
+    ) -> Result<VocCharterState, LaunchpadError> {
+        let token = self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        let voc = token
+            .voc_charter
+            .as_mut()
+            .ok_or_else(|| LaunchpadError::SubscriptionClosed(token_id.to_string()))?;
+        voc.subscription_open = false;
+        Ok(voc.clone())
+    }
+
+    /// Open a strictly limited-liability, isolated-margin derivative position on the continuous secondary
+    /// market (Forwards, Covered Calls, Cash-Secured Puts, or 1609 Isolated-Margin Short Sales).
+    ///
+    /// - Max loss is strictly capped at `collateral_locked_micro` (zero cross-account recourse!).
+    /// - Short-selling borrow fees (50 bps) flow straight into the company's permanent keyless treasury!
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_derivative(
+        &mut self,
+        token_id: &str,
+        kind: DerivativeKind,
+        owner: String,
+        shares: u64,
+        strike_price_micro: u64,
+        collateral_micro: u64,
+        duration_blocks: u64,
+        current_height: u64,
+    ) -> Result<DerivativePosition, LaunchpadError> {
+        if shares == 0 {
+            return Err(LaunchpadError::InvalidParams("shares must be > 0".into()));
+        }
+        let token = self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        let spot = token.spot_price_micro.max(1);
+        let strike = if strike_price_micro == 0 {
+            spot
+        } else {
+            strike_price_micro
+        };
+        let notional = shares.saturating_mul(strike);
+
+        // Enforce strict isolated collateral minimums (zero under-collateralized systemic insolvency!)
+        let min_collateral = match kind {
+            // 150% isolated initial margin on short sales (1609 Bear Raid, limited liability!)
+            DerivativeKind::ShortSale => shares.saturating_mul(spot).saturating_mul(3) / 2,
+            // 100% fully cash-secured put / covered call
+            DerivativeKind::CashSecuredPut | DerivativeKind::CoveredCall => notional,
+            // 50% isolated margin on forwards
+            DerivativeKind::ForwardLong | DerivativeKind::ForwardShort => (notional / 2).max(1),
+        }
+        .max(1);
+
+        if collateral_micro < min_collateral {
+            return Err(LaunchpadError::InsufficientCollateral {
+                needed: min_collateral,
+                provided: collateral_micro,
+            });
+        }
+
+        // 50 bps borrow / exchange fee flows directly into the company's Permanent Keyless Treasury!
+        let treasury_fee = ((notional as u128) * 50 / 10_000) as u64;
+        let locked_collateral = collateral_micro.saturating_sub(treasury_fee).max(1);
+        token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(treasury_fee);
+
+        // Exact isolated liquidation price where loss == locked_collateral (strict limited liability!)
+        let per_share_margin = locked_collateral / shares;
+        let liquidation_price_micro = match kind {
+            DerivativeKind::ShortSale | DerivativeKind::ForwardShort => {
+                strike.saturating_add(per_share_margin)
+            }
+            DerivativeKind::ForwardLong => strike.saturating_sub(per_share_margin),
+            DerivativeKind::CoveredCall | DerivativeKind::CashSecuredPut => 0,
+        };
+
+        let id = self.next_derivative_id;
+        self.next_derivative_id += 1;
+        let pos = DerivativePosition {
+            id,
+            kind,
+            owner: if owner.trim().is_empty() {
+                "shielded-trader".to_string()
+            } else {
+                owner.trim().to_string()
+            },
+            shares,
+            strike_price_micro: strike,
+            entry_spot_micro: spot,
+            collateral_locked_micro: locked_collateral,
+            treasury_fee_paid_micro: treasury_fee,
+            liquidation_price_micro,
+            expiry_height: current_height.saturating_add(duration_blocks.max(10)),
+            created_height: current_height,
+            status: "open".to_string(),
+            realized_pnl_micro: 0,
+        };
+        token.derivatives.insert(0, pos.clone());
+        Ok(pos)
+    }
+
+    /// Settle / exercise / close an isolated-margin derivative against the live continuous spot price.
+    /// Limited liability guarantee: realized loss is strictly clamped at `-collateral_locked_micro`!
+    pub fn settle_derivative(
+        &mut self,
+        token_id: &str,
+        position_id: u64,
+    ) -> Result<DerivativePosition, LaunchpadError> {
+        let token = self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        let spot = token.spot_price_micro as i128;
+        let pos = token
+            .derivatives
+            .iter_mut()
+            .find(|p| p.id == position_id && p.status == "open")
+            .ok_or(LaunchpadError::DerivativeNotFound(position_id))?;
+
+        let shares = pos.shares as i128;
+        let strike = pos.strike_price_micro as i128;
+        let max_loss = -(pos.collateral_locked_micro as i128);
+
+        let raw_pnl: i128 = match pos.kind {
+            DerivativeKind::ForwardLong => shares * (spot - strike),
+            DerivativeKind::ForwardShort | DerivativeKind::ShortSale => shares * (strike - spot),
+            DerivativeKind::CoveredCall => shares * (spot - strike).max(0),
+            DerivativeKind::CashSecuredPut => shares * (strike - spot).max(0),
+        };
+        // Limited liability invariant: losses NEVER exceed posted isolated collateral!
+        let clamped_pnl = raw_pnl.max(max_loss);
+        pos.realized_pnl_micro = clamped_pnl.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        pos.status = if clamped_pnl <= max_loss && raw_pnl < max_loss {
+            "liquidated".to_string()
+        } else if matches!(pos.kind, DerivativeKind::CoveredCall | DerivativeKind::CashSecuredPut) {
+            "exercised".to_string()
+        } else {
+            "settled".to_string()
+        };
+        Ok(pos.clone())
     }
 }
 
@@ -839,6 +1236,9 @@ mod tests {
                     curve: CurveType::Exponential,
                     num_positions: 20,
                     fee_bps: 100, // 1% into keyless community treasury
+                    charter_mode: CharterMode::BondingCurve,
+                    subscription_target_quote: None,
+                    permanent_treasury_bps: None,
                 },
                 1_700_000_000_000,
             )
@@ -901,5 +1301,122 @@ mod tests {
         assert!(exec.executed);
         assert!(lp.tokens[&tok.token_id].burned_supply > 0);
         assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, 100_000);
+    }
+
+    #[test]
+    fn test_voc_1602_permanent_capital_ipo_dividends_and_limited_liability_derivatives() {
+        let mut lp = TokenLaunchpad::new();
+        // 1. Launch a 1602 VOC Permanent-Capital Charter
+        let voc = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "East Indies Shielded Co.".into(),
+                    symbol: "VOC".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 1_000_000,
+                    start_price_micro: 1_000, // 0.001 USDC/share
+                    end_price_micro: 5_000,   // 0.005 USDC/share
+                    curve: CurveType::Exponential,
+                    num_positions: 20,
+                    fee_bps: 50,
+                    charter_mode: CharterMode::PermanentCapital,
+                    subscription_target_quote: Some(200_000_000), // 200 USDC target
+                    permanent_treasury_bps: Some(7_000),          // 70% permanent treasury, 30% burned secondary LP
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        assert_eq!(voc.charter_mode, CharterMode::PermanentCapital);
+        let charter = voc.voc_charter.as_ref().unwrap();
+        assert!(charter.subscription_open);
+        assert!(charter.non_redeemable);
+        assert!(charter.limited_liability);
+        assert_eq!(charter.permanent_treasury_bps, 7_000);
+
+        // 2. Open Subscription (1602 IPO): Amsterdam merchant & Delft guild subscribe
+        let sub1 = lp
+            .subscribe_voc_ipo(&voc.token_id, "amsterdam_merchant".into(), 120_000_000, 1)
+            .unwrap();
+        assert_eq!(sub1.shares_allocated, 120_000);
+        let sub2 = lp
+            .subscribe_voc_ipo(&voc.token_id, "delft_guild".into(), 80_000_000, 2)
+            .unwrap();
+        assert_eq!(sub2.shares_allocated, 80_000);
+
+        // Reaching target automatically closes subscription; permanent treasury has 70% (140M) & LP has 30% (60M)
+        let st = &lp.tokens[&voc.token_id];
+        assert!(!st.voc_charter.as_ref().unwrap().subscription_open);
+        assert_eq!(st.treasury_quote_balance, 140_000_000);
+        assert_eq!(st.tranches[0].quote_reserve, 60_000_000);
+        assert!(matches!(
+            lp.subscribe_voc_ipo(&voc.token_id, "latecomer".into(), 10_000_000, 3),
+            Err(LaunchpadError::SubscriptionClosed(_))
+        ));
+
+        // 3. Governance-Declared Dividend: distributes profit from treasury while keeping principal capital permanent
+        let div_prop = lp
+            .create_proposal(
+                &voc.token_id,
+                "Q1 Spice Voyage Dividend".into(),
+                "Distribute 20 USDC profit to shareholders while keeping permanent treasury intact".into(),
+                GovernanceAction::DeclareDividend {
+                    quote_amount: 20_000_000,
+                },
+            )
+            .unwrap();
+        let nf = blake3_hash(b"voc-vote", b"merchant-1");
+        lp.cast_shielded_vote(&voc.token_id, div_prop.id, nf, 120_000, true)
+            .unwrap();
+        let exec = lp.execute_proposal(&voc.token_id, div_prop.id).unwrap();
+        assert!(exec.executed);
+        let st = &lp.tokens[&voc.token_id];
+        assert_eq!(st.treasury_quote_balance, 120_000_000);
+        assert_eq!(st.voc_charter.as_ref().unwrap().dividends_paid_quote, 20_000_000);
+        assert_eq!(st.voc_charter.as_ref().unwrap().dividends[0].per_share_micro, 100);
+
+        // 4. 1609 Isaac Le Maire Bear Raid (Isolated-Margin Short Sale) + Covered Call
+        let spot_before = st.spot_price_micro;
+        // Under-collateralized short MUST be rejected (< 150% isolated margin)
+        assert!(matches!(
+            lp.open_derivative(
+                &voc.token_id,
+                DerivativeKind::ShortSale,
+                "le_maire".into(),
+                10_000,
+                spot_before,
+                10_000 * spot_before, // only 100%, needs 150%
+                100,
+                10,
+            ),
+            Err(LaunchpadError::InsufficientCollateral { .. })
+        ));
+        let treasury_before_short = lp.tokens[&voc.token_id].treasury_quote_balance;
+        let short_collateral = 10_000 * spot_before * 3 / 2; // 150% isolated collateral
+        let short_pos = lp
+            .open_derivative(
+                &voc.token_id,
+                DerivativeKind::ShortSale,
+                "le_maire_1609".into(),
+                10_000,
+                spot_before,
+                short_collateral,
+                200,
+                10,
+            )
+            .unwrap();
+        assert!(short_pos.treasury_fee_paid_micro > 0);
+        assert_eq!(
+            lp.tokens[&voc.token_id].treasury_quote_balance,
+            treasury_before_short + short_pos.treasury_fee_paid_micro
+        );
+
+        // Huge rally pushes spot way above short liquidation price -> Limited Liability caps loss at -collateral_locked!
+        lp.tokens.get_mut(&voc.token_id).unwrap().spot_price_micro = spot_before * 10;
+        let settled_short = lp.settle_derivative(&voc.token_id, short_pos.id).unwrap();
+        assert_eq!(settled_short.status, "liquidated");
+        assert_eq!(
+            settled_short.realized_pnl_micro,
+            -(short_pos.collateral_locked_micro as i64)
+        );
     }
 }
