@@ -288,6 +288,9 @@ pub struct LaunchedToken {
     /// Active & settled limited-liability secondary-market derivatives (forwards, options, shorts).
     #[serde(default)]
     pub derivatives: Vec<DerivativePosition>,
+    /// Cumulative net revenue routed into this syndicate's keyless treasury from linked encrypted storefronts.
+    #[serde(default)]
+    pub storefront_revenue_quote: u64,
 }
 
 /// Parameters to fair-launch a new sniper-proof bonding-curve token.
@@ -470,6 +473,7 @@ impl TokenLaunchpad {
             charter_mode: params.charter_mode,
             voc_charter,
             derivatives: Vec::new(),
+            storefront_revenue_quote: 0,
         };
         self.tokens.insert(token_id, token.clone());
         Ok(token)
@@ -1214,6 +1218,18 @@ impl TokenLaunchpad {
             "settled".to_string()
         };
         Ok(pos.clone())
+    }
+
+    /// Credit net settled storefront sales proceeds directly into a syndicate's permanent keyless treasury.
+    pub fn credit_storefront_revenue(
+        &mut self,
+        token_id: &str,
+        net_quote_micro: u64,
+    ) -> Option<(String, String)> {
+        let token = self.tokens.get_mut(token_id)?;
+        token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(net_quote_micro);
+        token.storefront_revenue_quote = token.storefront_revenue_quote.saturating_add(net_quote_micro);
+        Some((token.symbol.clone(), token.quote_asset.clone()))
     }
 }
 

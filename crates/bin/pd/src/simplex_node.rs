@@ -29,6 +29,7 @@ use penumbra_consensus_simplex::{
     TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
     ZodaEncodedBlock, RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt,
     CreateListingParams, EncryptedListing, EncryptedMarketplace, MarketOrder, VendorProfile,
+    swap_asset_to_quote, SETTLEMENT_FEE_BPS,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -3215,6 +3216,37 @@ async fn handle_market_confirm(
         .marketplace
         .confirm_delivery(&req.order_id, now_unix_ms())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    // If this storefront listing belongs to a Syndicate, route 99% net proceeds straight into
+    // that Syndicate's Permanent Keyless Treasury!
+    if let Some(ref tid) = order.syndicate_token_id {
+        let net_in_order_asset = order
+            .price_micro
+            .saturating_sub(order.price_micro.saturating_mul(SETTLEMENT_FEE_BPS) / 10_000);
+        if let Some(target_quote) = g
+            .launchpad
+            .tokens
+            .get(tid)
+            .map(|t| t.quote_asset.clone())
+        {
+            let net_quote = swap_asset_to_quote(net_in_order_asset, &order.quote_asset, &target_quote);
+            if let Some((sym, quote)) = g.launchpad.credit_storefront_revenue(tid, net_quote) {
+                push_tape(
+                    &mut g,
+                    "revenue",
+                    &sym,
+                    &quote,
+                    format!(
+                        "Storefront sale '{}' -> +{:.2} {} to ${} keyless treasury",
+                        order.listing_title,
+                        net_quote as f64 / 1_000_000.0,
+                        quote,
+                        sym
+                    ),
+                    Some(tid.clone()),
+                );
+            }
+        }
+    }
     persist_marketplace(&g);
     push_tape(
         &mut g,
@@ -3222,7 +3254,7 @@ async fn handle_market_confirm(
         &order.nft_asset_id,
         &order.quote_asset,
         format!("Escrow released {} -> {}", order.order_id, order.seller_label),
-        None,
+        order.syndicate_token_id.clone(),
     );
     Ok(Json(order))
 }
@@ -3878,6 +3910,75 @@ pub async fn run_simplex_node(
         );
     }
 
+    // Second flagship Syndicate: Open Prover Cooperative ($COMPUTE) — permanent-capital compute syndicate
+    if let Ok(comp) = launchpad.launch_token(
+        TokenLaunchParams {
+            name: "Open Prover Cooperative".to_string(),
+            symbol: "COMPUTE".to_string(),
+            quote_asset: "USDC".to_string(),
+            total_supply: 2_000_000,
+            start_price_micro: 500, // 0.0005 USDC/share
+            end_price_micro: 3_000, // 0.0030 USDC/share
+            curve: CurveType::Linear,
+            num_positions: 24,
+            fee_bps: 50,
+            charter_mode: CharterMode::PermanentCapital,
+            subscription_target_quote: Some(150_000_000), // 150 USDC target
+            permanent_treasury_bps: Some(7_500),          // 75% permanent treasury, 25% secondary LP
+        },
+        boot_ms.saturating_sub(22 * 60_000),
+    ) {
+        let _ = registry.register_token_factory_asset(
+            &comp.token_id,
+            &comp.asset_id,
+            &comp.symbol,
+            &comp.name,
+            "Co-operatively owned GPU proving syndicate sharing encrypted API revenue via dividends.",
+            None,
+            None,
+            1,
+        );
+        let _ = launchpad.subscribe_voc_ipo(&comp.token_id, "helsinki_datacenter".to_string(), 65_000_000, 2);
+        let _ = launchpad.subscribe_voc_ipo(&comp.token_id, "bangkok_operators".to_string(), 45_000_000, 3);
+        seed_candles(
+            &mut launchpad,
+            &comp.token_id,
+            &[
+                (true, 12_000_000),
+                (true, 16_000_000),
+                (false, 9_000),
+                (true, 22_000_000),
+                (true, 19_000_000),
+                (false, 7_000),
+                (true, 27_000_000),
+            ],
+        );
+        let comp_spot = launchpad
+            .tokens
+            .get(&comp.token_id)
+            .map(|t| t.spot_price_micro)
+            .unwrap_or(650);
+        let _ = launchpad.open_derivative(
+            &comp.token_id,
+            DerivativeKind::CashSecuredPut,
+            "nordic_desk".to_string(),
+            20_000,
+            (comp_spot.saturating_mul(92) / 100).max(1),
+            20_000u64.saturating_mul((comp_spot.saturating_mul(92) / 100).max(1)),
+            500,
+            12,
+        );
+        let _ = launchpad.create_proposal(
+            &comp.token_id,
+            "Expand Bangkok GPU Rack #2 (Escrow Milestone)".to_string(),
+            "Fund hardware operator via 2-of-3 validator-arbitrated milestone escrow.".to_string(),
+            GovernanceAction::FundNestedEscrowMilestone {
+                recipient_label: "bkk-gpu-rack-operator".to_string(),
+                quote_amount: 15_000_000,
+            },
+        );
+    }
+
     if let Ok(zpoker) = launchpad.launch_token(
         TokenLaunchParams {
             name: "ZK Poker Guild".to_string(),
@@ -4092,21 +4193,69 @@ pub async fn run_simplex_node(
             restored
         }
         None => {
+            let voc_tid = launchpad
+                .tokens
+                .values()
+                .find(|t| t.symbol == "VOC")
+                .map(|t| t.token_id.clone());
+            let compute_tid = launchpad
+                .tokens
+                .values()
+                .find(|t| t.symbol == "COMPUTE")
+                .map(|t| t.token_id.clone());
+            let zpoker_tid = launchpad
+                .tokens
+                .values()
+                .find(|t| t.symbol == "ZPOKER")
+                .map(|t| t.token_id.clone());
             let mut m = EncryptedMarketplace::new(market_vss_cfg);
             let _ = m.create_listing(
                 CreateListingParams {
                     title: "GPU Prover Cluster · 30-Day API Pass".to_string(),
-                    description: "Dedicated high-speed proving endpoint and API credentials delivered instantly upon purchase.".to_string(),
+                    description: "Dedicated high-speed proving endpoint and API credentials delivered instantly upon purchase. 99% net revenue flows to $COMPUTE syndicate treasury.".to_string(),
                     category: "Software / Keys".to_string(),
-                    seller_label: "rotko-compute".to_string(),
+                    seller_label: "open-prover-coop".to_string(),
                     price_micro: 45_000_000,
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 100_000_000,
                     bond_asset: Some("USDC".to_string()),
+                    syndicate_token_id: compute_tid,
                     quantity_total: 25,
                     secret_payload: "DEMO-API-KEY=pk_demo_9f8a44c1d2e7 | QUOTA=50000_proofs (sample encrypted payload)".to_string(),
                 },
                 boot_ms.saturating_sub(15 * 60_000),
+            );
+            let _ = m.create_listing(
+                CreateListingParams {
+                    title: "East Indies Trade Route & Liquidity Intelligence · Q1".to_string(),
+                    description: "Encrypted maritime & cross-chain arbitrage intelligence report published by $VOC. 99% net proceeds flow straight into $VOC permanent treasury.".to_string(),
+                    category: "Research / Data".to_string(),
+                    seller_label: "voc-research-chamber".to_string(),
+                    price_micro: 35_000_000,
+                    quote_asset: "USDC".to_string(),
+                    seller_bond_micro: 120_000_000,
+                    bond_asset: Some("USDC".to_string()),
+                    syndicate_token_id: voc_tid.clone(),
+                    quantity_total: 40,
+                    secret_payload: "VOC-Q1-DISPATCH=https://archive.syndicate.org/q1-alpha | KEY=batavia-1602-spice-991a".to_string(),
+                },
+                boot_ms.saturating_sub(14 * 60_000),
+            );
+            let _ = m.create_listing(
+                CreateListingParams {
+                    title: "Batavia Sovereign Hardware Key Voucher".to_string(),
+                    description: "Redeemable encrypted shipping voucher for air-gapped signing hardware. Proceeds compound inside $VOC permanent treasury.".to_string(),
+                    category: "Hardware / Vouchers".to_string(),
+                    seller_label: "voc-logistics".to_string(),
+                    price_micro: 85_000_000,
+                    quote_asset: "USDC".to_string(),
+                    seller_bond_micro: 150_000_000,
+                    bond_asset: Some("USDC".to_string()),
+                    syndicate_token_id: voc_tid,
+                    quantity_total: 15,
+                    secret_payload: "VOUCHER=VOC-HW-7741-BKK | FULFILLMENT_TOKEN=sh_9c841f02a3b8".to_string(),
+                },
+                boot_ms.saturating_sub(12 * 60_000),
             );
             let _ = m.create_listing(
                 CreateListingParams {
@@ -4118,6 +4267,7 @@ pub async fn run_simplex_node(
                     quote_asset: "opZEC".to_string(),
                     seller_bond_micro: 5_000_000,
                     bond_asset: Some("opZEC".to_string()),
+                    syndicate_token_id: zpoker_tid,
                     quantity_total: 12,
                     secret_payload: "ROOM=zkpoker-sunday-042 | SEAT_TICKET=ZKP-9921-ALPHA | RELAY=wss://relay.zafu.pro/room/zkp042".to_string(),
                 },
@@ -4133,6 +4283,7 @@ pub async fn run_simplex_node(
                     quote_asset: "UM".to_string(),
                     seller_bond_micro: 250_000_000,
                     bond_asset: Some("UM".to_string()),
+                    syndicate_token_id: None,
                     quantity_total: 50,
                     secret_payload: "REPORT_URI=ipfs://bafybeigpenumbra2quant2026 | DECRYPT_PASS=alpha-7741 | CHECKSUM=sha256:8c3f91a".to_string(),
                 },

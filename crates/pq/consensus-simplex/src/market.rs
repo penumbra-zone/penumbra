@@ -68,6 +68,22 @@ pub fn swap_to_um_micro(amount_micro: u64, asset: &str) -> u64 {
     um.min(u64::MAX as u128) as u64
 }
 
+/// Convert any supported marketplace asset into a syndicate's treasury quote asset via UM spot ratios.
+pub fn swap_asset_to_quote(amount_micro: u64, from_asset: &str, to_asset: &str) -> u64 {
+    if from_asset.eq_ignore_ascii_case(to_asset) {
+        return amount_micro;
+    }
+    let um = swap_to_um_micro(amount_micro, from_asset) as u128;
+    let out = match to_asset {
+        "UM" => um,
+        "USDC" | "bUSD" => um / 2,
+        "opZEC" => um / 80,
+        "pBTC" => um / 160_000,
+        _ => um,
+    };
+    out.min(u64::MAX as u128) as u64
+}
+
 fn canonical_asset(raw: &str) -> Result<String, MarketError> {
     let trimmed = raw.trim();
     ALLOWED_MARKET_QUOTES
@@ -90,6 +106,9 @@ pub struct CreateListingParams {
     /// swapped to `UM` on the DEX and locked behind the seller's `VendorNFT`.
     #[serde(default)]
     pub bond_asset: Option<String>,
+    /// Optional Syndicate token_id whose permanent keyless treasury receives 99% net sales proceeds.
+    #[serde(default)]
+    pub syndicate_token_id: Option<String>,
     pub quantity_total: u32,
     pub secret_payload: String,
 }
@@ -153,6 +172,8 @@ pub struct EncryptedListing {
     pub seller_avg_rating: Option<f64>,
     pub seller_rating_count: u64,
     pub seller_fees_burned_um_micro: u64,
+    #[serde(default)]
+    pub syndicate_token_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +215,8 @@ pub struct MarketOrder {
     pub reviewed: bool,
     pub created_at_ms: u64,
     pub settled_at_ms: Option<u64>,
+    #[serde(default)]
+    pub syndicate_token_id: Option<String>,
 }
 
 /// Private receipt returned ONLY to the buyer upon purchase.
@@ -386,6 +409,12 @@ impl EncryptedMarketplace {
             seller_avg_rating: vp_snap.avg_rating,
             seller_rating_count: vp_snap.rating_count,
             seller_fees_burned_um_micro: vp_snap.fees_burned_um_micro,
+            syndicate_token_id: params
+                .syndicate_token_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         };
 
         self.listings.insert(
@@ -474,6 +503,7 @@ impl EncryptedMarketplace {
             reviewed: false,
             created_at_ms: now_ms,
             settled_at_ms: None,
+            syndicate_token_id: stored.public.syndicate_token_id.clone(),
         };
         let ct_hash = stored.public.ciphertext_hash.clone();
         self.orders.insert(order_id, order.clone());
@@ -655,6 +685,7 @@ mod tests {
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 100_000_000, // 100 USDC -> 200 UM bond
                     bond_asset: Some("USDC".to_string()),
+                    syndicate_token_id: None,
                     quantity_total: 5,
                     secret_payload: secret.to_string(),
                 },

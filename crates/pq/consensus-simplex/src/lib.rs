@@ -37,9 +37,9 @@ pub use launchpad::{
     VocSubscriberEntry,
 };
 pub use market::{
-    swap_to_um_micro, BuyListingReceipt, CreateListingParams, EncryptedListing,
-    EncryptedMarketplace, MarketError, MarketOrder, MarketOrderStatus, VendorProfile,
-    VendorReview, ALLOWED_MARKET_QUOTES, SETTLEMENT_FEE_BPS,
+    swap_asset_to_quote, swap_to_um_micro, BuyListingReceipt, CreateListingParams,
+    EncryptedListing, EncryptedMarketplace, MarketError, MarketOrder, MarketOrderStatus,
+    VendorProfile, VendorReview, ALLOWED_MARKET_QUOTES, SETTLEMENT_FEE_BPS,
 };
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
