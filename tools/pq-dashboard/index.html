@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Penumbra 2 · PQ Testing & Protocol Dashboard</title>
+    <style>
+      :root {
+        --bg: #0b0d12;
+        --panel: #121620;
+        --panel-2: #171c28;
+        --border: #252c3d;
+        --text: #e6ebf5;
+        --muted: #8a95ad;
+        --accent: #ba4d14;
+        --teal: #53aea8;
+        --ok: #34d399;
+        --warn: #fbbf24;
+        --err: #f87171;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        --sans: Inter, system-ui, -apple-system, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--sans);
+        font-size: 13px;
+        line-height: 1.45;
+      }
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 20px;
+        background: rgba(11, 13, 18, 0.92);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-family: var(--mono);
+        border: 1px solid var(--border);
+        background: var(--panel-2);
+        color: var(--muted);
+      }
+      .badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.08); }
+      .badge.teal { color: var(--teal); border-color: rgba(83, 174, 168, 0.4); background: rgba(83, 174, 168, 0.1); }
+      .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.08); }
+      .badge.err { color: var(--err); border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.08); }
+      .rpc-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      input, select, textarea {
+        background: #0d1018;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 9px;
+        font-family: var(--mono);
+        font-size: 12px;
+      }
+      input:focus, select:focus { outline: none; border-color: var(--teal); }
+      button {
+        cursor: pointer;
+        border: 1px solid var(--border);
+        background: var(--panel-2);
+        color: var(--text);
+        border-radius: 6px;
+        padding: 6px 11px;
+        font-size: 12px;
+        font-weight: 600;
+        transition: background 0.12s, border-color 0.12s;
+      }
+      button:hover:not(:disabled) { border-color: var(--teal); background: #1e2636; }
+      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      button.primary:hover:not(:disabled) { background: #d05819; }
+      button.teal { background: rgba(83, 174, 168, 0.18); border-color: rgba(83, 174, 168, 0.5); color: #9ae6e0; }
+      button.danger { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.45); color: #fca5a5; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      nav.tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 10px 20px;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+      }
+      nav.tabs button.active {
+        background: rgba(83, 174, 168, 0.16);
+        border-color: var(--teal);
+        color: #fff;
+      }
+      main {
+        max-width: 1280px;
+        margin: 0 auto;
+        padding: 18px 20px 48px;
+      }
+      .tab-panel { display: none; flex-direction: column; gap: 16px; }
+      .tab-panel.active { display: flex; }
+      .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+      .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 14px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .card h3 {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+      .stat-val { font-family: var(--mono); font-size: 18px; font-weight: 700; margin-top: 2px; }
+      .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+      .muted { color: var(--muted); }
+      .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 140px; }
+      .field label { font-size: 11px; color: var(--muted); }
+      pre.log {
+        margin: 0;
+        background: #080a0f;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-family: var(--mono);
+        font-size: 11.5px;
+        max-height: 280px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+      th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+      th { color: var(--muted); font-weight: 600; }
+      .banner {
+        padding: 9px 12px;
+        border-radius: 8px;
+        font-family: var(--mono);
+        font-size: 12px;
+        border: 1px solid var(--border);
+        background: var(--panel-2);
+        display: none;
+      }
+      .banner.show { display: block; }
+      .banner.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--ok); }
+      .banner.err { border-color: rgba(248, 113, 113, 0.45); color: var(--err); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span>Penumbra 2 · Dev & Testing Dashboard</span>
+        <span class="badge warn">TESTNET / QA ONLY · SEPARATE FROM VEIL</span>
+        <span id="conn-badge" class="badge">Connecting…</span>
+      </div>
+      <div class="rpc-bar">
+        <label class="muted" for="rpc-url">PQ RPC</label>
+        <input id="rpc-url" style="width: 220px" value="http://127.0.0.1:26657" />
+        <button id="btn-refresh">Refresh</button>
+      </div>
+    </header>
+
+    <nav class="tabs">
+      <button class="active" data-tab="overview">1. Simplex · ZODA · Tape</button>
+      <button data-tab="prover">2. PQ WASM · R1CS Prover</button>
+      <button data-tab="vaults">3. 67-of-100 Vaults & Q-Day Drills</button>
+      <button data-tab="evm">4. Multi-Chain EVM Testnet Bridge</button>
+      <button data-tab="launchpad">5. Sniper-Race & Registry QA</button>
+    </nav>
+
+    <main>
+      <div id="global-banner" class="banner"></div>
+
+      <!-- TAB 1: OVERVIEW -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="grid-4" id="overview-stats"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>
+              <span>ZODA Light-Client DA Verification</span>
+              <button class="teal" id="btn-zoda">Verify Latest Block DA</button>
+            </h3>
+            <pre class="log" id="zoda-out">Click "Verify Latest Block DA" to run GET /zoda_verify_latest.</pre>
+          </div>
+          <div class="card">
+            <h3>
+              <span>Live Chain Tape (GET /chain/tape)</span>
+              <span class="badge" id="tape-count">0 events</span>
+            </h3>
+            <div style="max-height: 280px; overflow: auto">
+              <table>
+                <thead><tr><th>#</th><th>Kind</th><th>Detail</th></tr></thead>
+                <tbody id="tape-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span>Raw /status Snapshot</span></h3>
+          <pre class="log" id="status-json">Loading…</pre>
+        </div>
+      </section>
+
+      <!-- TAB 2: PQ WASM PROVER -->
+      <section id="tab-prover" class="tab-panel">
+        <div class="card">
+          <h3>
+            <span>Browser Ligerito HVZK + Binary-Field R1CS Zero-Check Prover</span>
+            <span id="wasm-badge" class="badge">Loading pq-wasm…</span>
+          </h3>
+          <div class="row">
+            <div class="field">
+              <label>Ephemeral Test Wallet Address</label>
+              <input id="pq-addr" readonly />
+            </div>
+            <div class="field" style="max-width: 180px">
+              <label>Proof Profile</label>
+              <select id="pq-qrom">
+                <option value="false">Fast128 (Interactive)</option>
+                <option value="true">Qrom128 (QROM-128)</option>
+              </select>
+            </div>
+            <div class="field" style="max-width: 140px">
+              <label>Asset</label>
+              <input id="pq-asset" value="upenumbra" />
+            </div>
+            <div class="field" style="max-width: 140px">
+              <label>Amount (base units)</label>
+              <input id="pq-amount" value="250000" />
+            </div>
+          </div>
+          <div class="row">
+            <button class="primary" id="btn-pq-migrate">Prove & Submit Migrate Tx</button>
+            <button class="teal" id="btn-pq-swap">Prove & Submit Swap (→ USDC)</button>
+            <button id="btn-pq-spend">Prove & Submit Shielded Spend</button>
+            <button id="btn-pq-reset">Reset Ephemeral Test Seed</button>
+          </div>
+          <div class="muted mono" id="pq-notes-summary">Local test notes: 0</div>
+          <pre class="log" id="prover-log">Ready. Load a test note via "Prove & Submit Migrate Tx" first.</pre>
+        </div>
+      </section>
+
+      <!-- TAB 3: QUANTUM-RECOVERABLE VAULTS & Q-DAY DRILLS -->
+      <section id="tab-vaults" class="tab-panel">
+        <div class="grid-4" id="vault-stats"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>
+              <span>Q-Day Emergency Recovery Drill (Ligerito QROM-128)</span>
+              <span class="badge teal">67-of-100 · Quantum-Recoverable</span>
+            </h3>
+            <div class="row">
+              <div class="field">
+                <label>Recovery Destination PQ Address</label>
+                <input id="qday-dest" value="penumbra2_pq_qday_recovery_vault_01" />
+              </div>
+            </div>
+            <div class="row">
+              <button class="primary" id="btn-qday-zec">Run Zcash Orchard Q-Day Drill</button>
+              <button class="teal" id="btn-qday-btc">Run Bitcoin Taproot Q-Day Drill</button>
+            </div>
+            <pre class="log" id="qday-log">No Q-Day recovery drill executed yet.</pre>
+          </div>
+
+          <div class="card">
+            <h3><span>Simulate ZEC / BTC Deposit & FROST Withdrawal</span></h3>
+            <div class="row">
+              <div class="field" style="max-width: 130px">
+                <label>Chain</label>
+                <select id="frost-chain">
+                  <option value="zcash">Zcash (ZEC)</option>
+                  <option value="bitcoin">Bitcoin (BTC)</option>
+                </select>
+              </div>
+              <div class="field" style="max-width: 140px">
+                <label>Amount (sats / zats)</label>
+                <input id="frost-amount" value="50000000" />
+              </div>
+              <div class="field">
+                <label>Destination / Recipient</label>
+                <input id="frost-dest" value="u1testrecipientaddr000000000000" />
+              </div>
+            </div>
+            <div class="row">
+              <button class="teal" id="btn-frost-dep">Test Deposit</button>
+              <button id="btn-frost-wd">Test 67-of-100 FROST Withdraw</button>
+            </div>
+            <pre class="log" id="frost-log">Idle.</pre>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3><span>2-of-3 Nested Escrow Dispute Room Tester</span></h3>
+            <div class="row">
+              <div class="field">
+                <label>Room Label</label>
+                <input id="room-label" value="ZK Poker Table #1" />
+              </div>
+              <div class="field" style="max-width: 140px">
+                <label>Pot (sats)</label>
+                <input id="room-pot" value="10000000" />
+              </div>
+              <button class="teal" id="btn-room-open">Open 2-of-3 Room</button>
+            </div>
+            <div id="rooms-list" class="mono muted">No open rooms.</div>
+          </div>
+
+          <div class="card">
+            <h3><span>Validator Keyless Vault · Proxy Operator NFT Tester</span></h3>
+            <div class="row">
+              <div class="field" style="max-width: 120px">
+                <label>Validator Index</label>
+                <input id="proxy-idx" type="number" value="0" min="0" max="6" />
+              </div>
+              <div class="field">
+                <label>Operator Label</label>
+                <input id="proxy-label" value="hot-signer-v2" />
+              </div>
+            </div>
+            <div class="row">
+              <button class="teal" id="btn-proxy-rotate">Rotate Operator NFT</button>
+              <button class="danger" id="btn-proxy-slash">Simulate Double-Sign Slash</button>
+            </div>
+            <pre class="log" id="proxy-log">Idle.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: MULTI-CHAIN EVM BRIDGE -->
+      <section id="tab-evm" class="tab-panel">
+        <div class="grid-4" id="evm-chains-grid"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h3><span>EVM Testnet Deposit & Replay Attack Tester</span></h3>
+            <div class="row">
+              <div class="field">
+                <label>Chain</label>
+                <select id="evm-chain">
+                  <option value="11155111">Ethereum Sepolia (11155111)</option>
+                  <option value="84532">Base Sepolia (84532)</option>
+                  <option value="421614">Arbitrum Sepolia (421614)</option>
+                  <option value="97">BNB Smart Chain Testnet (97)</option>
+                </select>
+              </div>
+              <div class="field" style="max-width: 100px">
+                <label>Asset</label>
+                <input id="evm-asset" value="USDC" />
+              </div>
+              <div class="field" style="max-width: 140px">
+                <label>Amount (micro)</label>
+                <input id="evm-amount" value="250000000" />
+              </div>
+            </div>
+            <div class="row">
+              <div class="field">
+                <label>Tx Hash (optional 0x…)</label>
+                <input id="evm-txhash" placeholder="0x… (auto if blank)" />
+              </div>
+              <label style="display:flex;align-items:center;gap:6px;margin-top:16px">
+                <input id="evm-live-rpc" type="checkbox" /> Verify live JSON-RPC
+              </label>
+            </div>
+            <div class="row">
+              <button class="primary" id="btn-evm-dep">Submit EVM Deposit</button>
+              <button class="danger" id="btn-evm-replay">Test Duplicate Replay (Expect 400)</button>
+            </div>
+            <pre class="log" id="evm-dep-log">Idle.</pre>
+          </div>
+
+          <div class="card">
+            <h3><span>EVM Outbound Withdraw + QMDB BLAKE3 MMR Proof</span></h3>
+            <div class="row">
+              <div class="field">
+                <label>Recipient EVM Address (0x…)</label>
+                <input id="evm-wd-dest" value="0x1111111111111111111111111111111111111111" />
+              </div>
+              <div class="field" style="max-width: 140px">
+                <label>Amount (micro)</label>
+                <input id="evm-wd-amt" value="50000000" />
+              </div>
+            </div>
+            <div class="row">
+              <button class="teal" id="btn-evm-wd">Withdraw & Verify BLAKE3 MMR</button>
+            </div>
+            <pre class="log" id="evm-wd-log">Idle.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: SNIPER-RACE & REGISTRY QA -->
+      <section id="tab-launchpad" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h3>
+              <span>Uniform Batch Auction Sniper-Race Proof Test</span>
+              <button class="primary" id="btn-sniper-race">Run Simulated Sniper Race</button>
+            </h3>
+            <div class="row">
+              <div class="field">
+                <label>Launched Token</label>
+                <select id="launch-token-select"></select>
+              </div>
+              <div class="field" style="max-width: 140px">
+                <label>Buy Quote Amount (micro)</label>
+                <input id="launch-buy-amt" value="5000000" />
+              </div>
+            </div>
+            <pre class="log" id="sniper-log">Submits a user buy + simulated sniper bot in the same 3 s Simplex slot and verifies identical uniform clearing prices.</pre>
+          </div>
+
+          <div class="card">
+            <h3><span>On-Chain Token Registry (GET /registry.json)</span></h3>
+            <pre class="log" id="registry-json">Loading…</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
