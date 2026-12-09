@@ -7,6 +7,7 @@ pub mod evm_bridge;
 pub mod launchpad;
 pub mod market;
 pub mod p2p;
+pub mod perps;
 pub mod pq_transport;
 pub mod proxy;
 pub mod qmdb;
@@ -33,8 +34,8 @@ pub use evm_bridge::{
 pub use launchpad::{
     BatchFillReceipt, BatchOrder, ChainTapeEvent, CharterMode, CurveTranche, CurveType,
     DerivativeKind, DerivativePosition, DividendDeclaration, GovernanceAction, LaunchedToken,
-    LaunchpadError, TokenCandle, TokenLaunchParams, TokenLaunchpad, TokenProposal, VocCharterState,
-    VocSubscriberEntry,
+    LaunchpadError, LegalEntityAttestation, TokenCandle, TokenLaunchParams, TokenLaunchpad,
+    TokenProposal, VocCharterState, VocSubscriberEntry,
 };
 pub use market::{
     swap_asset_to_quote, swap_to_um_micro, BuyListingReceipt, CreateListingParams,
@@ -44,6 +45,9 @@ pub use market::{
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
     spawn_p2p_simplex_node,
+};
+pub use perps::{
+    PerpError, PerpMarket, PerpPositionHandle, PerpProofSummary, PerpSnapshot, ShieldedPerpEngine,
 };
 pub use proxy::{
     derive_keyless_vault_id, derive_operator_nft_asset_id, EscrowOperatorNft, EscrowProxyRegistry,

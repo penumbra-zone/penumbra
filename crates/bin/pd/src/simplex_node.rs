@@ -28,8 +28,8 @@ use penumbra_consensus_simplex::{
     SimplexValidatorNode, StakeWeightedAllocation, TokenLaunchParams, TokenLaunchpad,
     TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
     ZodaEncodedBlock, RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt,
-    CreateListingParams, EncryptedListing, EncryptedMarketplace, MarketOrder, VendorProfile,
-    swap_asset_to_quote, SETTLEMENT_FEE_BPS,
+    CreateListingParams, EncryptedListing, EncryptedMarketplace, MarketOrder, PerpSnapshot,
+    ShieldedPerpEngine, VendorProfile, swap_asset_to_quote, SETTLEMENT_FEE_BPS,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -590,6 +590,16 @@ struct LaunchSettleDerivativeRequest {
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct LaunchAttachLegalRequest {
+    token_id: String,
+    jurisdiction: String,
+    entity_name: String,
+    file_number: String,
+    registered_agent: String,
+    formation_order_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct LaunchTradeRequest {
     token_id: String,
     trader: Option<String>,
@@ -636,6 +646,31 @@ struct LaunchAddLpRequest {
     quote_reserve: u64,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct PerpOpenRequest {
+    market_id: String,
+    is_long: bool,
+    margin_micro: u64,
+    leverage_x: f64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PerpAddMarginRequest {
+    position_id: u64,
+    added_margin_micro: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PerpCloseRequest {
+    position_id: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PerpMarkUpdateRequest {
+    market_id: String,
+    mark_price_micro: u64,
+}
+
 struct PqBridgeState {
     pool: PqShieldedPool,
     zcash_frost: ZcashFrostCommittee,
@@ -659,6 +694,7 @@ struct PqBridgeState {
     migration_receipts: Vec<PoolMigrateReceiptDto>,
     migration_seq: u64,
     launchpad: TokenLaunchpad,
+    perps: ShieldedPerpEngine,
     market_state_path: PathBuf,
     marketplace: EncryptedMarketplace,
     registry: OnChainRegistry,
@@ -2747,6 +2783,15 @@ async fn handle_launch_create(
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
     let tape_msg = if tok.charter_mode == CharterMode::PermanentCapital {
+        let mid = format!("{}-{}", tok.symbol, tok.quote_asset);
+        g.perps.register_market(
+            &mid,
+            &tok.symbol,
+            &tok.quote_asset,
+            tok.spot_price_micro,
+            5,
+            Some(tok.token_id.clone()),
+        );
         format!("Chartered permanent-capital ${} · open subscription", tok.symbol)
     } else {
         format!("Fair launched ${} · LP burned", tok.symbol)
@@ -2914,6 +2959,43 @@ async fn handle_launch_derivative_settle(
     Ok(Json(tok))
 }
 
+async fn handle_launch_attach_legal(
+    State(st): State<PqHttpState>,
+    Json(req): Json<LaunchAttachLegalRequest>,
+) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let tok = g
+        .launchpad
+        .attest_legal_entity(
+            &req.token_id,
+            req.jurisdiction,
+            req.entity_name,
+            req.file_number,
+            req.registered_agent,
+            req.formation_order_id,
+            height,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some(ref le) = tok.legal_entity {
+        push_tape(
+            &mut g,
+            "legal",
+            &tok.symbol,
+            &tok.quote_asset,
+            format!(
+                "Legal wrapper attested: {} ({}, #{})",
+                le.entity_name, le.jurisdiction, le.file_number
+            ),
+            Some(tok.token_id.clone()),
+        );
+    }
+    Ok(Json(tok))
+}
+
 async fn handle_launch_trade(
     State(st): State<PqHttpState>,
     Json(req): Json<LaunchTradeRequest>,
@@ -2951,6 +3033,9 @@ async fn handle_launch_trade(
     if token.progress_pct >= 99.9 {
         let _ = g.registry.promote_to_verified(&token.asset_id);
     }
+    // Keep any matching Syndicate Perp market mark price & anonymous liquidation buckets synced with spot!
+    let perp_mkt_id = format!("{}-{}", token.symbol, token.quote_asset);
+    let _ = g.perps.update_mark_and_sweep(&perp_mkt_id, token.spot_price_micro);
     if let Some(last) = fills.last() {
         let side = if last.is_buy { "buy" } else { "sell" };
         let summary = if last.is_buy {
@@ -3257,6 +3342,141 @@ async fn handle_market_confirm(
         order.syndicate_token_id.clone(),
     );
     Ok(Json(order))
+}
+
+async fn handle_perps_markets(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<PerpSnapshot>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(g.perps.snapshot()))
+}
+
+async fn handle_perps_open(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PerpOpenRequest>,
+) -> std::result::Result<Json<PerpSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let (pos, syndicate_fee) = g
+        .perps
+        .open_position(
+            &req.market_id,
+            req.is_long,
+            req.margin_micro,
+            req.leverage_x,
+            height,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some((ref tid, fee_share)) = syndicate_fee {
+        if fee_share > 0 {
+            let _ = g.launchpad.credit_storefront_revenue(tid, fee_share);
+        }
+    }
+    let side = if pos.is_long { "LONG" } else { "SHORT" };
+    push_tape(
+        &mut g,
+        "perp",
+        &pos.market_id,
+        "USDC",
+        format!(
+            "Opened {:.1}x {} #{} ({:.2} margin · Ligerito verified in {:.1}ms)",
+            pos.leverage_x,
+            side,
+            pos.id,
+            pos.margin_micro as f64 / 1_000_000.0,
+            pos.prove_ms
+        ),
+        syndicate_fee.map(|(tid, _)| tid),
+    );
+    Ok(Json(g.perps.snapshot()))
+}
+
+async fn handle_perps_margin(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PerpAddMarginRequest>,
+) -> std::result::Result<Json<PerpSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let pos = g
+        .perps
+        .add_margin(req.position_id, req.added_margin_micro)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "perp",
+        &pos.market_id,
+        "USDC",
+        format!(
+            "Added +{:.2} isolated margin to #{} · Ligerito re-proved ({:.1}ms)",
+            req.added_margin_micro as f64 / 1_000_000.0,
+            pos.id,
+            pos.prove_ms
+        ),
+        None,
+    );
+    Ok(Json(g.perps.snapshot()))
+}
+
+async fn handle_perps_close(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PerpCloseRequest>,
+) -> std::result::Result<Json<PerpSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let pos = g
+        .perps
+        .close_position(req.position_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "perp",
+        &pos.market_id,
+        "USDC",
+        format!(
+            "Closed perp #{} ({}) PnL {:+.2} USDC · payout {:.2}",
+            pos.id,
+            pos.status,
+            pos.realized_pnl_micro as f64 / 1_000_000.0,
+            pos.payout_micro as f64 / 1_000_000.0
+        ),
+        None,
+    );
+    Ok(Json(g.perps.snapshot()))
+}
+
+async fn handle_perps_mark(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PerpMarkUpdateRequest>,
+) -> std::result::Result<Json<PerpSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let liqs = g
+        .perps
+        .update_mark_and_sweep(&req.market_id, req.mark_price_micro)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !liqs.is_empty() {
+        push_tape(
+            &mut g,
+            "perp",
+            &req.market_id,
+            "USDC",
+            format!("Auto-liquidated {} anonymous bucket(s) at mark {:.5}", liqs.len(), req.mark_price_micro as f64 / 1_000_000.0),
+            None,
+        );
+    }
+    Ok(Json(g.perps.snapshot()))
 }
 
 async fn handle_market_dispute(
@@ -3908,6 +4128,16 @@ pub async fn run_simplex_node(
                 quote_amount: 25_000_000,
             },
         );
+        // Pre-attach a Delaware DAO LLC statutory wrapper onto flagship $VOC so users see a wrapped Syndicate
+        let _ = launchpad.attest_legal_entity(
+            &voc.token_id,
+            "Delaware DAO LLC (§ 18-1101)".to_string(),
+            "East Indies Shielded Co. LLC".to_string(),
+            "DE-7492018".to_string(),
+            "wilmington-dao-agents".to_string(),
+            None,
+            1,
+        );
     }
 
     // Second flagship Syndicate: Open Prover Cooperative ($COMPUTE) — permanent-capital compute syndicate
@@ -4211,6 +4441,70 @@ pub async fn run_simplex_node(
             let mut m = EncryptedMarketplace::new(market_vss_cfg);
             let _ = m.create_listing(
                 CreateListingParams {
+                    title: "Delaware DAO LLC Formation + 1-Yr Registered Agent".to_string(),
+                    description: "Wilmington, DE registered agent & filing specialist. Forms a Delaware LLC under § 18-1101 referencing your Penumbra Launchpad coin, keyless treasury vault, and shielded shareholder votes. Includes Certificate of Formation + EIN filing packet.".to_string(),
+                    category: "Legal / Entity Formation".to_string(),
+                    seller_label: "wilmington-dao-agents".to_string(),
+                    price_micro: 490_000_000,
+                    quote_asset: "USDC".to_string(),
+                    seller_bond_micro: 600_000_000, // auto-swapped to 1,200 UM slashable bond!
+                    bond_asset: Some("USDC".to_string()),
+                    syndicate_token_id: None,
+                    quantity_total: 100,
+                    secret_payload: "DE-AGENT=Wilmington DAO Agents LLC (1209 Orange St, Wilmington, DE 19801) | INTAKE_TOKEN=DE-181101-8842 | SIGNAL=https://intake.wilmingtondao.example/de8842 | FILE_EST=24h".to_string(),
+                },
+                boot_ms.saturating_sub(18 * 60_000),
+            );
+            let _ = m.create_listing(
+                CreateListingParams {
+                    title: "Delaware Corporate Counsel — § 18-1101 DAO Operating Agreement".to_string(),
+                    description: "Licensed Delaware corporate attorney offering fixed-fee drafting & review of a custom DAO LLC Operating Agreement binding permanent capital, non-redeemable treasury rules, and limited-liability share transfers.".to_string(),
+                    category: "Legal / Entity Formation".to_string(),
+                    seller_label: "brandywine-counsel-de".to_string(),
+                    price_micro: 350_000_000,
+                    quote_asset: "USDC".to_string(),
+                    seller_bond_micro: 500_000_000,
+                    bond_asset: Some("USDC".to_string()),
+                    syndicate_token_id: None,
+                    quantity_total: 50,
+                    secret_payload: "COUNSEL=Brandywine Corporate Counsel (DE Bar #64102) | ENGAGEMENT_KEY=DE-OA-3921 | MATRIX=@counsel:brandywine.example".to_string(),
+                },
+                boot_ms.saturating_sub(17 * 60_000),
+            );
+            let _ = m.create_listing(
+                CreateListingParams {
+                    title: "Wyoming DUNA / DAO LLC Filing + Registered Agent".to_string(),
+                    description: "Cheyenne, WY statutory specialist for Wyoming DUNA (W.S. § 17-32) and DAO LLC (W.S. § 17-31) wrappers with member limited liability and federal tax-clarity filing.".to_string(),
+                    category: "Legal / Entity Formation".to_string(),
+                    seller_label: "cheyenne-duna-desk".to_string(),
+                    price_micro: 390_000_000,
+                    quote_asset: "USDC".to_string(),
+                    seller_bond_micro: 500_000_000,
+                    bond_asset: Some("USDC".to_string()),
+                    syndicate_token_id: None,
+                    quantity_total: 75,
+                    secret_payload: "WY-AGENT=Cheyenne DUNA Desk (1712 Pioneer Ave, Cheyenne, WY) | DUNA_INTAKE=WY-1732-5519 | CONTACT=https://desk.wyoduna.example/5519".to_string(),
+                },
+                boot_ms.saturating_sub(16 * 60_000),
+            );
+            let _ = m.create_listing(
+                CreateListingParams {
+                    title: "Marshall Islands DAO LLC (MIDAO) Formation & Agent".to_string(),
+                    description: "Borderless non-profit or for-profit DAO LLC under Marshall Islands statute with explicit recognition of on-chain governance and zero US nexus required.".to_string(),
+                    category: "Legal / Entity Formation".to_string(),
+                    seller_label: "majuro-midao-agents".to_string(),
+                    price_micro: 650_000_000,
+                    quote_asset: "USDC".to_string(),
+                    seller_bond_micro: 750_000_000,
+                    bond_asset: Some("USDC".to_string()),
+                    syndicate_token_id: None,
+                    quantity_total: 40,
+                    secret_payload: "MH-AGENT=Majuro MIDAO Filing Desk | REF=MIDAO-2026-4410 | PORTAL=https://midao-intake.example/4410".to_string(),
+                },
+                boot_ms.saturating_sub(15 * 60_000),
+            );
+            let _ = m.create_listing(
+                CreateListingParams {
                     title: "GPU Prover Cluster · 30-Day API Pass".to_string(),
                     description: "Dedicated high-speed proving endpoint and API credentials delivered instantly upon purchase. 99% net revenue flows to $COMPUTE syndicate treasury.".to_string(),
                     category: "Software / Keys".to_string(),
@@ -4293,6 +4587,25 @@ pub async fn run_simplex_node(
         }
     };
 
+    // Seed Ligerito-verified Shielded Isolated-Margin Perpetuals engine (core DEX + Syndicate coins)
+    let mut perps = ShieldedPerpEngine::new();
+    for tok in launchpad.tokens.values() {
+        if tok.charter_mode == CharterMode::PermanentCapital {
+            let mid = format!("{}-{}", tok.symbol, tok.quote_asset);
+            perps.register_market(
+                &mid,
+                &tok.symbol,
+                &tok.quote_asset,
+                tok.spot_price_micro,
+                5,
+                Some(tok.token_id.clone()),
+            );
+        }
+    }
+    let _ = perps.open_position("UM-USDC", true, 50_000_000, 4.0, 5);
+    let _ = perps.open_position("pBTC-USDC", false, 80_000_000, 5.0, 6);
+    let _ = perps.open_position("VOC-USDC", true, 25_000_000, 3.0, 7);
+
     let tm_bridge = SimplexTendermintBridge::new(&chain_id, validators)?;
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
@@ -4317,6 +4630,7 @@ pub async fn run_simplex_node(
         migration_receipts: Vec::new(),
         migration_seq: 0,
         launchpad,
+        perps,
         market_state_path,
         marketplace,
         registry,
@@ -4920,6 +5234,12 @@ pub async fn run_simplex_node(
         .route("/launch/finalize", post(handle_launch_finalize))
         .route("/launch/derivative/open", post(handle_launch_derivative_open))
         .route("/launch/derivative/settle", post(handle_launch_derivative_settle))
+        .route("/launch/legal", post(handle_launch_attach_legal))
+        .route("/perps/markets", get(handle_perps_markets))
+        .route("/perps/open", post(handle_perps_open))
+        .route("/perps/margin", post(handle_perps_margin))
+        .route("/perps/close", post(handle_perps_close))
+        .route("/perps/mark", post(handle_perps_mark))
         .route("/market/listings", get(handle_market_listings))
         .route("/market/vendors", get(handle_market_vendors))
         .route("/market/create", post(handle_market_create))

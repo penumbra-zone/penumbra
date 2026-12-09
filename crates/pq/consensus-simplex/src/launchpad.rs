@@ -68,6 +68,18 @@ pub struct DividendDeclaration {
     pub note: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LegalEntityAttestation {
+    pub jurisdiction: String,
+    pub entity_name: String,
+    pub file_number: String,
+    pub registered_agent: String,
+    pub operating_agreement_hash: String,
+    pub attested_height: u64,
+    #[serde(default)]
+    pub formation_order_id: Option<String>,
+}
+
 /// 1602 VOC Joint-Stock Charter state: permanent non-redeemable capital, open uniform-price IPO,
 /// freely transferable shielded shares, and pro-rata dividend distributions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -187,6 +199,14 @@ pub enum GovernanceAction {
     DeclareDividend {
         quote_amount: u64,
     },
+    /// Attach or update a real-world statutory legal wrapper (e.g. Delaware DAO LLC § 18-1101,
+    /// Wyoming DUNA, or Marshall Islands DAO LLC) on the Syndicate's on-chain charter.
+    AttachLegalWrapper {
+        jurisdiction: String,
+        entity_name: String,
+        file_number: String,
+        registered_agent: String,
+    },
 }
 
 /// Shielded token governance proposal over a coin's keyless treasury.
@@ -291,6 +311,10 @@ pub struct LaunchedToken {
     /// Cumulative net revenue routed into this syndicate's keyless treasury from linked encrypted storefronts.
     #[serde(default)]
     pub storefront_revenue_quote: u64,
+    /// Optional real-world statutory legal wrapper attached to this Syndicate Launchpad coin
+    /// (e.g., Delaware DAO LLC under § 18-1101, Wyoming DUNA, Marshall Islands DAO LLC).
+    #[serde(default)]
+    pub legal_entity: Option<LegalEntityAttestation>,
 }
 
 /// Parameters to fair-launch a new sniper-proof bonding-curve token.
@@ -474,6 +498,7 @@ impl TokenLaunchpad {
             voc_charter,
             derivatives: Vec::new(),
             storefront_revenue_quote: 0,
+            legal_entity: None,
         };
         self.tokens.insert(token_id, token.clone());
         Ok(token)
@@ -979,6 +1004,30 @@ impl TokenLaunchpad {
                     token.quote_asset, token.quote_asset
                 )
             }
+            GovernanceAction::AttachLegalWrapper {
+                jurisdiction,
+                entity_name,
+                file_number,
+                registered_agent,
+            } => {
+                let oa_hash = hex::encode(blake3_hash(
+                    b"penumbra2-syndicate-legal-oa-v1",
+                    format!("{}:{jurisdiction}:{entity_name}:{file_number}:{registered_agent}", token.token_id)
+                        .as_bytes(),
+                ));
+                token.legal_entity = Some(LegalEntityAttestation {
+                    jurisdiction: jurisdiction.clone(),
+                    entity_name: entity_name.clone(),
+                    file_number: file_number.clone(),
+                    registered_agent: registered_agent.clone(),
+                    operating_agreement_hash: oa_hash,
+                    attested_height: 0,
+                    formation_order_id: None,
+                });
+                format!(
+                    "Attached legal wrapper: {entity_name} ({jurisdiction}, File #{file_number}, Agent: {registered_agent})"
+                )
+            }
         };
 
         let prop = &mut token.proposals[idx];
@@ -1230,6 +1279,48 @@ impl TokenLaunchpad {
         token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(net_quote_micro);
         token.storefront_revenue_quote = token.storefront_revenue_quote.saturating_add(net_quote_micro);
         Some((token.symbol.clone(), token.quote_asset.clone()))
+    }
+
+    /// Record a real-world statutory legal entity wrapper (e.g. Delaware DAO LLC § 18-1101)
+    /// directly onto a Launchpad Syndicate coin's on-chain charter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attest_legal_entity(
+        &mut self,
+        token_id: &str,
+        jurisdiction: String,
+        entity_name: String,
+        file_number: String,
+        registered_agent: String,
+        formation_order_id: Option<String>,
+        height: u64,
+    ) -> Result<LaunchedToken, LaunchpadError> {
+        let j = jurisdiction.trim().to_string();
+        let e = entity_name.trim().to_string();
+        let f = file_number.trim().to_string();
+        let a = registered_agent.trim().to_string();
+        if j.is_empty() || e.is_empty() || f.is_empty() || a.is_empty() {
+            return Err(LaunchpadError::InvalidParams(
+                "jurisdiction, entity_name, file_number, and registered_agent are required".into(),
+            ));
+        }
+        let token = self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        let oa_hash = hex::encode(blake3_hash(
+            b"penumbra2-syndicate-legal-oa-v1",
+            format!("{token_id}:{j}:{e}:{f}:{a}").as_bytes(),
+        ));
+        token.legal_entity = Some(LegalEntityAttestation {
+            jurisdiction: j,
+            entity_name: e,
+            file_number: f,
+            registered_agent: a,
+            operating_agreement_hash: oa_hash,
+            attested_height: height,
+            formation_order_id,
+        });
+        Ok(token.clone())
     }
 }
 
