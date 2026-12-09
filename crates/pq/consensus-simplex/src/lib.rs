@@ -5,6 +5,7 @@ pub mod custody;
 pub mod escrow;
 pub mod evm_bridge;
 pub mod launchpad;
+pub mod market;
 pub mod p2p;
 pub mod pq_transport;
 pub mod proxy;
@@ -32,6 +33,10 @@ pub use evm_bridge::{
 pub use launchpad::{
     BatchFillReceipt, BatchOrder, ChainTapeEvent, CurveTranche, CurveType, GovernanceAction,
     LaunchedToken, LaunchpadError, TokenCandle, TokenLaunchParams, TokenLaunchpad, TokenProposal,
+};
+pub use market::{
+    BuyListingReceipt, CreateListingParams, EncryptedListing, EncryptedMarketplace, MarketError,
+    MarketOrder, MarketOrderStatus, SellerReputation, ALLOWED_MARKET_QUOTES,
 };
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
@@ -65,8 +70,9 @@ pub use simplex::{
     SimplexValidatorNode, ValidatorIdentity,
 };
 pub use zoda::{
-    encode_block_da, reconstruct_and_verify, verify_shard, ZodaConfig, ZodaEncodedBlock, ZodaError,
-    ZodaShard,
+    encode_block_da, encode_vss, encode_vss_with_seed, reconstruct_and_verify, reconstruct_vss,
+    verify_shard, verify_vss_shard, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard,
+    ZodaVssCommitment, ZodaVssDeal, ZodaVssShard, ZODA_VSS_CHECKS,
 };
 
 #[cfg(test)]

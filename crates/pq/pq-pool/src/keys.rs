@@ -106,6 +106,15 @@ pub fn derive_epoch_nullifier(nk: &[u8; 32], epoch: u64, note_cm: &NoteCommitmen
     blake3_hash(b"penumbra2-epoch-nf", &buf)
 }
 
+/// Canonical epoch-independent nullifier `BLAKE3("penumbra2-canonical-nf", nk || note_cm)` used
+/// with `SortedEpochNonMembershipProof` to prevent cross-epoch double spends after pruning.
+pub fn derive_canonical_nullifier(nk: &[u8; 32], note_cm: &NoteCommitment) -> Nullifier {
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(nk);
+    buf[32..64].copy_from_slice(note_cm);
+    blake3_hash(b"penumbra2-canonical-nf", &buf)
+}
+
 /// A `penumbra-2` shielded note (committed in `PqStateTree`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PqNote {

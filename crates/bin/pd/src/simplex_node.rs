@@ -26,7 +26,8 @@ use penumbra_consensus_simplex::{
     OnChainRegistrySnapshot, SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode,
     StakeWeightedAllocation, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity,
     ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, RESERVED_TICKERS,
-    SEAT_ALICE, SEAT_BOB,
+    SEAT_ALICE, SEAT_BOB, BuyListingReceipt, CreateListingParams, EncryptedListing,
+    EncryptedMarketplace, MarketOrder,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -444,6 +445,10 @@ struct PoolMigrateRequest {
     recipient_pq_addr: String,
     mode: Option<String>,
     qrom: Option<bool>,
+    /// Optional hex-encoded signed `penumbra-1` transaction burning the legacy shielded note(s).
+    /// When supplied, `pd` verifies & commits the `penumbra-1` burn via `App::deliver_tx_bytes`
+    /// BEFORE admitting the `penumbra-2` `PoolMigrateIn` transaction (fail-closed atomic coupling).
+    v1_burn_tx_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -611,6 +616,7 @@ struct PqBridgeState {
     migration_receipts: Vec<PoolMigrateReceiptDto>,
     migration_seq: u64,
     launchpad: TokenLaunchpad,
+    marketplace: EncryptedMarketplace,
     registry: OnChainRegistry,
     chain_tape: Vec<ChainTapeEvent>,
     next_tape_id: u64,
@@ -669,6 +675,7 @@ struct PendingFaucetMint {
 struct PqHttpState {
     bridge: Arc<Mutex<PqBridgeState>>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
+    v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
 }
 
@@ -2125,6 +2132,49 @@ async fn handle_migrate_pool(
     };
     let use_qrom = req.qrom.unwrap_or(false);
 
+    // If the client provided a signed penumbra-1 burn transaction, execute & verify it against
+    // `penumbra_sdk_app::App::deliver_tx_bytes` FIRST (fail-closed atomic v1-burn -> v2-mint!).
+    if let Some(ref v1_hex) = req.v1_burn_tx_hex {
+        let clean = v1_hex.trim().trim_start_matches("0x");
+        if !clean.is_empty() {
+            let v1_bytes = hex::decode(clean).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid v1_burn_tx_hex: {e}"),
+                )
+            })?;
+            let (v1_tx_reply, v1_tx_rx_once) = oneshot::channel();
+            st.v1_submit
+                .send((v1_bytes, Some(v1_tx_reply)))
+                .map_err(|_| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "simplex driver stopped".to_string(),
+                    )
+                })?;
+            let v1_res = tokio::time::timeout(Duration::from_secs(20), v1_tx_rx_once)
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "timed out waiting for penumbra-1 burn tx".to_string(),
+                    )
+                })?
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "driver dropped penumbra-1 burn reply".to_string(),
+                    )
+                })?;
+            if let Err(err_msg) = v1_res {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("penumbra-1 burn tx rejected (aborted v2 mint): {err_msg}"),
+                ));
+            }
+        }
+    }
+
     let (epoch, state_tree, base_seq) = {
         let mut g = st
             .bridge
@@ -2700,6 +2750,165 @@ async fn handle_launch_execute(
     Ok(Json(prop))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct MarketBuyRequest {
+    listing_id: String,
+    buyer_label: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketConfirmRequest {
+    order_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketDisputeRequest {
+    order_id: String,
+    reason: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct MarketListResponse {
+    listings: Vec<EncryptedListing>,
+    orders: Vec<MarketOrder>,
+    zoda_vss_k: usize,
+    zoda_vss_n: usize,
+}
+
+async fn handle_market_listings(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<MarketListResponse>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    Ok(Json(MarketListResponse {
+        listings: g.marketplace.list_public(),
+        orders: g.marketplace.list_orders(),
+        zoda_vss_k: g.zoda_cfg.k,
+        zoda_vss_n: g.zoda_cfg.n,
+    }))
+}
+
+async fn handle_market_create(
+    State(st): State<PqHttpState>,
+    Json(req): Json<CreateListingParams>,
+) -> std::result::Result<Json<EncryptedListing>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let listing = g
+        .marketplace
+        .create_listing(req, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "market",
+        &listing.nft_asset_id,
+        &listing.quote_asset,
+        format!(
+            "Listed '{}' ({:.2} {} · ZODA-VSS {}/{})",
+            listing.title,
+            listing.price_micro as f64 / 1_000_000.0,
+            listing.quote_asset,
+            listing.vss_threshold_k,
+            listing.vss_total_n
+        ),
+        None,
+    );
+    Ok(Json(listing))
+}
+
+async fn handle_market_buy(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketBuyRequest>,
+) -> std::result::Result<Json<BuyListingReceipt>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let receipt = g
+        .marketplace
+        .buy_listing(
+            &req.listing_id,
+            req.buyer_label.unwrap_or_else(|| "shielded-buyer".to_string()),
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let total_n = g.zoda_cfg.n;
+    push_tape(
+        &mut g,
+        "market",
+        &receipt.order.nft_asset_id,
+        &receipt.order.quote_asset,
+        format!(
+            "Escrow funded {} · {}/{} VSS shards released -> '{}'",
+            receipt.order.order_id,
+            receipt.order.vss_shards_released,
+            total_n,
+            receipt.order.listing_title
+        ),
+        None,
+    );
+    Ok(Json(receipt))
+}
+
+async fn handle_market_confirm(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketConfirmRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let order = g
+        .marketplace
+        .confirm_delivery(&req.order_id, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "market",
+        &order.nft_asset_id,
+        &order.quote_asset,
+        format!("2-of-3 escrow released {} -> {}", order.order_id, order.seller_label),
+        None,
+    );
+    Ok(Json(order))
+}
+
+async fn handle_market_dispute(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketDisputeRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let order = g
+        .marketplace
+        .dispute_refund(
+            &req.order_id,
+            req.reason.unwrap_or_default(),
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "market",
+        &order.nft_asset_id,
+        &order.quote_asset,
+        format!(
+            "Dispute refunded {} (bond slashed {:.2} {})",
+            order.order_id,
+            order.bond_slashed_micro as f64 / 1_000_000.0,
+            order.quote_asset
+        ),
+        None,
+    );
+    Ok(Json(order))
+}
+
 async fn handle_pq_zoda_verify_latest(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
@@ -2848,13 +3057,29 @@ pub async fn run_simplex_node(
     )
     .map_err(|e| anyhow!("bitcoin QR frost DKG: {e}"))?;
 
-    let mut pq_pool = PqShieldedPool::new();
+    let pq_state_path = data_dir.join("pq_pool_state.postcard");
+    let mut pq_pool = match std::fs::read(&pq_state_path)
+        .ok()
+        .and_then(|bytes| postcard::from_bytes::<PqShieldedPool>(&bytes).ok())
+    {
+        Some(restored) => {
+            tracing::info!(
+                path = %pq_state_path.display(),
+                notes = restored.state_tree.len(),
+                epoch = restored.nullifiers.current_epoch,
+                "restored persisted penumbra-2 PqShieldedPool state from disk"
+            );
+            restored
+        }
+        None => PqShieldedPool::new(),
+    };
     for &(_, denom, cap) in TURNSTILE_ASSETS {
         pq_pool.set_turnstile_cap(asset_id_from_denom(denom), cap);
     }
 
     let (v1_tx_sender, mut v1_tx_rx) =
         mpsc::unbounded_channel::<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>();
+    let v1_tx_sender_http = v1_tx_sender.clone();
     let (pq_tx_sender, mut pq_tx_rx) = mpsc::unbounded_channel::<PendingPqTx>();
     let (faucet_sender, mut faucet_rx) = mpsc::unbounded_channel::<PendingFaucetMint>();
 
@@ -3088,6 +3313,51 @@ pub async fn run_simplex_node(
     let evm_qmdb = penumbra_consensus_simplex::QmdbStore::open(&evm_qmdb_dir)
         .map_err(|e| anyhow!("open evm qmdb: {e}"))?;
 
+    // Seed 3 realistic ZODA-VSS encrypted digital-goods NFT listings!
+    let mut marketplace = EncryptedMarketplace::new(zoda_cfg);
+    let _ = marketplace.create_listing(
+        CreateListingParams {
+            title: "Ligerito GPU Prover Cluster · 30-Day API Pass".to_string(),
+            description: "Dedicated sub-15ms Ligerito HVZK + R1CS proving endpoint credential, ChaCha20-Poly1305 encrypted in ZODA DA with 3-of-7 ZODA-VSS key release.".to_string(),
+            category: "Software / Keys".to_string(),
+            seller_label: "rotko-compute".to_string(),
+            price_micro: 45_000_000,
+            quote_asset: "USDC".to_string(),
+            seller_bond_micro: 100_000_000,
+            quantity_total: 25,
+            secret_payload: "ENDPOINT=https://prover.rotko.net/v2 | API_KEY=pk_live_ligerito_9f8a44c1d2e7 | QUOTA=50000_proofs".to_string(),
+        },
+        boot_ms.saturating_sub(15 * 60_000),
+    );
+    let _ = marketplace.create_listing(
+        CreateListingParams {
+            title: "ZK Poker Sunday High-Roller Private Table Invite".to_string(),
+            description: "Shielded seat voucher + table encryption seed for the 2-of-3 nested Zcash escrow Sunday tournament.".to_string(),
+            category: "Access / Tickets".to_string(),
+            seller_label: "zk-poker-guild".to_string(),
+            price_micro: 1_500_000,
+            quote_asset: "opZEC".to_string(),
+            seller_bond_micro: 5_000_000,
+            quantity_total: 12,
+            secret_payload: "ROOM=zkpoker-sunday-042 | SEAT_TICKET=ZKP-9921-ALPHA | RELAY=wss://relay.zafu.pro/room/zkp042".to_string(),
+        },
+        boot_ms.saturating_sub(10 * 60_000),
+    );
+    let _ = marketplace.create_listing(
+        CreateListingParams {
+            title: "Penumbra v2 Market-Making & Batch-Auction Alpha Report".to_string(),
+            description: "Private quantitative research dataset + historical DEX clearing spread models delivered via ZODA-VSS fair exchange.".to_string(),
+            category: "Research / Data".to_string(),
+            seller_label: "shielded-quant".to_string(),
+            price_micro: 120_000_000,
+            quote_asset: "UM".to_string(),
+            seller_bond_micro: 250_000_000,
+            quantity_total: 50,
+            secret_payload: "REPORT_URI=ipfs://bafybeigpenumbra2quant2026 | DECRYPT_PASS=pq-simplex-alpha-7741 | CHECKSUM=sha256:8c3f...91a".to_string(),
+        },
+        boot_ms.saturating_sub(5 * 60_000),
+    );
+
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
         zcash_frost,
@@ -3111,6 +3381,7 @@ pub async fn run_simplex_node(
         migration_receipts: Vec::new(),
         migration_seq: 0,
         launchpad,
+        marketplace,
         registry,
         chain_tape: initial_tape,
         next_tape_id,
@@ -3395,13 +3666,19 @@ pub async fn run_simplex_node(
                 }
             }
 
-            // Update PQ bridge state & Tachyon epoch rollover
+            // Update PQ bridge state & Tachyon epoch rollover (plus atomic disk flush when PQ state mutates!)
             let mut pq_epoch = 0u64;
+            let mut pq_state_snapshot: Option<Vec<u8>> = None;
             if let Ok(mut bg) = driver_bridge.lock() {
+                let mut pq_mutated = !pq_results.is_empty();
                 if current_height % 16 == 0 {
                     bg.pool.advance_epoch();
+                    pq_mutated = true;
                 }
                 pq_epoch = bg.pool.nullifiers.current_epoch;
+                if pq_mutated {
+                    pq_state_snapshot = postcard::to_allocvec(&bg.pool).ok();
+                }
                 bg.height = current_height;
                 bg.view = view;
                 bg.last_block_time_ms = slot_time_ms;
@@ -3413,6 +3690,12 @@ pub async fn run_simplex_node(
                 bg.da_blocks.push(encoded_da);
                 if bg.da_blocks.len() > 16 {
                     bg.da_blocks.remove(0);
+                }
+            }
+            if let Some(bytes) = pq_state_snapshot {
+                let tmp = pq_state_path.with_extension("postcard.tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &pq_state_path);
                 }
             }
 
@@ -3474,6 +3757,7 @@ pub async fn run_simplex_node(
     let pq_http_state = PqHttpState {
         bridge: pq_bridge,
         pq_submit: pq_tx_sender,
+        v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
     };
     let pq_router = Router::new()
@@ -3503,6 +3787,11 @@ pub async fn run_simplex_node(
         .route("/launch/vote", post(handle_launch_vote))
         .route("/launch/execute", post(handle_launch_execute))
         .route("/launch/lp", post(handle_launch_add_lp))
+        .route("/market/listings", get(handle_market_listings))
+        .route("/market/create", post(handle_market_create))
+        .route("/market/buy", post(handle_market_buy))
+        .route("/market/confirm", post(handle_market_confirm))
+        .route("/market/dispute", post(handle_market_dispute))
         .route("/chain/tape", get(handle_chain_tape))
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob))

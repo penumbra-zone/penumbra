@@ -10,13 +10,15 @@ pub mod wallet;
 pub use circuit::{PqR1csBuilder, R1csZeroCheckProof};
 
 pub use keys::{
-    asset_id_from_denom, blake3_hash, derive_epoch_nullifier, AssetId, Hash32, NoteCommitment,
-    NoteWotsAuth, Nullifier, PqAddress, PqNote, PqSpendKey,
+    asset_id_from_denom, blake3_hash, derive_canonical_nullifier, derive_epoch_nullifier, AssetId,
+    Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqAddress, PqNote, PqSpendKey,
 };
 pub use pool::{PendingFrostWithdrawal, PendingIbcV2Packet, PqShieldedPool};
 pub use tree::{
-    merkle_root_slice, BatchSwapOutputAccumulator, BatchSwapOutputData, MerklePath, PqStateTree,
-    TachyonNullifierAccumulator, MAX_TREE_LEAVES, TREE_DEPTH,
+    merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,
+    verify_epoch_non_membership, verify_sorted_inclusion, BatchSwapOutputAccumulator,
+    BatchSwapOutputData, MerklePath, PqStateTree, SortedEpochInclusionProof,
+    SortedEpochNonMembershipProof, TachyonNullifierAccumulator, MAX_TREE_LEAVES, TREE_DEPTH,
 };
 pub use tx::{
     verify_tx_independent, ExternalValueFlow, PqPoolError, PqSwapBody, PqTransaction,
