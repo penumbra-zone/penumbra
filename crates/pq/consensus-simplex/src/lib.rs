@@ -1,6 +1,7 @@
 //! `penumbra-consensus-simplex`: In-process Commonware-style Simplex BFT + `ligerito-wots` PQ
 //! consensus + binary-field ZODA DA engine replacing Go CometBFT / `tower-abci`.
 
+pub mod chat;
 pub mod custody;
 pub mod escrow;
 pub mod evm_bridge;
@@ -17,6 +18,10 @@ pub mod simplex;
 pub mod watcher;
 pub mod zoda;
 
+pub use chat::{
+    ChannelSnapshot, ChatError, ChatMessageView, OwnershipTierProof, TieredSyndicateChat,
+    CHAT_TIERS_BPS,
+};
 pub use custody::{
     BitcoinTaprootCommittee, CustodyChain, CustodyError, FrostCustodySignature,
     StakeWeightedAllocation, ZcashFrostCommittee,

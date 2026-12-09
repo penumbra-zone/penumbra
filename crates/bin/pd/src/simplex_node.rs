@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use crate::simplex_ibc::{SimplexSignedHeaderDto, SimplexTendermintBridge};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -21,12 +21,12 @@ use cnidarium::Storage;
 use penumbra_consensus_simplex::{
     encode_block_da, reconstruct_and_verify, verify_deposit_quorum_via_proxy, verify_finality_cert,
     BatchFillReceipt, BatchOrder, BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, ChainTapeEvent,
-    CharterMode, CurveType, CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert,
-    DerivativeKind, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry, EscrowProxyScope,
-    EscrowSecurityBudget, EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken,
-    OnChainRegistry, OnChainRegistrySnapshot, SimplexBlockHeader, SimplexFinalityCert,
-    SimplexValidatorNode, StakeWeightedAllocation, TokenLaunchParams, TokenLaunchpad,
-    TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
+    ChannelSnapshot, CharterMode, CurveType, CustodyChain, CustodyEpochInfo, DepositAttestation,
+    DepositQuorumCert, DerivativeKind, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry,
+    EscrowProxyScope, EscrowSecurityBudget, EscrowSlashFault, FrostCustodySignature,
+    GovernanceAction, LaunchedToken, OnChainRegistry, OnChainRegistrySnapshot, OwnershipTierProof,
+    SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation,
+    TieredSyndicateChat, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
     ZodaEncodedBlock, RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt,
     CreateListingParams, EncryptedListing, EncryptedMarketplace, MarketOrder, PerpSnapshot,
     ShieldedPerpEngine, VendorProfile, swap_asset_to_quote, SETTLEMENT_FEE_BPS,
@@ -671,6 +671,30 @@ struct PerpMarkUpdateRequest {
     mark_price_micro: u64,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ChatQueryParams {
+    token_id: String,
+    #[serde(default)]
+    viewer_bps: u16,
+    #[serde(default)]
+    mute_below_bps: u16,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ChatSendRequest {
+    token_id: String,
+    sender_label: Option<String>,
+    sender_bps: u16,
+    min_read_bps: u16,
+    body: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ChatVerifyRequest {
+    token_id: String,
+    held_shares: u64,
+}
+
 struct PqBridgeState {
     pool: PqShieldedPool,
     zcash_frost: ZcashFrostCommittee,
@@ -695,6 +719,7 @@ struct PqBridgeState {
     migration_seq: u64,
     launchpad: TokenLaunchpad,
     perps: ShieldedPerpEngine,
+    chat: TieredSyndicateChat,
     market_state_path: PathBuf,
     marketplace: EncryptedMarketplace,
     registry: OnChainRegistry,
@@ -3479,6 +3504,60 @@ async fn handle_perps_mark(
     Ok(Json(g.perps.snapshot()))
 }
 
+async fn handle_chat_messages(
+    State(st): State<PqHttpState>,
+    Query(q): Query<ChatQueryParams>,
+) -> std::result::Result<Json<ChannelSnapshot>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(g.chat.view_channel(&q.token_id, q.viewer_bps, q.mute_below_bps)))
+}
+
+async fn handle_chat_send(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ChatSendRequest>,
+) -> std::result::Result<Json<ChannelSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let _ = g
+        .chat
+        .send_message(
+            &req.token_id,
+            req.sender_label.unwrap_or_else(|| "member".to_string()),
+            req.sender_bps,
+            req.min_read_bps,
+            req.body,
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(g.chat.view_channel(&req.token_id, req.sender_bps, 0)))
+}
+
+async fn handle_chat_verify(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ChatVerifyRequest>,
+) -> std::result::Result<Json<OwnershipTierProof>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let total_supply = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .map(|t| t.total_supply)
+        .unwrap_or(1_000_000);
+    let proof = g
+        .chat
+        .prove_ownership_tier(&req.token_id, req.held_shares, total_supply)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(proof))
+}
+
 async fn handle_market_dispute(
     State(st): State<PqHttpState>,
     Json(req): Json<MarketDisputeRequest>,
@@ -4606,6 +4685,87 @@ pub async fn run_simplex_node(
     let _ = perps.open_position("pBTC-USDC", false, 80_000_000, 5.0, 6);
     let _ = perps.open_position("VOC-USDC", true, 25_000_000, 3.0, 7);
 
+    // Seed tiered ownership-encrypted channels for flagship Syndicates ($VOC & $COMPUTE)
+    let mut chat = TieredSyndicateChat::new();
+    if let Some(voc_id) = launchpad
+        .tokens
+        .values()
+        .find(|t| t.symbol == "VOC")
+        .map(|t| t.token_id.clone())
+    {
+        let _ = chat.send_message(
+            &voc_id,
+            "visitor_desk".to_string(),
+            0,
+            0,
+            "Welcome to #VOC — open subscription is live at 0.001 USDC/share. Anyone can read public posts; verify stake to unlock higher tiers in this same room.".to_string(),
+            boot_ms.saturating_sub(12 * 60_000),
+        );
+        let _ = chat.send_message(
+            &voc_id,
+            "zeeland_holder".to_string(),
+            10,
+            1,
+            "Subscribed 20 USDC into the charter. Tight spread on the secondary book right now.".to_string(),
+            boot_ms.saturating_sub(9 * 60_000),
+        );
+        let _ = chat.send_message(
+            &voc_id,
+            "amsterdam_desk".to_string(),
+            10,
+            10,
+            "[Members ≥ 0.1%] Q1 storefront hardware voucher batch is 60% filled — net proceeds already compounding in the permanent treasury.".to_string(),
+            boot_ms.saturating_sub(6 * 60_000),
+        );
+        let _ = chat.send_message(
+            &voc_id,
+            "rotterdam_council".to_string(),
+            100,
+            100,
+            "[Council ≥ 1%] Proposing a 25 USDC quarterly profit dividend after Delaware § 18-1101 annual filing completes. Principal remains untouched.".to_string(),
+            boot_ms.saturating_sub(3 * 60_000),
+        );
+        let _ = chat.send_message(
+            &voc_id,
+            "batavia_anchor".to_string(),
+            500,
+            500,
+            "[Anchor ≥ 5%] Negotiating dedicated liquidity desk terms and cross-venue market-making mandate for Q2 expansion.".to_string(),
+            boot_ms.saturating_sub(60_000),
+        );
+    }
+    if let Some(comp_id) = launchpad
+        .tokens
+        .values()
+        .find(|t| t.symbol == "COMPUTE")
+        .map(|t| t.token_id.clone())
+    {
+        let _ = chat.send_message(
+            &comp_id,
+            "ops_public".to_string(),
+            0,
+            0,
+            "Welcome to #COMPUTE — Open Prover Cooperative. GPU Prover API passes are live in the Storefront tab.".to_string(),
+            boot_ms.saturating_sub(8 * 60_000),
+        );
+        let _ = chat.send_message(
+            &comp_id,
+            "bangkok_rack".to_string(),
+            10,
+            10,
+            "[Members ≥ 0.1%] Bangkok Rack #2 quotes locked at 14.8k USDC; milestone escrow proposal is open for vote.".to_string(),
+            boot_ms.saturating_sub(4 * 60_000),
+        );
+        let _ = chat.send_message(
+            &comp_id,
+            "helsinki_anchor".to_string(),
+            100,
+            100,
+            "[Council ≥ 1%] Ready to hire Wilmington Delaware agent from the Legal tab once Rack #2 vote clears.".to_string(),
+            boot_ms.saturating_sub(2 * 60_000),
+        );
+    }
+
     let tm_bridge = SimplexTendermintBridge::new(&chain_id, validators)?;
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
@@ -4631,6 +4791,7 @@ pub async fn run_simplex_node(
         migration_seq: 0,
         launchpad,
         perps,
+        chat,
         market_state_path,
         marketplace,
         registry,
@@ -5240,6 +5401,9 @@ pub async fn run_simplex_node(
         .route("/perps/margin", post(handle_perps_margin))
         .route("/perps/close", post(handle_perps_close))
         .route("/perps/mark", post(handle_perps_mark))
+        .route("/chat/messages", get(handle_chat_messages))
+        .route("/chat/send", post(handle_chat_send))
+        .route("/chat/verify", post(handle_chat_verify))
         .route("/market/listings", get(handle_market_listings))
         .route("/market/vendors", get(handle_market_vendors))
         .route("/market/create", post(handle_market_create))
