@@ -28,7 +28,10 @@ use penumbra_consensus_simplex::{
     ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, RESERVED_TICKERS,
     SEAT_ALICE, SEAT_BOB,
 };
-use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
+use penumbra_pq_pool::{
+    asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
+    PqSpendKey, PqTransaction, PqTransactionPlan, PqTxProver, SecurityProfile,
+};
 use penumbra_sdk_app::genesis::{AppState, Content as GenesisContent};
 use penumbra_sdk_app::{app::App, SUBSTORE_PREFIXES};
 use penumbra_sdk_asset::asset::REGISTRY;
@@ -418,6 +421,65 @@ struct EvmBridgeInfoResponse {
     withdrawals: Vec<EvmWithdrawReceiptDto>,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+struct TurnstileAssetDto {
+    symbol: String,
+    denom: String,
+    cap: u64,
+    migrated: u64,
+    remaining: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PoolMigrateItemRequest {
+    asset: String,
+    amount: u64,
+    penumbra1_nullifier: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PoolMigrateRequest {
+    items: Vec<PoolMigrateItemRequest>,
+    recipient_pq_addr: String,
+    mode: Option<String>,
+    qrom: Option<bool>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PoolMigrateItemReceipt {
+    asset: String,
+    amount: u64,
+    penumbra1_nullifier: String,
+    output_position: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PoolMigrateReceiptDto {
+    sequence: u64,
+    mode: String,
+    profile: String,
+    recipient_pq_addr: String,
+    height: u64,
+    view: u64,
+    epoch: u64,
+    tx_count: usize,
+    r1cs_constraints: usize,
+    proof_bytes: usize,
+    prove_ms: f64,
+    block_ms: f64,
+    zoda_root: String,
+    items: Vec<PoolMigrateItemReceipt>,
+    timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PoolMigrateInfoResponse {
+    epoch: u64,
+    anchor_root: String,
+    assets: Vec<TurnstileAssetDto>,
+    recent: Vec<PoolMigrateReceiptDto>,
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct EscrowDepositRequest {
     chain: String,
@@ -545,6 +607,8 @@ struct PqBridgeState {
     evm_deposits: Vec<EvmDepositReceiptDto>,
     evm_withdrawals: Vec<EvmWithdrawReceiptDto>,
     evm_next_seq: u64,
+    migration_receipts: Vec<PoolMigrateReceiptDto>,
+    migration_seq: u64,
     launchpad: TokenLaunchpad,
     registry: OnChainRegistry,
     chain_tape: Vec<ChainTapeEvent>,
@@ -1873,6 +1937,319 @@ async fn handle_evm_withdraw(
     Ok(Json(receipt))
 }
 
+const TURNSTILE_ASSETS: &[(&str, &str, u64)] = &[
+    ("UM", "upenumbra", 100_000_000_000),
+    ("USDC", "USDC", 100_000_000_000_000),
+    ("pZEC", "pZEC", 21_000_000_000_000),
+    ("pBTC", "pBTC", 21_000_000_000_000),
+    ("ETH", "ETH", 10_000_000_000_000),
+    ("OSMO", "OSMO", 100_000_000_000_000),
+    ("BNB", "BNB", 10_000_000_000_000),
+    ("GM", "GM", 1_000_000_000_000),
+];
+
+fn normalize_migrate_denom(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("um") || trimmed.eq_ignore_ascii_case("upenumbra") {
+        "upenumbra".to_string()
+    } else if trimmed.eq_ignore_ascii_case("usdc") || trimmed.contains("uusdc") {
+        "USDC".to_string()
+    } else if trimmed.eq_ignore_ascii_case("zec") || trimmed.eq_ignore_ascii_case("pzec") {
+        "pZEC".to_string()
+    } else if trimmed.eq_ignore_ascii_case("btc") || trimmed.eq_ignore_ascii_case("pbtc") {
+        "pBTC".to_string()
+    } else {
+        trimmed.to_uppercase()
+    }
+}
+
+async fn handle_migrate_info(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<PoolMigrateInfoResponse>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let assets = TURNSTILE_ASSETS
+        .iter()
+        .map(|&(sym, denom, default_cap)| {
+            let aid = asset_id_from_denom(denom);
+            let cap = g.pool.turnstile_caps.get(&aid).copied().unwrap_or(default_cap);
+            let migrated = g.pool.turnstile_migrated.get(&aid).copied().unwrap_or(0);
+            TurnstileAssetDto {
+                symbol: sym.to_string(),
+                denom: denom.to_string(),
+                cap,
+                migrated,
+                remaining: cap.saturating_sub(migrated),
+            }
+        })
+        .collect();
+    Ok(Json(PoolMigrateInfoResponse {
+        epoch: g.pool.nullifiers.current_epoch,
+        anchor_root: hex::encode(g.pool.state_tree.root()),
+        assets,
+        recent: g.migration_receipts.clone(),
+    }))
+}
+
+fn migrate_hash(domain: &[u8], parts: &[&[u8]]) -> Hash32 {
+    let mut buf = Vec::new();
+    for p in parts {
+        buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        buf.extend_from_slice(p);
+    }
+    blake3_hash(domain, &buf)
+}
+
+async fn handle_migrate_pool(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PoolMigrateRequest>,
+) -> std::result::Result<Json<PoolMigrateReceiptDto>, (StatusCode, String)> {
+    if req.items.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "select at least one asset to migrate".to_string()));
+    }
+    if req.items.len() > 16 {
+        return Err((StatusCode::BAD_REQUEST, "at most 16 assets per migration request".to_string()));
+    }
+    let recipient = req.recipient_pq_addr.trim().to_string();
+    if recipient.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "recipient_pq_addr is required".to_string()));
+    }
+    let mode = match req.mode.as_deref().unwrap_or("instant") {
+        "private_drip" => "private_drip".to_string(),
+        _ => "instant".to_string(),
+    };
+    let use_qrom = req.qrom.unwrap_or(false);
+
+    let (epoch, state_tree, base_seq) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let seq = g.migration_seq;
+        g.migration_seq = g.migration_seq.saturating_add(1);
+        (g.pool.nullifiers.current_epoch, g.pool.state_tree.clone(), seq)
+    };
+
+    let seed = blake3_hash(b"penumbra2-migrate-recipient-v1", recipient.as_bytes());
+    let spend_key = PqSpendKey::from_seed(seed);
+
+    let mut tx_batches: Vec<Vec<(String, u64, Hash32)>> = Vec::new();
+    if mode == "private_drip" {
+        let mut chunk_idx = 0usize;
+        for (idx, item) in req.items.iter().enumerate() {
+            if item.amount == 0 {
+                return Err((StatusCode::BAD_REQUEST, format!("amount for {} must be > 0", item.asset)));
+            }
+            let denom = normalize_migrate_denom(&item.asset);
+            let parts: Vec<u64> = if item.amount >= 300 {
+                let third = (item.amount / 3 / 10) * 10;
+                if third > 0 && third * 2 < item.amount {
+                    vec![third, third, item.amount - third * 2]
+                } else {
+                    vec![item.amount]
+                }
+            } else {
+                vec![item.amount]
+            };
+            for (p_i, part_amt) in parts.into_iter().enumerate() {
+                let nf = if let Some(ref nf_hex) = item.penumbra1_nullifier {
+                    let clean = nf_hex.trim().trim_start_matches("0x");
+                    let raw = hex::decode(clean).map_err(|_| {
+                        (StatusCode::BAD_REQUEST, format!("invalid penumbra1_nullifier hex: {nf_hex}"))
+                    })?;
+                    if raw.len() != 32 {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "penumbra1_nullifier must be 32 bytes (64 hex chars)".to_string(),
+                        ));
+                    }
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw);
+                    if p_i == 0 {
+                        arr
+                    } else {
+                        migrate_hash(b"penumbra1-drip-nf-v1", &[&arr, &(p_i as u64).to_le_bytes()])
+                    }
+                } else {
+                    migrate_hash(
+                        b"penumbra1-migrate-nf-v1",
+                        &[
+                            &base_seq.to_le_bytes(),
+                            &(idx as u64).to_le_bytes(),
+                            &(chunk_idx as u64).to_le_bytes(),
+                            denom.as_bytes(),
+                            &part_amt.to_le_bytes(),
+                        ],
+                    )
+                };
+                chunk_idx += 1;
+                tx_batches.push(vec![(denom.clone(), part_amt, nf)]);
+            }
+        }
+    } else {
+        let mut single = Vec::with_capacity(req.items.len());
+        for (idx, item) in req.items.iter().enumerate() {
+            if item.amount == 0 {
+                return Err((StatusCode::BAD_REQUEST, format!("amount for {} must be > 0", item.asset)));
+            }
+            let denom = normalize_migrate_denom(&item.asset);
+            let nf = if let Some(ref nf_hex) = item.penumbra1_nullifier {
+                let clean = nf_hex.trim().trim_start_matches("0x");
+                let raw = hex::decode(clean).map_err(|_| {
+                    (StatusCode::BAD_REQUEST, format!("invalid penumbra1_nullifier hex: {nf_hex}"))
+                })?;
+                if raw.len() != 32 {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "penumbra1_nullifier must be 32 bytes (64 hex chars)".to_string(),
+                    ));
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                arr
+            } else {
+                migrate_hash(
+                    b"penumbra1-migrate-nf-v1",
+                    &[
+                        &base_seq.to_le_bytes(),
+                        &(idx as u64).to_le_bytes(),
+                        denom.as_bytes(),
+                        &item.amount.to_le_bytes(),
+                    ],
+                )
+            };
+            single.push((denom, item.amount, nf));
+        }
+        tx_batches.push(single);
+    }
+
+    let prover = PqTxProver::with_profile(if use_qrom {
+        SecurityProfile::Qrom128
+    } else {
+        SecurityProfile::Classical100
+    });
+
+    let mut total_prove_ms = 0.0f64;
+    let mut total_proof_bytes = 0usize;
+    let mut total_r1cs_constraints = 0usize;
+    let mut last_resp: Option<PqSubmitTxResponse> = None;
+    let mut item_receipts = Vec::new();
+
+    for (batch_idx, batch) in tx_batches.iter().enumerate() {
+        let mut outputs = Vec::with_capacity(batch.len());
+        let mut external_flows = Vec::with_capacity(batch.len());
+        for (i, (denom, amt, nf)) in batch.iter().enumerate() {
+            let aid = asset_id_from_denom(denom);
+            let rseed = migrate_hash(
+                b"penumbra2-migrate-rseed",
+                &[
+                    &base_seq.to_le_bytes(),
+                    &(batch_idx as u64).to_le_bytes(),
+                    &(i as u64).to_le_bytes(),
+                    nf,
+                ],
+            );
+            outputs.push(PqNote::new(aid, *amt, spend_key.address(i as u32), rseed));
+            external_flows.push(ExternalValueFlow::PoolMigrateIn {
+                asset_id: aid,
+                amount: *amt,
+                penumbra1_nullifier: *nf,
+            });
+        }
+        let plan = PqTransactionPlan {
+            epoch,
+            spends: vec![],
+            outputs,
+            swaps: vec![],
+            external_flows,
+        };
+        let (tx, metrics) = prover
+            .prove_tx(&plan, &state_tree, &spend_key)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("R1CS/Ligerito prove failed: {e}")))?;
+        total_prove_ms += metrics.prove_ms;
+        total_proof_bytes += metrics.proof_bytes;
+        total_r1cs_constraints += metrics.r1cs_constraints as usize;
+
+        let tx_bytes = postcard::to_allocvec(&tx)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize tx: {e:?}")))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        st.pq_submit
+            .send(PendingPqTx {
+                tx_bytes,
+                reply: reply_tx,
+            })
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver stopped".to_string()))?;
+        let resp = tokio::time::timeout(Duration::from_secs(20), reply_rx)
+            .await
+            .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "timed out waiting for finality".to_string()))?
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "driver dropped reply".to_string()))?;
+        if !resp.ok {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                resp.error.unwrap_or_else(|| "migration tx rejected by pool".to_string()),
+            ));
+        }
+        for (i, (denom, amt, nf)) in batch.iter().enumerate() {
+            item_receipts.push(PoolMigrateItemReceipt {
+                asset: denom.clone(),
+                amount: *amt,
+                penumbra1_nullifier: hex::encode(nf),
+                output_position: resp.first_output_pos.saturating_add(i as u64),
+            });
+        }
+        last_resp = Some(resp);
+    }
+
+    let final_resp = last_resp.ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no migration batch executed".to_string())
+    })?;
+
+    let receipt = PoolMigrateReceiptDto {
+        sequence: base_seq,
+        mode: mode.clone(),
+        profile: if use_qrom { "Qrom128" } else { "Fast128" }.to_string(),
+        recipient_pq_addr: recipient,
+        height: final_resp.height,
+        view: final_resp.view,
+        epoch: final_resp.epoch,
+        tx_count: tx_batches.len(),
+        r1cs_constraints: total_r1cs_constraints,
+        proof_bytes: total_proof_bytes,
+        prove_ms: total_prove_ms,
+        block_ms: final_resp.block_ms,
+        zoda_root: final_resp.zoda_root,
+        items: item_receipts.clone(),
+        timestamp_ms: now_unix_ms(),
+    };
+
+    if let Ok(mut g) = st.bridge.lock() {
+        g.migration_receipts.insert(0, receipt.clone());
+        g.migration_receipts.truncate(20);
+        let summary_assets: Vec<String> = req
+            .items
+            .iter()
+            .map(|it| format!("{} {}", it.amount, normalize_migrate_denom(&it.asset)))
+            .collect();
+        push_tape(
+            &mut g,
+            "migrate",
+            "PQ-POOL",
+            &mode,
+            format!(
+                "v1→v2 Turnstile ({}) · {} · {} R1CS constraints",
+                mode,
+                summary_assets.join(" + "),
+                total_r1cs_constraints
+            ),
+            None,
+        );
+    }
+
+    Ok(Json(receipt))
+}
+
 async fn handle_launch_tokens(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<Vec<LaunchedToken>>, StatusCode> {
@@ -2369,9 +2746,9 @@ pub async fn run_simplex_node(
     .map_err(|e| anyhow!("bitcoin QR frost DKG: {e}"))?;
 
     let mut pq_pool = PqShieldedPool::new();
-    pq_pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
-    pq_pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
-    pq_pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
+    for &(_, denom, cap) in TURNSTILE_ASSETS {
+        pq_pool.set_turnstile_cap(asset_id_from_denom(denom), cap);
+    }
 
     let (v1_tx_sender, mut v1_tx_rx) =
         mpsc::unbounded_channel::<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>();
@@ -2627,6 +3004,8 @@ pub async fn run_simplex_node(
         evm_deposits: Vec::new(),
         evm_withdrawals: Vec::new(),
         evm_next_seq: 0,
+        migration_receipts: Vec::new(),
+        migration_seq: 0,
         launchpad,
         registry,
         chain_tape: initial_tape,
@@ -2941,6 +3320,8 @@ pub async fn run_simplex_node(
         .route("/evm/info", get(handle_evm_info))
         .route("/evm/deposit", post(handle_evm_deposit))
         .route("/evm/withdraw", post(handle_evm_withdraw))
+        .route("/migrate/info", get(handle_migrate_info))
+        .route("/migrate/pool", post(handle_migrate_pool))
         .route("/launch/tokens", get(handle_launch_tokens))
         .route("/launch/create", post(handle_launch_create))
         .route("/launch/trade", post(handle_launch_trade))
