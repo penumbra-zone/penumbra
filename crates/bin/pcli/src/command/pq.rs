@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use penumbra_pq_pool::{
-    asset_id_from_denom, hex_decode_32, ExternalValueFlow, Hash32, MerklePath, PqAddress, PqNote,
+    asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id, hex_decode_32,
+    unbonding_asset_id, ExternalValueFlow, GovVoteWitness, Hash32, MerklePath, PqAddress, PqNote,
     PqSwapBody, PqTransaction, PqTransactionPlan, PqTxProver, PqWalletFile, SecurityProfile,
 };
 use rand::RngCore;
@@ -113,6 +114,48 @@ pub enum PqSubcmd {
         #[clap(long)]
         dest_hex: String,
         #[clap(long, default_value_t = 0)]
+        fee: u64,
+    },
+    /// Delegate liquid UM to a validator inside `penumbra-2` (mints shielded `udelegation_<val>`).
+    Delegate {
+        #[clap(long, default_value = "rotko-val-0")]
+        validator: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long, default_value_t = 10)]
+        fee: u64,
+    },
+    /// Cast a private zero-knowledge governance vote (`yes` / `no` / `abstain`) WITHOUT spending your stake!
+    Vote {
+        #[clap(long)]
+        proposal_id: u64,
+        #[clap(long, default_value = "yes")]
+        choice: String,
+        #[clap(long, default_value = "rotko-val-0")]
+        validator: String,
+    },
+    /// Begin unbonding staked `udelegation_<val>` notes into `unbonding_<val>_<epoch>`.
+    Undelegate {
+        #[clap(long, default_value = "rotko-val-0")]
+        validator: String,
+        #[clap(long)]
+        amount: u64,
+    },
+    /// Schedule a private Dutch auction locking input tokens behind a shielded Auction NFT.
+    Auction {
+        #[clap(long, default_value = "upenumbra")]
+        from: String,
+        #[clap(long, default_value = "USDC")]
+        to: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long, default_value_t = 1)]
+        min_output: u64,
+        #[clap(long, default_value_t = 1_000_000)]
+        max_output: u64,
+        #[clap(long, default_value_t = 100)]
+        duration_blocks: u64,
+        #[clap(long, default_value_t = 10)]
         fee: u64,
     },
 }
@@ -669,6 +712,293 @@ impl PqCmd {
                 println!(
                     "[pcli pq withdraw] OK height={} burned={amount} {asset} for {chain} FROST custody signing! prove={:.1}ms block={:.1}ms",
                     res.height, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::Delegate {
+                validator,
+                amount,
+                fee,
+            } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let needed = amount.saturating_add(*fee);
+                let (spends, spent_idxs, total_in) =
+                    wf.select_notes("upenumbra", needed).map_err(|e| anyhow!("{e}"))?;
+                let mut anchor = [0u8; 32];
+                let mut epoch = 0u64;
+                let mut witnesses = Vec::with_capacity(spends.len());
+                for sp in &spends {
+                    let (a, ep, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                    anchor = a;
+                    epoch = ep;
+                    witnesses.push(path);
+                }
+                let um_id = asset_id_from_denom("upenumbra");
+                let val_id = blake3_hash(b"penumbra2-validator-id", validator.as_bytes());
+                let del_id = delegation_asset_id(&val_id);
+                let del_note = PqNote::new(
+                    del_id,
+                    *amount,
+                    wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                    random_32(),
+                );
+                let mut outputs = vec![del_note.clone()];
+                let change = total_in - needed;
+                let change_note = if change > 0 {
+                    let cn = PqNote::new(
+                        um_id,
+                        change,
+                        wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                        random_32(),
+                    );
+                    outputs.push(cn.clone());
+                    Some(cn)
+                } else {
+                    None
+                };
+                let mut flows = vec![ExternalValueFlow::StakeDelegate {
+                    validator_id: val_id,
+                    um_asset_id: um_id,
+                    delegation_asset_id: del_id,
+                    unbonded_amount: *amount,
+                    delegation_amount: *amount,
+                }];
+                if *fee > 0 {
+                    flows.push(ExternalValueFlow::Fee {
+                        asset_id: um_id,
+                        amount: *fee,
+                    });
+                }
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs,
+                    swaps: vec![],
+                    external_flows: flows,
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.mark_spent(&spent_idxs);
+                let del_denom = format!("udelegation_{validator}");
+                wf.record_note(&del_denom, del_note, res.first_output_pos);
+                if let Some(cn) = change_note {
+                    wf.record_note("upenumbra", cn, res.first_output_pos + 1);
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq delegate] OK height={} epoch={} staked={} UM -> {del_denom} pos={} prove={:.1}ms block={:.1}ms ({profile:?})",
+                    res.height, res.epoch, amount, res.first_output_pos, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::Vote {
+                proposal_id,
+                choice,
+                validator,
+            } => {
+                let vote_choice: u8 = match choice.to_lowercase().as_str() {
+                    "abstain" | "0" => 0,
+                    "yes" | "1" => 1,
+                    "no" | "2" => 2,
+                    _ => bail!("invalid vote choice '{choice}' (use yes, no, or abstain)"),
+                };
+                let wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let del_denom = format!("udelegation_{validator}");
+                let (spends, _idxs, _tot) =
+                    wf.select_notes(&del_denom, 1).map_err(|e| anyhow!("{e}"))?;
+                let sp = spends
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow!("no staked {del_denom} note found"))?;
+                let (anchor, epoch, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                let val_id = blake3_hash(b"penumbra2-validator-id", validator.as_bytes());
+                let voting_power = sp.note.amount;
+                let vote_nf = sk.derive_gov_vote_nullifier(*proposal_id, &sp.note.commitment());
+                let gv = GovVoteWitness {
+                    proposal_id: *proposal_id,
+                    vote_choice,
+                    validator_id: val_id,
+                    delegation_note: sp.note,
+                    path,
+                };
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends: vec![],
+                    outputs: vec![],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::GovernanceDelegatorVote {
+                        proposal_id: *proposal_id,
+                        vote_choice,
+                        validator_id: val_id,
+                        voting_power,
+                        vote_nullifier: vote_nf,
+                    }],
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_votes(&plan, anchor, &[], &[gv], &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                println!(
+                    "[pcli pq vote] OK height={} epoch={} proposal=#{} choice={} power={} (stake NOT spent!) prove={:.1}ms block={:.1}ms ({profile:?})",
+                    res.height, res.epoch, proposal_id, choice, voting_power, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::Undelegate { validator, amount } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let del_denom = format!("udelegation_{validator}");
+                let (spends, spent_idxs, total_in) =
+                    wf.select_notes(&del_denom, *amount).map_err(|e| anyhow!("{e}"))?;
+                let mut anchor = [0u8; 32];
+                let mut epoch = 0u64;
+                let mut witnesses = Vec::with_capacity(spends.len());
+                for sp in &spends {
+                    let (a, ep, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                    anchor = a;
+                    epoch = ep;
+                    witnesses.push(path);
+                }
+                let val_id = blake3_hash(b"penumbra2-validator-id", validator.as_bytes());
+                let del_id = delegation_asset_id(&val_id);
+                let unb_id = unbonding_asset_id(&val_id, epoch);
+                let unb_note = PqNote::new(
+                    unb_id,
+                    *amount,
+                    wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                    random_32(),
+                );
+                let mut outputs = vec![unb_note.clone()];
+                let change = total_in - *amount;
+                let change_note = if change > 0 {
+                    let cn = PqNote::new(
+                        del_id,
+                        change,
+                        wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                        random_32(),
+                    );
+                    outputs.push(cn.clone());
+                    Some(cn)
+                } else {
+                    None
+                };
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs,
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegate {
+                        validator_id: val_id,
+                        delegation_asset_id: del_id,
+                        unbonding_asset_id: unb_id,
+                        delegation_amount: *amount,
+                        unbonding_amount: *amount,
+                        start_epoch: epoch,
+                    }],
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.mark_spent(&spent_idxs);
+                let unb_denom = format!("unbonding_{validator}_{epoch}");
+                wf.record_note(&unb_denom, unb_note, res.first_output_pos);
+                if let Some(cn) = change_note {
+                    wf.record_note(&del_denom, cn, res.first_output_pos + 1);
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq undelegate] OK height={} epoch={} unbonding={} -> {unb_denom} prove={:.1}ms block={:.1}ms ({profile:?})",
+                    res.height, res.epoch, amount, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::Auction {
+                from,
+                to,
+                amount,
+                min_output,
+                max_output,
+                duration_blocks,
+                fee,
+            } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let st = get_status(&client, &self.rpc).await?;
+                let needed = amount.saturating_add(*fee);
+                let (spends, spent_idxs, total_in) =
+                    wf.select_notes(from, needed).map_err(|e| anyhow!("{e}"))?;
+                let mut anchor = [0u8; 32];
+                let mut epoch = 0u64;
+                let mut witnesses = Vec::with_capacity(spends.len());
+                for sp in &spends {
+                    let (a, ep, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                    anchor = a;
+                    epoch = ep;
+                    witnesses.push(path);
+                }
+                let in_id = asset_id_from_denom(from);
+                let out_id = asset_id_from_denom(to);
+                let auction_id = random_32();
+                let auc_nft_id = auction_nft_asset_id(&auction_id);
+                let auc_note = PqNote::new(
+                    auc_nft_id,
+                    1,
+                    wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                    random_32(),
+                );
+                let mut outputs = vec![auc_note.clone()];
+                let change = total_in - needed;
+                let change_note = if change > 0 {
+                    let cn = PqNote::new(
+                        in_id,
+                        change,
+                        wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                        random_32(),
+                    );
+                    outputs.push(cn.clone());
+                    Some(cn)
+                } else {
+                    None
+                };
+                let mut flows = vec![ExternalValueFlow::DutchAuctionSchedule {
+                    auction_id,
+                    input_asset: in_id,
+                    output_asset: out_id,
+                    input_amount: *amount,
+                    min_output: *min_output,
+                    max_output: *max_output,
+                    start_height: st.height + 1,
+                    end_height: st.height + 1 + (*duration_blocks).max(1),
+                    auction_nft_id: auc_nft_id,
+                }];
+                if *fee > 0 {
+                    flows.push(ExternalValueFlow::Fee {
+                        asset_id: in_id,
+                        amount: *fee,
+                    });
+                }
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs,
+                    swaps: vec![],
+                    external_flows: flows,
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.mark_spent(&spent_idxs);
+                let auc_denom = format!("auctionnft_{}", hex::encode(&auction_id[..8]));
+                wf.record_note(&auc_denom, auc_note, res.first_output_pos);
+                if let Some(cn) = change_note {
+                    wf.record_note(from, cn, res.first_output_pos + 1);
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq auction] OK height={} epoch={} scheduled={amount} {from} -> {to} nft={auc_denom} prove={:.1}ms block={:.1}ms ({profile:?})",
+                    res.height, res.epoch, pm.prove_ms, res.block_ms
                 );
             }
         }

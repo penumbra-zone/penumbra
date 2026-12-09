@@ -43,6 +43,27 @@ impl PendingIbcV2Packet {
     }
 }
 
+/// Live private governance tally for a proposal in `penumbra-2`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovTally {
+    pub yes: u128,
+    pub no: u128,
+    pub abstain: u128,
+}
+
+/// Active Dutch auction record in `penumbra-2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DutchAuctionRecord {
+    pub auction_id: Hash32,
+    pub input_asset: AssetId,
+    pub output_asset: AssetId,
+    pub input_amount: u64,
+    pub min_output: u64,
+    pub max_output: u64,
+    pub start_height: u64,
+    pub end_height: u64,
+}
+
 /// Live `penumbra-2` post-quantum shielded pool state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqShieldedPool {
@@ -64,6 +85,27 @@ pub struct PqShieldedPool {
     /// Outbound IBC v2 EVM withdrawal packets (committed into QMDB for MMR inclusion proofs).
     pub pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
     pub next_ibcv2_sequence: u64,
+    /// Replay-protection set for claimed DEX swap commitments.
+    #[serde(default)]
+    pub claimed_swaps: HashSet<Hash32>,
+    /// Closed & withdrawn DEX LP position IDs (prevents double close/withdraw).
+    #[serde(default)]
+    pub closed_positions: HashSet<Hash32>,
+    #[serde(default)]
+    pub withdrawn_positions: HashSet<Hash32>,
+    /// Proposal-scoped nullifiers & tallies for private zero-knowledge governance voting.
+    #[serde(default)]
+    pub used_vote_nullifiers: HashSet<Hash32>,
+    #[serde(default)]
+    pub gov_tallies: BTreeMap<u64, GovTally>,
+    /// Net delegated voting power tracked per validator.
+    #[serde(default)]
+    pub delegated_by_validator: BTreeMap<Hash32, u128>,
+    /// Active & withdrawn Dutch auctions.
+    #[serde(default)]
+    pub active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
+    #[serde(default)]
+    pub withdrawn_auctions: HashSet<Hash32>,
 }
 
 impl Default for PqShieldedPool {
@@ -90,11 +132,66 @@ impl PqShieldedPool {
             ibcv2_received_packets: HashSet::new(),
             pending_ibcv2_packets: Vec::new(),
             next_ibcv2_sequence: 0,
+            claimed_swaps: HashSet::new(),
+            closed_positions: HashSet::new(),
+            withdrawn_positions: HashSet::new(),
+            used_vote_nullifiers: HashSet::new(),
+            gov_tallies: BTreeMap::new(),
+            delegated_by_validator: BTreeMap::new(),
+            active_auctions: BTreeMap::new(),
+            withdrawn_auctions: HashSet::new(),
         }
     }
 
     pub fn set_turnstile_cap(&mut self, asset_id: AssetId, max_supply: u64) {
         self.turnstile_caps.insert(asset_id, max_supply);
+    }
+
+    /// Deserialize `PqShieldedPool` from postcard bytes, falling back seamlessly to the pre-classical-actions
+    /// v1 snapshot layout so live testnet notes are never lost across upgrades.
+    pub fn from_postcard_compat(bytes: &[u8]) -> Option<Self> {
+        if let Ok(v2) = postcard::from_bytes::<Self>(bytes) {
+            return Some(v2);
+        }
+        #[derive(Deserialize)]
+        struct PqShieldedPoolV1 {
+            state_tree: PqStateTree,
+            nullifiers: TachyonNullifierAccumulator,
+            swap_outputs: BatchSwapOutputAccumulator,
+            valid_anchors: HashSet<Hash32>,
+            turnstile_caps: BTreeMap<AssetId, u64>,
+            turnstile_migrated: BTreeMap<AssetId, u64>,
+            penumbra1_spent_nfs: HashSet<Hash32>,
+            frost_received_deposits: HashSet<(String, Hash32)>,
+            pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
+            ibcv2_received_packets: HashSet<(u64, u64)>,
+            pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
+            next_ibcv2_sequence: u64,
+        }
+        postcard::from_bytes::<PqShieldedPoolV1>(bytes)
+            .ok()
+            .map(|v1| Self {
+                state_tree: v1.state_tree,
+                nullifiers: v1.nullifiers,
+                swap_outputs: v1.swap_outputs,
+                valid_anchors: v1.valid_anchors,
+                turnstile_caps: v1.turnstile_caps,
+                turnstile_migrated: v1.turnstile_migrated,
+                penumbra1_spent_nfs: v1.penumbra1_spent_nfs,
+                frost_received_deposits: v1.frost_received_deposits,
+                pending_frost_withdrawals: v1.pending_frost_withdrawals,
+                ibcv2_received_packets: v1.ibcv2_received_packets,
+                pending_ibcv2_packets: v1.pending_ibcv2_packets,
+                next_ibcv2_sequence: v1.next_ibcv2_sequence,
+                claimed_swaps: HashSet::new(),
+                closed_positions: HashSet::new(),
+                withdrawn_positions: HashSet::new(),
+                used_vote_nullifiers: HashSet::new(),
+                gov_tallies: BTreeMap::new(),
+                delegated_by_validator: BTreeMap::new(),
+                active_auctions: BTreeMap::new(),
+                withdrawn_auctions: HashSet::new(),
+            })
     }
 
     /// Verify and apply a `penumbra-2` transaction atomically.
@@ -124,6 +221,11 @@ impl PqShieldedPool {
         let mut seen_p1_nfs: HashSet<Hash32> = HashSet::new();
         let mut seen_frost_deposits: HashSet<(String, Hash32)> = HashSet::new();
         let mut seen_ibcv2_packets: HashSet<(u64, u64)> = HashSet::new();
+        let mut seen_claimed_swaps: HashSet<Hash32> = HashSet::new();
+        let mut seen_closed_pos: HashSet<Hash32> = HashSet::new();
+        let mut seen_withdrawn_pos: HashSet<Hash32> = HashSet::new();
+        let mut seen_vote_nfs: HashSet<Hash32> = HashSet::new();
+        let mut seen_withdrawn_auctions: HashSet<Hash32> = HashSet::new();
         let mut batch_migrated: BTreeMap<AssetId, u128> = BTreeMap::new();
 
         for flow in &tx.body.external_flows {
@@ -167,6 +269,41 @@ impl PqShieldedPool {
                     let key = (*evm_chain_id, *packet_seq);
                     if self.ibcv2_received_packets.contains(&key)
                         || !seen_ibcv2_packets.insert(key)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::DexSwapClaim { swap_commitment, .. } => {
+                    if self.claimed_swaps.contains(swap_commitment)
+                        || !seen_claimed_swaps.insert(*swap_commitment)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::DexPositionClose { position_id, .. } => {
+                    if self.closed_positions.contains(position_id)
+                        || !seen_closed_pos.insert(*position_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::DexPositionWithdraw { position_id, .. } => {
+                    if self.withdrawn_positions.contains(position_id)
+                        || !seen_withdrawn_pos.insert(*position_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::GovernanceDelegatorVote { vote_nullifier, .. } => {
+                    if self.used_vote_nullifiers.contains(vote_nullifier)
+                        || !seen_vote_nfs.insert(*vote_nullifier)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::DutchAuctionWithdraw { auction_id, .. } => {
+                    if self.withdrawn_auctions.contains(auction_id)
+                        || !seen_withdrawn_auctions.insert(*auction_id)
                     {
                         return Err(PqPoolError::NullifierAlreadySpent);
                     }
@@ -241,6 +378,82 @@ impl PqShieldedPool {
                         recipient_evm_addr: *recipient_evm_addr,
                         tx_effect_hash: effect_hash,
                     });
+                }
+                ExternalValueFlow::DexSwapClaim { swap_commitment, .. } => {
+                    self.claimed_swaps.insert(*swap_commitment);
+                }
+                ExternalValueFlow::DexPositionClose { position_id, .. } => {
+                    self.closed_positions.insert(*position_id);
+                }
+                ExternalValueFlow::DexPositionWithdraw { position_id, .. } => {
+                    self.withdrawn_positions.insert(*position_id);
+                }
+                ExternalValueFlow::StakeDelegate {
+                    validator_id,
+                    delegation_amount,
+                    ..
+                } => {
+                    let entry = self
+                        .delegated_by_validator
+                        .entry(*validator_id)
+                        .or_default();
+                    *entry = entry.saturating_add(*delegation_amount as u128);
+                }
+                ExternalValueFlow::StakeUndelegate {
+                    validator_id,
+                    delegation_amount,
+                    ..
+                } => {
+                    let entry = self
+                        .delegated_by_validator
+                        .entry(*validator_id)
+                        .or_default();
+                    *entry = entry.saturating_sub(*delegation_amount as u128);
+                }
+                ExternalValueFlow::GovernanceDelegatorVote {
+                    proposal_id,
+                    vote_choice,
+                    voting_power,
+                    vote_nullifier,
+                    ..
+                } => {
+                    self.used_vote_nullifiers.insert(*vote_nullifier);
+                    let tally = self.gov_tallies.entry(*proposal_id).or_default();
+                    match *vote_choice {
+                        0 => tally.abstain = tally.abstain.saturating_add(*voting_power as u128),
+                        1 => tally.yes = tally.yes.saturating_add(*voting_power as u128),
+                        2 => tally.no = tally.no.saturating_add(*voting_power as u128),
+                        _ => {}
+                    }
+                }
+                ExternalValueFlow::DutchAuctionSchedule {
+                    auction_id,
+                    input_asset,
+                    output_asset,
+                    input_amount,
+                    min_output,
+                    max_output,
+                    start_height,
+                    end_height,
+                    ..
+                } => {
+                    self.active_auctions.insert(
+                        *auction_id,
+                        DutchAuctionRecord {
+                            auction_id: *auction_id,
+                            input_asset: *input_asset,
+                            output_asset: *output_asset,
+                            input_amount: *input_amount,
+                            min_output: *min_output,
+                            max_output: *max_output,
+                            start_height: *start_height,
+                            end_height: *end_height,
+                        },
+                    );
+                }
+                ExternalValueFlow::DutchAuctionWithdraw { auction_id, .. } => {
+                    self.active_auctions.remove(auction_id);
+                    self.withdrawn_auctions.insert(*auction_id);
                 }
                 _ => {}
             }

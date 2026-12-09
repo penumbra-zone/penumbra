@@ -2449,6 +2449,83 @@ async fn handle_chain_tape(
     Ok(Json(g.chain_tape.clone()))
 }
 
+async fn handle_gov_tallies(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let tallies: Vec<serde_json::Value> = g
+        .pool
+        .gov_tallies
+        .iter()
+        .map(|(&proposal_id, t)| {
+            serde_json::json!({
+                "proposal_id": proposal_id,
+                "yes": t.yes.to_string(),
+                "no": t.no.to_string(),
+                "abstain": t.abstain.to_string(),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "tallies": tallies,
+        "total_vote_nullifiers": g.pool.used_vote_nullifiers.len(),
+    })))
+}
+
+async fn handle_stake_delegations(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let validators: Vec<serde_json::Value> = g
+        .pool
+        .delegated_by_validator
+        .iter()
+        .map(|(val_id, vp)| {
+            serde_json::json!({
+                "validator_id": hex::encode(val_id),
+                "delegated_amount": vp.to_string(),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "validators": validators })))
+}
+
+async fn handle_active_auctions(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let auctions: Vec<serde_json::Value> = g
+        .pool
+        .active_auctions
+        .values()
+        .map(|a| {
+            serde_json::json!({
+                "auction_id": hex::encode(a.auction_id),
+                "input_asset": hex::encode(a.input_asset),
+                "output_asset": hex::encode(a.output_asset),
+                "input_amount": a.input_amount,
+                "min_output": a.min_output,
+                "max_output": a.max_output,
+                "start_height": a.start_height,
+                "end_height": a.end_height,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "active": auctions,
+        "withdrawn_count": g.pool.withdrawn_auctions.len(),
+    })))
+}
+
 async fn handle_launch_add_lp(
     State(st): State<PqHttpState>,
     Json(req): Json<LaunchAddLpRequest>,
@@ -3116,7 +3193,7 @@ pub async fn run_simplex_node(
     let pq_state_path = data_dir.join("pq_pool_state.postcard");
     let mut pq_pool = match std::fs::read(&pq_state_path)
         .ok()
-        .and_then(|bytes| postcard::from_bytes::<PqShieldedPool>(&bytes).ok())
+        .and_then(|bytes| PqShieldedPool::from_postcard_compat(&bytes))
     {
         Some(restored) => {
             tracing::info!(
@@ -3919,6 +3996,9 @@ pub async fn run_simplex_node(
         .route("/market/dispute", post(handle_market_dispute))
         .route("/market/review", post(handle_market_review))
         .route("/chain/tape", get(handle_chain_tape))
+        .route("/gov/tallies", get(handle_gov_tallies))
+        .route("/stake/delegations", get(handle_stake_delegations))
+        .route("/auctions", get(handle_active_auctions))
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob))
         .layer(CorsLayer::permissive())

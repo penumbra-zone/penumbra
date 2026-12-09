@@ -159,8 +159,98 @@ pub enum ExternalValueFlow {
         fee_bps: u32,
         nonce: [u8; 32],
     },
+    /// Claim batch-cleared DEX swap output (`lambda_1_i`, `lambda_2_i`) into shielded PQ notes.
+    DexSwapClaim {
+        swap_commitment: Hash32,
+        asset_1: AssetId,
+        asset_2: AssetId,
+        lambda_1_i: u64,
+        lambda_2_i: u64,
+    },
+    /// Close an open DEX LP position by burning its `lpnft_opened` note and minting `lpnft_closed`.
+    DexPositionClose {
+        position_id: Hash32,
+        opened_lpnft_id: AssetId,
+        closed_lpnft_id: AssetId,
+    },
+    /// Withdraw reserves `(r1, r2)` from a closed DEX LP position into shielded PQ notes.
+    DexPositionWithdraw {
+        position_id: Hash32,
+        closed_lpnft_id: AssetId,
+        withdrawn_lpnft_id: AssetId,
+        asset_1: AssetId,
+        asset_2: AssetId,
+        r1: u64,
+        r2: u64,
+    },
+    /// Delegate liquid UM to a validator, minting shielded `udelegation_<validator>` notes.
+    StakeDelegate {
+        validator_id: Hash32,
+        um_asset_id: AssetId,
+        delegation_asset_id: AssetId,
+        unbonded_amount: u64,
+        delegation_amount: u64,
+    },
+    /// Begin unbonding staked `udelegation_<validator>` notes into `unbonding_<validator>_<epoch>`.
+    StakeUndelegate {
+        validator_id: Hash32,
+        delegation_asset_id: AssetId,
+        unbonding_asset_id: AssetId,
+        delegation_amount: u64,
+        unbonding_amount: u64,
+        start_epoch: u64,
+    },
+    /// Claim unbonded UM after the unbonding period, proving exact slashing penalty math in R1CS.
+    StakeUndelegateClaim {
+        validator_id: Hash32,
+        unbonding_asset_id: AssetId,
+        um_asset_id: AssetId,
+        unbonding_amount: u64,
+        penalty_bps: u32,
+        claimed_um: u64,
+    },
+    /// Zero-knowledge shielded governance vote (`0=Abstain, 1=Yes, 2=No`) proving ownership of a
+    /// staked delegation note at `anchor_root` WITHOUT spending it (proposal-scoped nullifier!).
+    GovernanceDelegatorVote {
+        proposal_id: u64,
+        vote_choice: u8,
+        validator_id: Hash32,
+        voting_power: u64,
+        vote_nullifier: Hash32,
+    },
+    /// Schedule a private Dutch auction locking `input_amount` behind a shielded `auctionnft` UTXO.
+    DutchAuctionSchedule {
+        auction_id: Hash32,
+        input_asset: AssetId,
+        output_asset: AssetId,
+        input_amount: u64,
+        min_output: u64,
+        max_output: u64,
+        start_height: u64,
+        end_height: u64,
+        auction_nft_id: AssetId,
+    },
+    /// Withdraw settled output + any unfilled refund from a Dutch auction by burning its NFT.
+    DutchAuctionWithdraw {
+        auction_id: Hash32,
+        auction_nft_id: AssetId,
+        output_asset: AssetId,
+        output_amount: u64,
+        refunded_input_asset: AssetId,
+        refunded_input_amount: u64,
+    },
     /// Explicit transaction fee paid in public visible balance.
     Fee { asset_id: AssetId, amount: u64 },
+}
+
+/// Private witness for a non-spending zero-knowledge `GovernanceDelegatorVote` action.
+#[derive(Clone, Debug)]
+pub struct GovVoteWitness {
+    pub proposal_id: u64,
+    pub vote_choice: u8,
+    pub validator_id: Hash32,
+    pub delegation_note: PqNote,
+    pub path: MerklePath,
 }
 
 /// Private spend input in a `PqTransactionPlan`.
@@ -356,6 +446,212 @@ fn compute_and_check_balance(
                         .ok_or(PqPoolError::BalanceMismatch)?;
                 }
             }
+            ExternalValueFlow::DexSwapClaim {
+                asset_1,
+                asset_2,
+                lambda_1_i,
+                lambda_2_i,
+                ..
+            } => {
+                if asset_1 == asset_2 || (*lambda_1_i == 0 && *lambda_2_i == 0) {
+                    return Err(PqPoolError::InvalidSwap);
+                }
+                if *lambda_1_i > 0 {
+                    let entry = visible.entry(*asset_1).or_default();
+                    *entry = entry
+                        .checked_add(*lambda_1_i as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+                if *lambda_2_i > 0 {
+                    let entry = visible.entry(*asset_2).or_default();
+                    *entry = entry
+                        .checked_add(*lambda_2_i as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::DexPositionClose {
+                opened_lpnft_id,
+                closed_lpnft_id,
+                ..
+            } => {
+                if opened_lpnft_id == closed_lpnft_id {
+                    return Err(PqPoolError::InvalidSwap);
+                }
+                let e_open = visible.entry(*opened_lpnft_id).or_default();
+                *e_open = e_open.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_closed = visible.entry(*closed_lpnft_id).or_default();
+                *e_closed = e_closed.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DexPositionWithdraw {
+                closed_lpnft_id,
+                withdrawn_lpnft_id,
+                asset_1,
+                asset_2,
+                r1,
+                r2,
+                ..
+            } => {
+                if closed_lpnft_id == withdrawn_lpnft_id || asset_1 == asset_2 {
+                    return Err(PqPoolError::InvalidSwap);
+                }
+                let e_closed = visible.entry(*closed_lpnft_id).or_default();
+                *e_closed = e_closed.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_wd = visible.entry(*withdrawn_lpnft_id).or_default();
+                *e_wd = e_wd.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+                if *r1 > 0 {
+                    let e1 = visible.entry(*asset_1).or_default();
+                    *e1 = e1
+                        .checked_add(*r1 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+                if *r2 > 0 {
+                    let e2 = visible.entry(*asset_2).or_default();
+                    *e2 = e2
+                        .checked_add(*r2 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::StakeDelegate {
+                um_asset_id,
+                delegation_asset_id,
+                unbonded_amount,
+                delegation_amount,
+                ..
+            } => {
+                if um_asset_id == delegation_asset_id
+                    || *unbonded_amount == 0
+                    || *delegation_amount == 0
+                {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let e_um = visible.entry(*um_asset_id).or_default();
+                *e_um = e_um
+                    .checked_sub(*unbonded_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_del = visible.entry(*delegation_asset_id).or_default();
+                *e_del = e_del
+                    .checked_add(*delegation_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::StakeUndelegate {
+                delegation_asset_id,
+                unbonding_asset_id,
+                delegation_amount,
+                unbonding_amount,
+                ..
+            } => {
+                if delegation_asset_id == unbonding_asset_id
+                    || *delegation_amount == 0
+                    || *unbonding_amount == 0
+                {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let e_del = visible.entry(*delegation_asset_id).or_default();
+                *e_del = e_del
+                    .checked_sub(*delegation_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_unb = visible.entry(*unbonding_asset_id).or_default();
+                *e_unb = e_unb
+                    .checked_add(*unbonding_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::StakeUndelegateClaim {
+                unbonding_asset_id,
+                um_asset_id,
+                unbonding_amount,
+                penalty_bps,
+                claimed_um,
+                ..
+            } => {
+                if unbonding_asset_id == um_asset_id
+                    || *unbonding_amount == 0
+                    || *penalty_bps > 10_000
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid undelegate claim parameters".into(),
+                    ));
+                }
+                let expected_um = ((*unbonding_amount as u128)
+                    * ((10_000u32 - *penalty_bps) as u128)
+                    / 10_000u128) as u64;
+                if *claimed_um != expected_um {
+                    return Err(PqPoolError::BalanceMismatch);
+                }
+                let e_unb = visible.entry(*unbonding_asset_id).or_default();
+                *e_unb = e_unb
+                    .checked_sub(*unbonding_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                if *claimed_um > 0 {
+                    let e_um = visible.entry(*um_asset_id).or_default();
+                    *e_um = e_um
+                        .checked_add(*claimed_um as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::GovernanceDelegatorVote {
+                vote_choice,
+                voting_power,
+                ..
+            } => {
+                if *vote_choice > 2 || *voting_power == 0 {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid governance vote choice or zero voting power".into(),
+                    ));
+                }
+            }
+            ExternalValueFlow::DutchAuctionSchedule {
+                input_asset,
+                output_asset,
+                input_amount,
+                min_output,
+                max_output,
+                start_height,
+                end_height,
+                auction_nft_id,
+                ..
+            } => {
+                if input_asset == output_asset
+                    || *input_amount == 0
+                    || *max_output < *min_output
+                    || *end_height <= *start_height
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid Dutch auction schedule parameters".into(),
+                    ));
+                }
+                let e_in = visible.entry(*input_asset).or_default();
+                *e_in = e_in
+                    .checked_sub(*input_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = visible.entry(*auction_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DutchAuctionWithdraw {
+                auction_nft_id,
+                output_asset,
+                output_amount,
+                refunded_input_asset,
+                refunded_input_amount,
+                ..
+            } => {
+                if *output_amount == 0 && *refunded_input_amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let e_nft = visible.entry(*auction_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                if *output_amount > 0 {
+                    let e_out = visible.entry(*output_asset).or_default();
+                    *e_out = e_out
+                        .checked_add(*output_amount as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+                if *refunded_input_amount > 0 {
+                    let e_ref = visible.entry(*refunded_input_asset).or_default();
+                    *e_ref = e_ref
+                        .checked_add(*refunded_input_amount as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
             ExternalValueFlow::Fee { asset_id, amount } => {
                 let entry = visible.entry(*asset_id).or_default();
                 *entry = entry
@@ -489,6 +785,19 @@ impl PqTxProver {
         witnesses: &[MerklePath],
         spend_key: &PqSpendKey,
     ) -> Result<(PqTransaction, TxProveMetrics), PqPoolError> {
+        self.prove_tx_with_votes(plan, anchor_root, witnesses, &[], spend_key)
+    }
+
+    /// Prove a complete multi-action `penumbra-2` transaction including optional non-spending
+    /// zero-knowledge `GovernanceDelegatorVote` witnesses (matching Penumbra v1 `DelegatorVoteProof`!).
+    pub fn prove_tx_with_votes(
+        &self,
+        plan: &PqTransactionPlan,
+        anchor_root: Hash32,
+        witnesses: &[MerklePath],
+        gov_votes: &[GovVoteWitness],
+        spend_key: &PqSpendKey,
+    ) -> Result<(PqTransaction, TxProveMetrics), PqPoolError> {
         if witnesses.len() != plan.spends.len() {
             return Err(PqPoolError::InvalidMerkleWitness(0));
         }
@@ -579,6 +888,17 @@ impl PqTxProver {
         for sw in &plan.swaps {
             r1cs.enforce_swap(sw)?;
         }
+        for gv in gov_votes {
+            let expected_vote_nf =
+                spend_key.derive_gov_vote_nullifier(gv.proposal_id, &gv.delegation_note.commitment());
+            r1cs.enforce_delegator_vote(
+                gv,
+                spend_key,
+                &anchor_root,
+                &expected_vote_nf,
+            )?;
+        }
+        r1cs.enforce_external_actions(&plan.external_flows)?;
         r1cs.enforce_value_balance(
             &plan.spends,
             &plan.outputs,
@@ -780,6 +1100,212 @@ pub fn verify_tx_independent(
                     let entry = expected_vis.entry(*asset_2).or_default();
                     *entry = entry
                         .checked_sub(*r2 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::DexSwapClaim {
+                asset_1,
+                asset_2,
+                lambda_1_i,
+                lambda_2_i,
+                ..
+            } => {
+                if asset_1 == asset_2 || (*lambda_1_i == 0 && *lambda_2_i == 0) {
+                    return Err(PqPoolError::InvalidSwap);
+                }
+                if *lambda_1_i > 0 {
+                    let entry = expected_vis.entry(*asset_1).or_default();
+                    *entry = entry
+                        .checked_add(*lambda_1_i as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+                if *lambda_2_i > 0 {
+                    let entry = expected_vis.entry(*asset_2).or_default();
+                    *entry = entry
+                        .checked_add(*lambda_2_i as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::DexPositionClose {
+                opened_lpnft_id,
+                closed_lpnft_id,
+                ..
+            } => {
+                if opened_lpnft_id == closed_lpnft_id {
+                    return Err(PqPoolError::InvalidSwap);
+                }
+                let e_open = expected_vis.entry(*opened_lpnft_id).or_default();
+                *e_open = e_open.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_closed = expected_vis.entry(*closed_lpnft_id).or_default();
+                *e_closed = e_closed.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DexPositionWithdraw {
+                closed_lpnft_id,
+                withdrawn_lpnft_id,
+                asset_1,
+                asset_2,
+                r1,
+                r2,
+                ..
+            } => {
+                if closed_lpnft_id == withdrawn_lpnft_id || asset_1 == asset_2 {
+                    return Err(PqPoolError::InvalidSwap);
+                }
+                let e_closed = expected_vis.entry(*closed_lpnft_id).or_default();
+                *e_closed = e_closed.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_wd = expected_vis.entry(*withdrawn_lpnft_id).or_default();
+                *e_wd = e_wd.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+                if *r1 > 0 {
+                    let e1 = expected_vis.entry(*asset_1).or_default();
+                    *e1 = e1
+                        .checked_add(*r1 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+                if *r2 > 0 {
+                    let e2 = expected_vis.entry(*asset_2).or_default();
+                    *e2 = e2
+                        .checked_add(*r2 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::StakeDelegate {
+                um_asset_id,
+                delegation_asset_id,
+                unbonded_amount,
+                delegation_amount,
+                ..
+            } => {
+                if um_asset_id == delegation_asset_id
+                    || *unbonded_amount == 0
+                    || *delegation_amount == 0
+                {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let e_um = expected_vis.entry(*um_asset_id).or_default();
+                *e_um = e_um
+                    .checked_sub(*unbonded_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_del = expected_vis.entry(*delegation_asset_id).or_default();
+                *e_del = e_del
+                    .checked_add(*delegation_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::StakeUndelegate {
+                delegation_asset_id,
+                unbonding_asset_id,
+                delegation_amount,
+                unbonding_amount,
+                ..
+            } => {
+                if delegation_asset_id == unbonding_asset_id
+                    || *delegation_amount == 0
+                    || *unbonding_amount == 0
+                {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let e_del = expected_vis.entry(*delegation_asset_id).or_default();
+                *e_del = e_del
+                    .checked_sub(*delegation_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_unb = expected_vis.entry(*unbonding_asset_id).or_default();
+                *e_unb = e_unb
+                    .checked_add(*unbonding_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::StakeUndelegateClaim {
+                unbonding_asset_id,
+                um_asset_id,
+                unbonding_amount,
+                penalty_bps,
+                claimed_um,
+                ..
+            } => {
+                if unbonding_asset_id == um_asset_id
+                    || *unbonding_amount == 0
+                    || *penalty_bps > 10_000
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid undelegate claim parameters".into(),
+                    ));
+                }
+                let expected_um = ((*unbonding_amount as u128)
+                    * ((10_000u32 - *penalty_bps) as u128)
+                    / 10_000u128) as u64;
+                if *claimed_um != expected_um {
+                    return Err(PqPoolError::BalanceMismatch);
+                }
+                let e_unb = expected_vis.entry(*unbonding_asset_id).or_default();
+                *e_unb = e_unb
+                    .checked_sub(*unbonding_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                if *claimed_um > 0 {
+                    let e_um = expected_vis.entry(*um_asset_id).or_default();
+                    *e_um = e_um
+                        .checked_add(*claimed_um as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::GovernanceDelegatorVote {
+                vote_choice,
+                voting_power,
+                ..
+            } => {
+                if *vote_choice > 2 || *voting_power == 0 {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid governance vote choice or zero voting power".into(),
+                    ));
+                }
+            }
+            ExternalValueFlow::DutchAuctionSchedule {
+                input_asset,
+                output_asset,
+                input_amount,
+                min_output,
+                max_output,
+                start_height,
+                end_height,
+                auction_nft_id,
+                ..
+            } => {
+                if input_asset == output_asset
+                    || *input_amount == 0
+                    || *max_output < *min_output
+                    || *end_height <= *start_height
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid Dutch auction schedule parameters".into(),
+                    ));
+                }
+                let e_in = expected_vis.entry(*input_asset).or_default();
+                *e_in = e_in
+                    .checked_sub(*input_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = expected_vis.entry(*auction_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DutchAuctionWithdraw {
+                auction_nft_id,
+                output_asset,
+                output_amount,
+                refunded_input_asset,
+                refunded_input_amount,
+                ..
+            } => {
+                if *output_amount == 0 && *refunded_input_amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                let e_nft = expected_vis.entry(*auction_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                if *output_amount > 0 {
+                    let e_out = expected_vis.entry(*output_asset).or_default();
+                    *e_out = e_out
+                        .checked_add(*output_amount as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+                if *refunded_input_amount > 0 {
+                    let e_ref = expected_vis.entry(*refunded_input_asset).or_default();
+                    *e_ref = e_ref
+                        .checked_add(*refunded_input_amount as i128)
                         .ok_or(PqPoolError::BalanceMismatch)?;
                 }
             }

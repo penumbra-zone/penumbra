@@ -95,6 +95,62 @@ impl PqSpendKey {
     pub fn derive_nullifier(&self, epoch: u64, note_cm: &NoteCommitment) -> Nullifier {
         derive_epoch_nullifier(&self.nk, epoch, note_cm)
     }
+
+    /// Proposal-scoped zero-knowledge governance vote nullifier:
+    /// `BLAKE3("penumbra2-gov-vote-nf", nk || proposal_id || delegation_note_cm)`.
+    /// Prevents double-voting on `proposal_id` WITHOUT spending the underlying staked note!
+    pub fn derive_gov_vote_nullifier(
+        &self,
+        proposal_id: u64,
+        delegation_note_cm: &NoteCommitment,
+    ) -> Nullifier {
+        derive_gov_vote_nullifier(&self.nk, proposal_id, delegation_note_cm)
+    }
+}
+
+/// Deterministic proposal-scoped governance vote nullifier.
+pub fn derive_gov_vote_nullifier(
+    nk: &[u8; 32],
+    proposal_id: u64,
+    delegation_note_cm: &NoteCommitment,
+) -> Nullifier {
+    let mut buf = [0u8; 72];
+    buf[..32].copy_from_slice(nk);
+    buf[32..40].copy_from_slice(&proposal_id.to_le_bytes());
+    buf[40..72].copy_from_slice(delegation_note_cm);
+    blake3_hash(b"penumbra2-gov-vote-nf", &buf)
+}
+
+/// Deterministic asset IDs for Penumbra classical stateful NFTs & staking tokens in `penumbra-2`.
+pub fn position_id_from_nonce(nonce: &[u8; 32]) -> Hash32 {
+    blake3_hash(b"penumbra2-dex-pos-id", nonce)
+}
+
+pub fn lpnft_opened_asset_id(position_id: &Hash32) -> AssetId {
+    blake3_hash(b"penumbra2-lpnft-opened", position_id)
+}
+
+pub fn lpnft_closed_asset_id(position_id: &Hash32) -> AssetId {
+    blake3_hash(b"penumbra2-lpnft-closed", position_id)
+}
+
+pub fn lpnft_withdrawn_asset_id(position_id: &Hash32) -> AssetId {
+    blake3_hash(b"penumbra2-lpnft-withdrawn", position_id)
+}
+
+pub fn delegation_asset_id(validator_id: &Hash32) -> AssetId {
+    blake3_hash(b"penumbra2-delegation", validator_id)
+}
+
+pub fn unbonding_asset_id(validator_id: &Hash32, start_epoch: u64) -> AssetId {
+    let mut buf = [0u8; 40];
+    buf[..32].copy_from_slice(validator_id);
+    buf[32..40].copy_from_slice(&start_epoch.to_le_bytes());
+    blake3_hash(b"penumbra2-unbonding", &buf)
+}
+
+pub fn auction_nft_asset_id(auction_id: &Hash32) -> AssetId {
+    blake3_hash(b"penumbra2-auction-nft", auction_id)
 }
 
 /// Deterministic Tachyon-style epoch-scoped nullifier `BLAKE3("penumbra2-nf", nk || epoch || note_cm)`.

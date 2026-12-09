@@ -46,7 +46,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys::{blake3_hash, AssetId, Hash32, PqNote, PqSpendKey};
 use crate::tree::{MerklePath, TREE_DEPTH};
-use crate::tx::{ExternalValueFlow, PqPoolError, PqSwapBody, PqTransactionBody, SpendPlan};
+use crate::tx::{
+    ExternalValueFlow, GovVoteWitness, PqPoolError, PqSwapBody, PqTransactionBody, SpendPlan,
+};
 
 /// Maximum supported sumcheck variables (`2^20 = 1,048,576` R1CS constraints per tx).
 const MAX_SUMCHECK_VARS: usize = 20;
@@ -325,6 +327,279 @@ impl PqR1csBuilder {
         Ok(())
     }
 
+    /// Enforce distinct 32-byte asset IDs (`a != b`) via first differing `u32` word inverse witness.
+    fn enforce_distinct_assets(&mut self, a: &AssetId, b: &AssetId) -> Result<(), PqPoolError> {
+        let mut diff_word = BinaryElem32::zero();
+        for (aw_b, bw_b) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let aw = BinaryElem32::from(u32::from_le_bytes([aw_b[0], aw_b[1], aw_b[2], aw_b[3]]));
+            let bw = BinaryElem32::from(u32::from_le_bytes([bw_b[0], bw_b[1], bw_b[2], bw_b[3]]));
+            let d = aw.add(&bw);
+            if d != BinaryElem32::zero() {
+                diff_word = d;
+                break;
+            }
+        }
+        self.enforce_nonzero(diff_word)
+            .map_err(|_| PqPoolError::InvalidSwap)
+    }
+
+    /// Enforce a zero-knowledge non-spending `GovernanceDelegatorVote` circuit:
+    /// - Proves `delegation_note` ownership (`spend_tag`) and full 24-level Merkle membership at `anchor_root`
+    ///   WITHOUT spending the note!
+    /// - Constrains `vote_choice ∈ {0=Abstain, 1=Yes, 2=No}` via `b0 * b1 == 0`.
+    /// - Enforces proposal-scoped nullifier `BLAKE3("penumbra2-gov-vote-nf", nk || proposal_id || cm)`.
+    pub fn enforce_delegator_vote(
+        &mut self,
+        gv: &GovVoteWitness,
+        spend_key: &PqSpendKey,
+        anchor_root: &Hash32,
+        public_vote_nf: &Hash32,
+    ) -> Result<(), PqPoolError> {
+        if gv.vote_choice > 2 || gv.delegation_note.amount == 0 {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "invalid governance vote choice or zero stake".into(),
+            ));
+        }
+        let b0 = if (gv.vote_choice & 1) == 1 {
+            BinaryElem32::one()
+        } else {
+            BinaryElem32::zero()
+        };
+        let b1 = if ((gv.vote_choice >> 1) & 1) == 1 {
+            BinaryElem32::one()
+        } else {
+            BinaryElem32::zero()
+        };
+        self.enforce_bit(b0);
+        self.enforce_bit(b1);
+        // Forbids vote_choice == 3 (b0 == 1 && b1 == 1)
+        self.add_gate(b0, b1, BinaryElem32::zero());
+
+        let _vp_bits = self.constrain_u64_bits(gv.delegation_note.amount);
+
+        // Key ownership gate
+        let expected_tag = spend_key.spend_tag();
+        if gv.delegation_note.address.spend_tag != expected_tag {
+            return Err(PqPoolError::WrongSpendKey);
+        }
+        self.enforce_tag16_eq(&gv.delegation_note.address.spend_tag, &expected_tag);
+
+        // Full 24-level Merkle membership circuit (non-spending!)
+        let cm = gv.delegation_note.commitment();
+        let mut cur = cm;
+        let mut idx = gv.path.position;
+        if gv.path.siblings.len() != TREE_DEPTH || gv.path.position >= (1u64 << TREE_DEPTH) {
+            return Err(PqPoolError::InvalidMerkleWitness(0));
+        }
+        for sib in &gv.path.siblings {
+            let p_bit = if (idx & 1) == 1 {
+                BinaryElem32::one()
+            } else {
+                BinaryElem32::zero()
+            };
+            self.enforce_bit(p_bit);
+            let (left_h, right_h) = if idx & 1 == 0 {
+                (cur, *sib)
+            } else {
+                (*sib, cur)
+            };
+            for w in 0..8 {
+                let off = w * 4;
+                let cur_w = BinaryElem32::from(u32::from_le_bytes([
+                    cur[off],
+                    cur[off + 1],
+                    cur[off + 2],
+                    cur[off + 3],
+                ]));
+                let sib_w = BinaryElem32::from(u32::from_le_bytes([
+                    sib[off],
+                    sib[off + 1],
+                    sib[off + 2],
+                    sib[off + 3],
+                ]));
+                let l_w = BinaryElem32::from(u32::from_le_bytes([
+                    left_h[off],
+                    left_h[off + 1],
+                    left_h[off + 2],
+                    left_h[off + 3],
+                ]));
+                let r_w = BinaryElem32::from(u32::from_le_bytes([
+                    right_h[off],
+                    right_h[off + 1],
+                    right_h[off + 2],
+                    right_h[off + 3],
+                ]));
+                let diff = cur_w.add(&sib_w);
+                self.add_gate(p_bit, diff, l_w.add(&cur_w));
+                self.add_gate(p_bit, diff, r_w.add(&sib_w));
+            }
+            let mut pair_buf = [0u8; 64];
+            pair_buf[..32].copy_from_slice(&left_h);
+            pair_buf[32..].copy_from_slice(&right_h);
+            cur = blake3_hash(b"penumbra2-merkle-node", &pair_buf);
+            idx >>= 1;
+        }
+        self.enforce_eq(BinaryElem32::from(idx as u32), BinaryElem32::zero());
+        if &cur != anchor_root {
+            return Err(PqPoolError::InvalidMerkleWitness(0));
+        }
+        self.enforce_hash32_eq(&cur, anchor_root);
+
+        let derived_vote_nf = spend_key.derive_gov_vote_nullifier(gv.proposal_id, &cm);
+        self.enforce_hash32_eq(&derived_vote_nf, public_vote_nf);
+        Ok(())
+    }
+
+    /// Enforce R1CS structural, range & penalty invariants on all classical external actions
+    /// (SwapClaim, PositionOpen/Close/Withdraw, Stake Delegate/Undelegate/Claim, GovVote, DutchAuction).
+    pub fn enforce_external_actions(
+        &mut self,
+        external_flows: &[ExternalValueFlow],
+    ) -> Result<(), PqPoolError> {
+        for flow in external_flows {
+            match flow {
+                ExternalValueFlow::DexPositionOpen {
+                    asset_1,
+                    asset_2,
+                    r1,
+                    r2,
+                    p,
+                    q,
+                    ..
+                } => {
+                    self.enforce_distinct_assets(asset_1, asset_2)?;
+                    let _ = self.constrain_u64_bits(*r1);
+                    let _ = self.constrain_u64_bits(*r2);
+                    let _ = self.constrain_u64_bits(*p);
+                    let _ = self.constrain_u64_bits(*q);
+                }
+                ExternalValueFlow::DexSwapClaim {
+                    asset_1,
+                    asset_2,
+                    lambda_1_i,
+                    lambda_2_i,
+                    ..
+                } => {
+                    self.enforce_distinct_assets(asset_1, asset_2)?;
+                    let _ = self.constrain_u64_bits(*lambda_1_i);
+                    let _ = self.constrain_u64_bits(*lambda_2_i);
+                }
+                ExternalValueFlow::DexPositionClose {
+                    opened_lpnft_id,
+                    closed_lpnft_id,
+                    ..
+                } => {
+                    self.enforce_distinct_assets(opened_lpnft_id, closed_lpnft_id)?;
+                }
+                ExternalValueFlow::DexPositionWithdraw {
+                    closed_lpnft_id,
+                    withdrawn_lpnft_id,
+                    asset_1,
+                    asset_2,
+                    r1,
+                    r2,
+                    ..
+                } => {
+                    self.enforce_distinct_assets(closed_lpnft_id, withdrawn_lpnft_id)?;
+                    self.enforce_distinct_assets(asset_1, asset_2)?;
+                    let _ = self.constrain_u64_bits(*r1);
+                    let _ = self.constrain_u64_bits(*r2);
+                }
+                ExternalValueFlow::StakeDelegate {
+                    um_asset_id,
+                    delegation_asset_id,
+                    unbonded_amount,
+                    delegation_amount,
+                    ..
+                } => {
+                    self.enforce_distinct_assets(um_asset_id, delegation_asset_id)?;
+                    let _ = self.constrain_u64_bits(*unbonded_amount);
+                    let _ = self.constrain_u64_bits(*delegation_amount);
+                }
+                ExternalValueFlow::StakeUndelegate {
+                    delegation_asset_id,
+                    unbonding_asset_id,
+                    delegation_amount,
+                    unbonding_amount,
+                    ..
+                } => {
+                    self.enforce_distinct_assets(delegation_asset_id, unbonding_asset_id)?;
+                    let _ = self.constrain_u64_bits(*delegation_amount);
+                    let _ = self.constrain_u64_bits(*unbonding_amount);
+                }
+                ExternalValueFlow::StakeUndelegateClaim {
+                    unbonding_asset_id,
+                    um_asset_id,
+                    unbonding_amount,
+                    penalty_bps,
+                    claimed_um,
+                    ..
+                } => {
+                    self.enforce_distinct_assets(unbonding_asset_id, um_asset_id)?;
+                    let _ = self.constrain_u64_bits(*unbonding_amount);
+                    let _ = self.constrain_u64_bits(*claimed_um);
+                    if *penalty_bps > 10_000 {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "penalty_bps > 10000".into(),
+                        ));
+                    }
+                    let expected = ((*unbonding_amount as u128)
+                        * ((10_000u32 - *penalty_bps) as u128)
+                        / 10_000u128) as u64;
+                    let c_lo = BinaryElem32::from(*claimed_um as u32);
+                    let e_lo = BinaryElem32::from(expected as u32);
+                    let c_hi = BinaryElem32::from((*claimed_um >> 32) as u32);
+                    let e_hi = BinaryElem32::from((expected >> 32) as u32);
+                    self.enforce_eq(c_lo, e_lo);
+                    self.enforce_eq(c_hi, e_hi);
+                }
+                ExternalValueFlow::GovernanceDelegatorVote {
+                    vote_choice,
+                    voting_power,
+                    ..
+                } => {
+                    let b0 = if (*vote_choice & 1) == 1 {
+                        BinaryElem32::one()
+                    } else {
+                        BinaryElem32::zero()
+                    };
+                    let b1 = if ((*vote_choice >> 1) & 1) == 1 {
+                        BinaryElem32::one()
+                    } else {
+                        BinaryElem32::zero()
+                    };
+                    self.enforce_bit(b0);
+                    self.enforce_bit(b1);
+                    self.add_gate(b0, b1, BinaryElem32::zero());
+                    let _ = self.constrain_u64_bits(*voting_power);
+                }
+                ExternalValueFlow::DutchAuctionSchedule {
+                    input_asset,
+                    output_asset,
+                    input_amount,
+                    min_output,
+                    max_output,
+                    ..
+                } => {
+                    self.enforce_distinct_assets(input_asset, output_asset)?;
+                    let _ = self.constrain_u64_bits(*input_amount);
+                    let _ = self.constrain_u64_bits(*min_output);
+                    let _ = self.constrain_u64_bits(*max_output);
+                }
+                ExternalValueFlow::DutchAuctionWithdraw {
+                    output_amount,
+                    refunded_input_amount,
+                    ..
+                } => {
+                    let _ = self.constrain_u64_bits(*output_amount);
+                    let _ = self.constrain_u64_bits(*refunded_input_amount);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Enforce exact 128-bit binary ripple-carry value conservation across ALL assets in the tx!
     pub fn enforce_value_balance(
         &mut self,
@@ -377,6 +652,138 @@ impl PqR1csBuilder {
                     if *r2 > 0 {
                         assets.insert(*asset_2);
                         outflows.entry(*asset_2).or_default().push(*r2);
+                    }
+                }
+                ExternalValueFlow::DexSwapClaim {
+                    asset_1,
+                    asset_2,
+                    lambda_1_i,
+                    lambda_2_i,
+                    ..
+                } => {
+                    if *lambda_1_i > 0 {
+                        assets.insert(*asset_1);
+                        inflows.entry(*asset_1).or_default().push(*lambda_1_i);
+                    }
+                    if *lambda_2_i > 0 {
+                        assets.insert(*asset_2);
+                        inflows.entry(*asset_2).or_default().push(*lambda_2_i);
+                    }
+                }
+                ExternalValueFlow::DexPositionClose {
+                    opened_lpnft_id,
+                    closed_lpnft_id,
+                    ..
+                } => {
+                    assets.insert(*opened_lpnft_id);
+                    outflows.entry(*opened_lpnft_id).or_default().push(1);
+                    assets.insert(*closed_lpnft_id);
+                    inflows.entry(*closed_lpnft_id).or_default().push(1);
+                }
+                ExternalValueFlow::DexPositionWithdraw {
+                    closed_lpnft_id,
+                    withdrawn_lpnft_id,
+                    asset_1,
+                    asset_2,
+                    r1,
+                    r2,
+                    ..
+                } => {
+                    assets.insert(*closed_lpnft_id);
+                    outflows.entry(*closed_lpnft_id).or_default().push(1);
+                    assets.insert(*withdrawn_lpnft_id);
+                    inflows.entry(*withdrawn_lpnft_id).or_default().push(1);
+                    if *r1 > 0 {
+                        assets.insert(*asset_1);
+                        inflows.entry(*asset_1).or_default().push(*r1);
+                    }
+                    if *r2 > 0 {
+                        assets.insert(*asset_2);
+                        inflows.entry(*asset_2).or_default().push(*r2);
+                    }
+                }
+                ExternalValueFlow::StakeDelegate {
+                    um_asset_id,
+                    delegation_asset_id,
+                    unbonded_amount,
+                    delegation_amount,
+                    ..
+                } => {
+                    assets.insert(*um_asset_id);
+                    outflows.entry(*um_asset_id).or_default().push(*unbonded_amount);
+                    assets.insert(*delegation_asset_id);
+                    inflows
+                        .entry(*delegation_asset_id)
+                        .or_default()
+                        .push(*delegation_amount);
+                }
+                ExternalValueFlow::StakeUndelegate {
+                    delegation_asset_id,
+                    unbonding_asset_id,
+                    delegation_amount,
+                    unbonding_amount,
+                    ..
+                } => {
+                    assets.insert(*delegation_asset_id);
+                    outflows
+                        .entry(*delegation_asset_id)
+                        .or_default()
+                        .push(*delegation_amount);
+                    assets.insert(*unbonding_asset_id);
+                    inflows
+                        .entry(*unbonding_asset_id)
+                        .or_default()
+                        .push(*unbonding_amount);
+                }
+                ExternalValueFlow::StakeUndelegateClaim {
+                    unbonding_asset_id,
+                    um_asset_id,
+                    unbonding_amount,
+                    claimed_um,
+                    ..
+                } => {
+                    assets.insert(*unbonding_asset_id);
+                    outflows
+                        .entry(*unbonding_asset_id)
+                        .or_default()
+                        .push(*unbonding_amount);
+                    if *claimed_um > 0 {
+                        assets.insert(*um_asset_id);
+                        inflows.entry(*um_asset_id).or_default().push(*claimed_um);
+                    }
+                }
+                ExternalValueFlow::GovernanceDelegatorVote { .. } => {}
+                ExternalValueFlow::DutchAuctionSchedule {
+                    input_asset,
+                    input_amount,
+                    auction_nft_id,
+                    ..
+                } => {
+                    assets.insert(*input_asset);
+                    outflows.entry(*input_asset).or_default().push(*input_amount);
+                    assets.insert(*auction_nft_id);
+                    inflows.entry(*auction_nft_id).or_default().push(1);
+                }
+                ExternalValueFlow::DutchAuctionWithdraw {
+                    auction_nft_id,
+                    output_asset,
+                    output_amount,
+                    refunded_input_asset,
+                    refunded_input_amount,
+                    ..
+                } => {
+                    assets.insert(*auction_nft_id);
+                    outflows.entry(*auction_nft_id).or_default().push(1);
+                    if *output_amount > 0 {
+                        assets.insert(*output_asset);
+                        inflows.entry(*output_asset).or_default().push(*output_amount);
+                    }
+                    if *refunded_input_amount > 0 {
+                        assets.insert(*refunded_input_asset);
+                        inflows
+                            .entry(*refunded_input_asset)
+                            .or_default()
+                            .push(*refunded_input_amount);
                     }
                 }
                 ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }

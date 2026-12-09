@@ -3,9 +3,10 @@
 use std::collections::HashSet;
 
 use penumbra_pq_pool::{
-    asset_id_from_denom, hex_decode_32, verify_tx_independent, ExternalValueFlow, MerklePath,
-    PqAddress, PqNote, PqSpendKey, PqSwapBody, PqTransaction, PqTransactionPlan, PqTxProver,
-    SecurityProfile,
+    asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id, hex_decode_32,
+    lpnft_closed_asset_id, lpnft_opened_asset_id, lpnft_withdrawn_asset_id, unbonding_asset_id,
+    verify_tx_independent, ExternalValueFlow, GovVoteWitness, MerklePath, PqAddress, PqNote,
+    PqSpendKey, PqSwapBody, PqTransaction, PqTransactionPlan, PqTxProver, SecurityProfile,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -598,6 +599,475 @@ pub fn pq_prove_withdraw(
         "proof_bytes": metrics.proof_bytes,
         "profile": profile,
         "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove a shielded `StakeDelegate` (liquid UM -> `udelegation_<validator>`) in browser WASM.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_delegate(
+    seed_hex: &str,
+    note_json: &str,
+    witness_hex: &str,
+    validator_label: &str,
+    amount: u64,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    if amount == 0 {
+        return Err(err_js("delegate amount must be > 0"));
+    }
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, spend_note) = decode_note_dto(note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
+    if spend_note.amount < total_needed {
+        return Err(err_js("insufficient UM balance to delegate"));
+    }
+
+    let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
+    let del_asset = delegation_asset_id(&validator_id);
+    let del_note = PqNote::new(del_asset, amount, sk.address(0), random_32());
+    let change = spend_note.amount - total_needed;
+    let mut outputs = vec![del_note.clone()];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(spend_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let mut external_flows = vec![ExternalValueFlow::StakeDelegate {
+        validator_id,
+        um_asset_id: spend_note.asset_id,
+        delegation_asset_id: del_asset,
+        unbonded_amount: amount,
+        delegation_amount: amount,
+    }];
+    if fee > 0 {
+        external_flows.push(ExternalValueFlow::Fee {
+            asset_id: spend_note.asset_id,
+            amount: fee,
+        });
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: spend_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let del_denom = format!("udelegation_{}", validator_label.trim());
+    let del_dto = encode_note_dto(&del_denom, &del_note, 0)?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "delegation_note": del_dto,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove a zero-knowledge non-spending `GovernanceDelegatorVote` in browser WASM!
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_gov_vote(
+    seed_hex: &str,
+    delegation_note_json: &str,
+    witness_hex: &str,
+    validator_label: &str,
+    proposal_id: u64,
+    vote_choice: u8,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    if vote_choice > 2 {
+        return Err(err_js("vote_choice must be 0 (Abstain), 1 (Yes), or 2 (No)"));
+    }
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, del_note) = decode_note_dto(delegation_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
+    let vote_nullifier = sk.derive_gov_vote_nullifier(proposal_id, &del_note.commitment());
+    let voting_power = del_note.amount;
+
+    let gv = GovVoteWitness {
+        proposal_id,
+        vote_choice,
+        validator_id,
+        delegation_note: del_note,
+        path,
+    };
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![],
+        outputs: vec![],
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::GovernanceDelegatorVote {
+            proposal_id,
+            vote_choice,
+            validator_id,
+            voting_power,
+            vote_nullifier,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_votes(&plan, anchor, &[], &[gv], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "voting_power": voting_power,
+        "vote_nullifier": hex::encode(vote_nullifier),
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `StakeUndelegate` (`udelegation_<val>` -> `unbonding_<val>_<epoch>`) in browser WASM.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_undelegate(
+    seed_hex: &str,
+    delegation_note_json: &str,
+    witness_hex: &str,
+    validator_label: &str,
+    amount: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, del_note) = decode_note_dto(delegation_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    if amount == 0 || del_note.amount < amount {
+        return Err(err_js("invalid undelegate amount"));
+    }
+    let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
+    let unb_asset = unbonding_asset_id(&validator_id, epoch);
+    let unb_note = PqNote::new(unb_asset, amount, sk.address(0), random_32());
+    let change = del_note.amount - amount;
+    let mut outputs = vec![unb_note.clone()];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(del_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: del_note.clone(),
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::StakeUndelegate {
+            validator_id,
+            delegation_asset_id: del_note.asset_id,
+            unbonding_asset_id: unb_asset,
+            delegation_amount: amount,
+            unbonding_amount: amount,
+            start_epoch: epoch,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let unb_dto = encode_note_dto(&format!("unbonding_{}_{}", validator_label.trim(), epoch), &unb_note, 0)?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "unbonding_note": unb_dto,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `DexPositionClose` + `DexPositionWithdraw` + `DutchAuctionSchedule` helper bindings.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_dutch_auction(
+    seed_hex: &str,
+    note_json: &str,
+    witness_hex: &str,
+    output_asset: &str,
+    amount: u64,
+    min_output: u64,
+    max_output: u64,
+    start_height: u64,
+    end_height: u64,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, spend_note) = decode_note_dto(note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
+    if spend_note.amount < total_needed {
+        return Err(err_js("insufficient balance for Dutch auction"));
+    }
+    let auction_id = random_32();
+    let auc_nft_id = auction_nft_asset_id(&auction_id);
+    let auc_note = PqNote::new(auc_nft_id, 1, sk.address(0), random_32());
+    let change = spend_note.amount - total_needed;
+    let mut outputs = vec![auc_note.clone()];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(spend_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let mut external_flows = vec![ExternalValueFlow::DutchAuctionSchedule {
+        auction_id,
+        input_asset: spend_note.asset_id,
+        output_asset: asset_id_from_denom(output_asset),
+        input_amount: amount,
+        min_output,
+        max_output,
+        start_height,
+        end_height,
+        auction_nft_id: auc_nft_id,
+    }];
+    if fee > 0 {
+        external_flows.push(ExternalValueFlow::Fee {
+            asset_id: spend_note.asset_id,
+            amount: fee,
+        });
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: spend_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let auc_dto = encode_note_dto(&format!("auctionnft_{}", hex::encode(&auction_id[..8])), &auc_note, 0)?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "auction_id": hex::encode(auction_id),
+        "auction_nft_note": auc_dto,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `DexPositionClose` (burn `lpnft_opened` -> mint `lpnft_closed`) in browser WASM.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_position_close(
+    seed_hex: &str,
+    opened_nft_json: &str,
+    witness_hex: &str,
+    position_id_hex: &str,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let position_id = hex_decode_32(position_id_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, opened_note) = decode_note_dto(opened_nft_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let closed_id = lpnft_closed_asset_id(&position_id);
+    let closed_note = PqNote::new(closed_id, 1, sk.address(0), random_32());
+    let opened_id = lpnft_opened_asset_id(&position_id);
+    if opened_note.asset_id != opened_id {
+        return Err(err_js("note asset_id does not match lpnft_opened(position_id)"));
+    }
+
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: opened_note,
+            position: dto.position,
+        }],
+        outputs: vec![closed_note.clone()],
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::DexPositionClose {
+            position_id,
+            opened_lpnft_id: opened_id,
+            closed_lpnft_id: closed_id,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let closed_dto = encode_note_dto(&format!("lpnft_closed_{}", hex::encode(&position_id[..8])), &closed_note, 0)?;
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "closed_nft_note": closed_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `DexPositionWithdraw` (burn `lpnft_closed` -> mint reserves `r1`, `r2` + `lpnft_withdrawn`) in browser WASM.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_position_withdraw(
+    seed_hex: &str,
+    closed_nft_json: &str,
+    witness_hex: &str,
+    position_id_hex: &str,
+    asset_1: &str,
+    asset_2: &str,
+    r1: u64,
+    r2: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let position_id = hex_decode_32(position_id_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, closed_note) = decode_note_dto(closed_nft_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let closed_id = lpnft_closed_asset_id(&position_id);
+    let wd_id = lpnft_withdrawn_asset_id(&position_id);
+    let a1 = asset_id_from_denom(asset_1);
+    let a2 = asset_id_from_denom(asset_2);
+
+    let wd_note = PqNote::new(wd_id, 1, sk.address(0), random_32());
+    let mut outputs = vec![wd_note.clone()];
+    let mut out_dtos = vec![encode_note_dto(
+        &format!("lpnft_withdrawn_{}", hex::encode(&position_id[..8])),
+        &wd_note,
+        0,
+    )?];
+    if r1 > 0 {
+        let n1 = PqNote::new(a1, r1, sk.address(0), random_32());
+        out_dtos.push(encode_note_dto(asset_1, &n1, 0)?);
+        outputs.push(n1);
+    }
+    if r2 > 0 {
+        let n2 = PqNote::new(a2, r2, sk.address(0), random_32());
+        out_dtos.push(encode_note_dto(asset_2, &n2, 0)?);
+        outputs.push(n2);
+    }
+
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: closed_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::DexPositionWithdraw {
+            position_id,
+            closed_lpnft_id: closed_id,
+            withdrawn_lpnft_id: wd_id,
+            asset_1: a1,
+            asset_2: a2,
+            r1,
+            r2,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "outputs": out_dtos,
     }))
     .map_err(err_js)
 }

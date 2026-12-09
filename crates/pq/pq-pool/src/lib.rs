@@ -11,13 +11,18 @@ pub mod wallet;
 pub use circuit::{PqR1csBuilder, R1csZeroCheckProof};
 
 pub use keys::{
-    asset_id_from_denom, blake3_hash, derive_canonical_nullifier, derive_epoch_nullifier, AssetId,
-    Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqAddress, PqNote, PqSpendKey,
+    asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
+    derive_canonical_nullifier, derive_epoch_nullifier, derive_gov_vote_nullifier,
+    lpnft_closed_asset_id, lpnft_opened_asset_id, lpnft_withdrawn_asset_id,
+    position_id_from_nonce, unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth,
+    Nullifier, PqAddress, PqNote, PqSpendKey,
 };
 pub use memo::{
     DaMemoTier, MemoError, PqEncryptedMemo, MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD,
 };
-pub use pool::{PendingFrostWithdrawal, PendingIbcV2Packet, PqShieldedPool};
+pub use pool::{
+    DutchAuctionRecord, GovTally, PendingFrostWithdrawal, PendingIbcV2Packet, PqShieldedPool,
+};
 pub use tree::{
     merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,
     verify_epoch_non_membership, verify_sorted_inclusion, BatchSwapOutputAccumulator,
@@ -25,9 +30,9 @@ pub use tree::{
     SortedEpochNonMembershipProof, TachyonNullifierAccumulator, MAX_TREE_LEAVES, TREE_DEPTH,
 };
 pub use tx::{
-    verify_tx_independent, ExternalValueFlow, PqPoolError, PqSwapBody, PqTransaction,
-    PqTransactionBody, PqTransactionPlan, PqTxProver, SecurityProfile, SpendPlan, TxProveMetrics,
-    TxVerifyMetrics, MAX_LIGERITO_PROOF_BYTES,
+    verify_tx_independent, ExternalValueFlow, GovVoteWitness, PqPoolError, PqSwapBody,
+    PqTransaction, PqTransactionBody, PqTransactionPlan, PqTxProver, SecurityProfile, SpendPlan,
+    TxProveMetrics, TxVerifyMetrics, MAX_LIGERITO_PROOF_BYTES,
 };
 pub use wallet::{hex_decode_32, PqWalletFile, TrackedNote};
 
@@ -365,5 +370,357 @@ mod tests {
             ),
             Err(PqPoolError::InvalidSwap)
         ));
+    }
+
+    #[test]
+    fn test_all_classical_penumbra_actions_in_ligerito() {
+        let um = asset_id_from_denom("upenumbra");
+        let usdc = asset_id_from_denom("USDC");
+        let validator = blake3_hash(b"test-val", b"rotko-val-0");
+        let del_asset = delegation_asset_id(&validator);
+        let unb_asset = unbonding_asset_id(&validator, 0);
+
+        let alice = PqSpendKey::from_seed([0x42u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        let prover = PqTxProver::new();
+
+        // 1. Seed Alice with 10_000 UM
+        let um_note = PqNote::new(um, 10_000, alice.address(0), [1u8; 32]);
+        let (seed_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![um_note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: um,
+                        amount: 10_000,
+                        penumbra1_nullifier: [0x10u8; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&seed_tx).unwrap();
+
+        // 2. StakeDelegate: 4_000 UM -> 4_000 udelegation_<val> + 6_000 UM change
+        let del_note = PqNote::new(del_asset, 4_000, alice.address(0), [2u8; 32]);
+        let um_change = PqNote::new(um, 6_000, alice.address(0), [3u8; 32]);
+        let (del_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: um_note,
+                        position: 0,
+                    }],
+                    outputs: vec![del_note.clone(), um_change.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeDelegate {
+                        validator_id: validator,
+                        um_asset_id: um,
+                        delegation_asset_id: del_asset,
+                        unbonded_amount: 4_000,
+                        delegation_amount: 4_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&del_tx).unwrap();
+        assert_eq!(pool.delegated_by_validator.get(&validator).copied(), Some(4_000));
+
+        // 3. GovernanceDelegatorVote: vote YES on proposal #7 WITHOUT spending del_note!
+        let del_pos = 1u64;
+        let del_path = pool.state_tree.witness(del_pos).unwrap();
+        let vote_nf = alice.derive_gov_vote_nullifier(7, &del_note.commitment());
+        let gv_witness = GovVoteWitness {
+            proposal_id: 7,
+            vote_choice: 1, // Yes
+            validator_id: validator,
+            delegation_note: del_note.clone(),
+            path: del_path,
+        };
+        let (vote_tx, _) = prover
+            .prove_tx_with_votes(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::GovernanceDelegatorVote {
+                        proposal_id: 7,
+                        vote_choice: 1,
+                        validator_id: validator,
+                        voting_power: 4_000,
+                        vote_nullifier: vote_nf,
+                    }],
+                },
+                pool.state_tree.root(),
+                &[],
+                &[gv_witness],
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&vote_tx).unwrap();
+        assert_eq!(pool.gov_tallies.get(&7).unwrap().yes, 4_000);
+        // Double-vote on proposal #7 MUST fail closed!
+        assert!(matches!(
+            pool.apply_tx(&vote_tx),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+
+        // 4. StakeUndelegate -> StakeUndelegateClaim (with 5% = 500 bps slashing penalty -> 3_800 UM!)
+        let unb_note = PqNote::new(unb_asset, 4_000, alice.address(0), [4u8; 32]);
+        let (undel_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: del_note,
+                        position: del_pos,
+                    }],
+                    outputs: vec![unb_note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegate {
+                        validator_id: validator,
+                        delegation_asset_id: del_asset,
+                        unbonding_asset_id: unb_asset,
+                        delegation_amount: 4_000,
+                        unbonding_amount: 4_000,
+                        start_epoch: 0,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&undel_tx).unwrap();
+        assert_eq!(pool.delegated_by_validator.get(&validator).copied(), Some(0));
+
+        let unb_pos = pool.state_tree.len() - 1;
+        // Slashing fraud attempt (trying to claim 4_000 instead of 3_800 under 500 bps penalty) MUST fail!
+        assert!(matches!(
+            prover.prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: unb_note.clone(),
+                        position: unb_pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 4_000, alice.address(0), [5u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                        validator_id: validator,
+                        unbonding_asset_id: unb_asset,
+                        um_asset_id: um,
+                        unbonding_amount: 4_000,
+                        penalty_bps: 500,
+                        claimed_um: 4_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            ),
+            Err(PqPoolError::BalanceMismatch)
+        ));
+
+        let claimed_um_note = PqNote::new(um, 3_800, alice.address(0), [6u8; 32]);
+        let (claim_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: unb_note,
+                        position: unb_pos,
+                    }],
+                    outputs: vec![claimed_um_note],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                        validator_id: validator,
+                        unbonding_asset_id: unb_asset,
+                        um_asset_id: um,
+                        unbonding_amount: 4_000,
+                        penalty_bps: 500,
+                        claimed_um: 3_800,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&claim_tx).unwrap();
+
+        // 5. DexSwapClaim: claim 1_250 USDC batch output & verify replay protection!
+        let swap_cm = blake3_hash(b"swap-cm", b"swap-1");
+        let usdc_out = PqNote::new(usdc, 1_250, alice.address(0), [7u8; 32]);
+        let (swap_claim_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![usdc_out],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexSwapClaim {
+                        swap_commitment: swap_cm,
+                        asset_1: um,
+                        asset_2: usdc,
+                        lambda_1_i: 0,
+                        lambda_2_i: 1_250,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&swap_claim_tx).unwrap();
+        assert!(matches!(
+            pool.apply_tx(&swap_claim_tx),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+
+        // 6. DexPositionClose + DexPositionWithdraw via upgraded LP NFT!
+        let pos_id = position_id_from_nonce(&[0x99u8; 32]);
+        let lp_open_id = lpnft_opened_asset_id(&pos_id);
+        let lp_closed_id = lpnft_closed_asset_id(&pos_id);
+        let lp_wd_id = lpnft_withdrawn_asset_id(&pos_id);
+        let lp_open_note = PqNote::new(lp_open_id, 1, alice.address(0), [8u8; 32]);
+        let (mig_lp_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![lp_open_note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: lp_open_id,
+                        amount: 1,
+                        penumbra1_nullifier: [0x98u8; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&mig_lp_tx).unwrap();
+        let lp_open_pos = pool.state_tree.len() - 1;
+
+        let lp_closed_note = PqNote::new(lp_closed_id, 1, alice.address(0), [9u8; 32]);
+        let (close_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: lp_open_note,
+                        position: lp_open_pos,
+                    }],
+                    outputs: vec![lp_closed_note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexPositionClose {
+                        position_id: pos_id,
+                        opened_lpnft_id: lp_open_id,
+                        closed_lpnft_id: lp_closed_id,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&close_tx).unwrap();
+        let lp_closed_pos = pool.state_tree.len() - 1;
+
+        let lp_wd_note = PqNote::new(lp_wd_id, 1, alice.address(0), [10u8; 32]);
+        let um_res = PqNote::new(um, 500, alice.address(0), [11u8; 32]);
+        let usdc_res = PqNote::new(usdc, 250, alice.address(0), [12u8; 32]);
+        let (wd_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: lp_closed_note,
+                        position: lp_closed_pos,
+                    }],
+                    outputs: vec![lp_wd_note, um_res, usdc_res],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexPositionWithdraw {
+                        position_id: pos_id,
+                        closed_lpnft_id: lp_closed_id,
+                        withdrawn_lpnft_id: lp_wd_id,
+                        asset_1: um,
+                        asset_2: usdc,
+                        r1: 500,
+                        r2: 250,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&wd_tx).unwrap();
+
+        // 7. DutchAuctionSchedule + DutchAuctionWithdraw!
+        let auction_id = blake3_hash(b"auction", b"dutch-1");
+        let auc_nft_id = auction_nft_asset_id(&auction_id);
+        let auc_nft_note = PqNote::new(auc_nft_id, 1, alice.address(0), [13u8; 32]);
+        let um_after_auc = PqNote::new(um, 5_000, alice.address(0), [14u8; 32]);
+        let (auc_sched_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: um_change,
+                        position: 2,
+                    }],
+                    outputs: vec![auc_nft_note.clone(), um_after_auc],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DutchAuctionSchedule {
+                        auction_id,
+                        input_asset: um,
+                        output_asset: usdc,
+                        input_amount: 1_000,
+                        min_output: 400,
+                        max_output: 600,
+                        start_height: 100,
+                        end_height: 200,
+                        auction_nft_id: auc_nft_id,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&auc_sched_tx).unwrap();
+        assert!(pool.active_auctions.contains_key(&auction_id));
+        let auc_pos = pool.state_tree.len() - 2;
+
+        let (auc_wd_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: auc_nft_note,
+                        position: auc_pos,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 520, alice.address(0), [15u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DutchAuctionWithdraw {
+                        auction_id,
+                        auction_nft_id: auc_nft_id,
+                        output_asset: usdc,
+                        output_amount: 520,
+                        refunded_input_asset: um,
+                        refunded_input_amount: 0,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&auc_wd_tx).unwrap();
+        assert!(!pool.active_auctions.contains_key(&auction_id));
+        assert!(pool.withdrawn_auctions.contains(&auction_id));
     }
 }
