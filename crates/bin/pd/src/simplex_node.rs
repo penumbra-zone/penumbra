@@ -687,7 +687,7 @@ fn make_begin_block(chain_id: &str, height: u64, timestamp_ms: u64, app_hash: [u
     })
 }
 
-/// Seed realistic multi-level DEX orderbooks (`UM/USDC`, `pZEC/USDC`, `pBTC/USDC`, `UM/pZEC`)
+/// Seed realistic multi-level DEX orderbooks (`UM/USDC`, `opZEC/USDC`, `pBTC/USDC`, `UM/opZEC`)
 /// directly into `penumbra_sdk_dex` so Veil `/trade`, `/api/book/v2`, and `SimulateTrade`
 /// immediately display live concentrated liquidity!
 async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
@@ -698,8 +698,8 @@ async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
         .parse_denom(NOBLE_USDC_DENOM)
         .ok_or_else(|| anyhow!("failed to parse NOBLE_USDC_DENOM"))?;
     let pzec = REGISTRY
-        .parse_denom("pZEC")
-        .ok_or_else(|| anyhow!("failed to parse pZEC"))?;
+        .parse_denom("opZEC")
+        .ok_or_else(|| anyhow!("failed to parse opZEC"))?;
     let pbtc = REGISTRY
         .parse_denom("pBTC")
         .ok_or_else(|| anyhow!("failed to parse pBTC"))?;
@@ -746,7 +746,7 @@ async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
         count += 2;
     }
 
-    // 2. pZEC / USDC orderbook: bids $44..$47, asks $49..$52
+    // 2. opZEC / USDC orderbook: bids $44..$47, asks $49..$52
     let pzec_to_usdc = DirectedTradingPair::new(pzec.id(), usdc.id());
     for i in 0..4u128 {
         let bid = Position::new(
@@ -808,7 +808,7 @@ async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
 
     tracing::info!(
         positions = count,
-        "seeded concentrated DEX liquidity positions (UM/USDC, pZEC/USDC, pBTC/USDC)"
+        "seeded concentrated DEX liquidity positions (UM/USDC, opZEC/USDC, pBTC/USDC)"
     );
     Ok(())
 }
@@ -821,8 +821,8 @@ fn map_pq_asset_to_sdk_id(pq_asset: &Hash32) -> Option<penumbra_sdk_asset::asset
         || *pq_asset == asset_id_from_denom(NOBLE_USDC_DENOM)
     {
         REGISTRY.parse_denom(NOBLE_USDC_DENOM).map(|m| m.id())
-    } else if *pq_asset == asset_id_from_denom("pZEC") {
-        REGISTRY.parse_denom("pZEC").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("opZEC") || *pq_asset == asset_id_from_denom("pZEC") {
+        REGISTRY.parse_denom("opZEC").map(|m| m.id())
     } else if *pq_asset == asset_id_from_denom("pBTC") {
         REGISTRY.parse_denom("pBTC").map(|m| m.id())
     } else {
@@ -1261,7 +1261,7 @@ async fn handle_escrow_withdraw(
     } else {
         g.zcash_frost
             .sign_withdrawal_by_validators(&authorized_signers, &sighash)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("pZEC FROST sign failed: {e}")))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("opZEC FROST sign failed: {e}")))?
     };
 
     let receipt = EscrowWithdrawReceipt {
@@ -1617,7 +1617,7 @@ async fn handle_escrow_quantum_recovery(
     let verify_ms = penumbra_consensus_simplex::verify_quantum_recovery_hvzk(&proof)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let sym = if is_btc { "pBTC" } else { "pZEC" };
+    let sym = if is_btc { "pBTC" } else { "opZEC" };
     push_tape(
         &mut g,
         "qr",
@@ -1940,7 +1940,7 @@ async fn handle_evm_withdraw(
 const TURNSTILE_ASSETS: &[(&str, &str, u64)] = &[
     ("UM", "upenumbra", 100_000_000_000),
     ("USDC", "USDC", 100_000_000_000_000),
-    ("pZEC", "pZEC", 21_000_000_000_000),
+    ("opZEC", "opZEC", 21_000_000_000_000),
     ("pBTC", "pBTC", 21_000_000_000_000),
     ("ETH", "ETH", 10_000_000_000_000),
     ("OSMO", "OSMO", 100_000_000_000_000),
@@ -1954,8 +1954,11 @@ fn normalize_migrate_denom(raw: &str) -> String {
         "upenumbra".to_string()
     } else if trimmed.eq_ignore_ascii_case("usdc") || trimmed.contains("uusdc") {
         "USDC".to_string()
-    } else if trimmed.eq_ignore_ascii_case("zec") || trimmed.eq_ignore_ascii_case("pzec") {
-        "pZEC".to_string()
+    } else if trimmed.eq_ignore_ascii_case("zec")
+        || trimmed.eq_ignore_ascii_case("pzec")
+        || trimmed.eq_ignore_ascii_case("opzec")
+    {
+        "opZEC".to_string()
     } else if trimmed.eq_ignore_ascii_case("btc") || trimmed.eq_ignore_ascii_case("pbtc") {
         "pBTC".to_string()
     } else {
@@ -2656,7 +2659,7 @@ pub async fn run_simplex_node(
         if let Some(usdc) = REGISTRY.parse_denom(NOBLE_USDC_DENOM) {
             genesis.dex_content.dex_params.fixed_candidates.push(usdc.id());
         }
-        if let Some(pzec) = REGISTRY.parse_denom("pZEC") {
+        if let Some(pzec) = REGISTRY.parse_denom("opZEC") {
             genesis.dex_content.dex_params.fixed_candidates.push(pzec.id());
         }
         if let Some(pbtc) = REGISTRY.parse_denom("pBTC") {
@@ -2802,7 +2805,7 @@ pub async fn run_simplex_node(
         TokenLaunchParams {
             name: "ZK Poker Guild".to_string(),
             symbol: "ZPOKER".to_string(),
-            quote_asset: "pZEC".to_string(),
+            quote_asset: "opZEC".to_string(),
             total_supply: 1_000_000,
             start_price_micro: 100,
             end_price_micro: 1_200,
@@ -2847,7 +2850,7 @@ pub async fn run_simplex_node(
         let _ = launchpad.create_proposal(
             &zpoker.token_id,
             "Fund zk.poker Tournament Escrow Prize Pool".to_string(),
-            "Allocate 0.10 pZEC from keyless treasury into a 2-of-3 Penumbra nested escrow prize pool.".to_string(),
+            "Allocate 0.10 opZEC from keyless treasury into a 2-of-3 Penumbra nested escrow prize pool.".to_string(),
             GovernanceAction::FundNestedEscrowMilestone {
                 recipient_label: "zk.poker Sunday Main Event".to_string(),
                 quote_amount: 100_000,

@@ -1,8 +1,8 @@
 //! Unified On-Chain Asset Registry stored in Penumbra QMDB state with ZODA DA hash-pinned icons.
 //!
 //! Replaces external GitHub/npm `@penumbrafi/registry` PRs with one protocol-level source of truth:
-//! - **Canonical tier (genesis / governance)**: `UM`, `pZEC`, `pBTC`, `USDC`, `ETH` with reserved
-//!   tickers so no arbitrary launch can spoof core assets.
+//! - **Canonical tier (genesis / governance)**: `UM`, `opZEC`, `pBTC`, `USDC`, `ETH`, `BNB` with reserved
+//!   tickers (including future `bpZEC` for Bonsai) so no arbitrary launch can spoof core assets.
 //! - **Community -> Verified tier (TokenFactory)**: Every fair-launch token automatically registers
 //!   its core metadata (`~250 B` in QMDB state: `symbol`, `name`, `decimals`, `description`,
 //!   `icon_hash = BLAKE3(icon_bytes)`, `launch_zoda_root`) in the launch block.
@@ -20,7 +20,8 @@ pub const MAX_ICON_BYTES: usize = 16 * 1024;
 
 /// Core tickers permanently reserved for `Canonical` / governance-registered assets.
 pub const RESERVED_TICKERS: &[&str] = &[
-    "UM", "PENUMBRA", "USDC", "USDT", "ZEC", "PZEC", "BTC", "PBTC", "ETH", "PETH", "WBTC", "BNB",
+    "UM", "PENUMBRA", "USDC", "USDT", "ZEC", "PZEC", "OPZEC", "BPZEC", "BTC", "PBTC", "ETH",
+    "PETH", "WBTC", "BNB",
 ];
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -260,11 +261,11 @@ impl OnChainRegistry {
                 "#f49c43",
             ),
             (
-                "pZEC",
-                "pZEC",
-                "Shielded Zcash",
+                "opZEC",
+                "opZEC",
+                "Orchard Penumbra Zcash",
                 8,
-                "1:1 Zcash Orchard asset backed by Penumbra stake-weighted 67-of-100 FROST custody.",
+                "1:1 Zcash Orchard asset backed by Penumbra Quantum-Recoverable 67-of-100 FROST custody.",
                 AssetOrigin::FrostEscrow {
                     chain_tag: "zcash-orchard".into(),
                 },
@@ -481,10 +482,10 @@ mod tests {
     #[test]
     fn test_onchain_registry_canonical_anti_spoof_icon_pinning_and_graduation() {
         let mut reg = OnChainRegistry::with_canonical_genesis("penumbra-1");
-        assert_eq!(reg.assets.len(), 6); // UM, pZEC, pBTC, USDC, ETH, BNB
+        assert_eq!(reg.assets.len(), 6); // UM, opZEC, pBTC, USDC, ETH, BNB
 
-        // 1. Spoofing reserved canonical tickers (USDC / pZEC / UM / BTC) MUST fail closed!
-        for spoof in ["USDC", "pZEC", "um", "BTC"] {
+        // 1. Spoofing reserved canonical tickers (USDC / opZEC / bpZEC / UM / BTC) MUST fail closed!
+        for spoof in ["USDC", "opZEC", "bpZEC", "um", "BTC"] {
             assert!(matches!(
                 reg.register_token_factory_asset(
                     "tok1",
