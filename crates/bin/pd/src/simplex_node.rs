@@ -3385,7 +3385,7 @@ async fn handle_perps_open(
         &pos.market_id,
         "USDC",
         format!(
-            "Opened {:.1}x {} #{} ({:.2} margin · Ligerito verified in {:.1}ms)",
+            "Opened {:.1}x {} #{} ({:.2} margin · settled in {:.1}ms)",
             pos.leverage_x,
             side,
             pos.id,
@@ -3415,7 +3415,7 @@ async fn handle_perps_margin(
         &pos.market_id,
         "USDC",
         format!(
-            "Added +{:.2} isolated margin to #{} · Ligerito re-proved ({:.1}ms)",
+            "Added +{:.2} isolated margin to #{} · updated ({:.1}ms)",
             req.added_margin_micro as f64 / 1_000_000.0,
             pos.id,
             pos.prove_ms
@@ -4037,7 +4037,7 @@ pub async fn run_simplex_node(
     // (Forwards / Covered Options / Isolated-Margin Shorts) + strict Limited Liability!
     if let Ok(voc) = launchpad.launch_token(
         TokenLaunchParams {
-            name: "East Indies Shielded Co.".to_string(),
+            name: "East Indies Trading Co.".to_string(),
             symbol: "VOC".to_string(),
             quote_asset: "USDC".to_string(),
             total_supply: 1_000_000,
@@ -4132,7 +4132,7 @@ pub async fn run_simplex_node(
         let _ = launchpad.attest_legal_entity(
             &voc.token_id,
             "Delaware DAO LLC (§ 18-1101)".to_string(),
-            "East Indies Shielded Co. LLC".to_string(),
+            "East Indies Trading Co. LLC".to_string(),
             "DE-7492018".to_string(),
             "wilmington-dao-agents".to_string(),
             None,
@@ -4163,7 +4163,7 @@ pub async fn run_simplex_node(
             &comp.asset_id,
             &comp.symbol,
             &comp.name,
-            "Co-operatively owned GPU proving syndicate sharing encrypted API revenue via dividends.",
+            "Co-operatively owned GPU proving syndicate sharing API revenue via dividends.",
             None,
             None,
             1,
@@ -4211,8 +4211,8 @@ pub async fn run_simplex_node(
 
     if let Ok(zpoker) = launchpad.launch_token(
         TokenLaunchParams {
-            name: "ZK Poker Guild".to_string(),
-            symbol: "ZPOKER".to_string(),
+            name: "Poker Guild".to_string(),
+            symbol: "POKER".to_string(),
             quote_asset: "opZEC".to_string(),
             total_supply: 1_000_000,
             start_price_micro: 100,
@@ -4270,8 +4270,8 @@ pub async fn run_simplex_node(
     }
     if let Ok(shield) = launchpad.launch_token(
         TokenLaunchParams {
-            name: "Shielded Agents".to_string(),
-            symbol: "SHIELD".to_string(),
+            name: "Autonomous Agents".to_string(),
+            symbol: "AGENT".to_string(),
             quote_asset: "UM".to_string(),
             total_supply: 5_000_000,
             start_price_micro: 50,
@@ -4290,7 +4290,7 @@ pub async fn run_simplex_node(
             &shield.asset_id,
             &shield.symbol,
             &shield.name,
-            "Autonomous shielded agents funded by community-governed keyless treasury.",
+            "Autonomous agents funded by a programmatic shareholder-governed treasury.",
             None,
             None,
             1,
@@ -4318,7 +4318,7 @@ pub async fn run_simplex_node(
     }
     if let Ok(fomo) = launchpad.launch_token(
         TokenLaunchParams {
-            name: "FOMO Family Shield".to_string(),
+            name: "FOMO Family".to_string(),
             symbol: "FOMO".to_string(),
             quote_asset: "pBTC".to_string(),
             total_supply: 1_000_000,
@@ -4436,7 +4436,7 @@ pub async fn run_simplex_node(
             let zpoker_tid = launchpad
                 .tokens
                 .values()
-                .find(|t| t.symbol == "ZPOKER")
+                .find(|t| t.symbol == "POKER")
                 .map(|t| t.token_id.clone());
             let mut m = EncryptedMarketplace::new(market_vss_cfg);
             let _ = m.create_listing(
