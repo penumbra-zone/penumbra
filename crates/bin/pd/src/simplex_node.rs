@@ -4783,9 +4783,6 @@ pub async fn run_simplex_node(
             );
         }
     }
-    let _ = perps.open_position("UM-USDC", true, 50_000_000, 4.0, 5);
-    let _ = perps.open_position("pBTC-USDC", false, 80_000_000, 5.0, 6);
-    let _ = perps.open_position("VOC-USDC", true, 25_000_000, 3.0, 7);
 
     // Seed tiered ownership-encrypted channels for flagship Syndicates ($VOC & $COMPUTE)
     let mut chat = TieredSyndicateChat::new();
