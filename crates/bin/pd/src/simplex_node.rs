@@ -676,12 +676,29 @@ struct PendingFaucetMint {
     reply: oneshot::Sender<Result<FaucetResponse, String>>,
 }
 
+struct PendingIbcRelay {
+    raw_actions: Vec<(String, Vec<u8>)>,
+    reply: oneshot::Sender<Result<(u64, String, Vec<tendermint::abci::Event>), String>>,
+}
+
+/// Atomically persist PQ pool state with `fsync` before rename so power loss never corrupts the snapshot.
+fn persist_pq_pool_fsync(path: &std::path::Path, bytes: &[u8]) {
+    let tmp = path.with_extension("postcard.tmp");
+    if let Ok(mut f) = std::fs::File::create(&tmp) {
+        use std::io::Write as _;
+        if f.write_all(bytes).is_ok() && f.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PqHttpState {
     bridge: Arc<Mutex<PqBridgeState>>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
     v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
+    ibc_relay_submit: mpsc::UnboundedSender<PendingIbcRelay>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -1767,14 +1784,9 @@ async fn handle_evm_deposit(
         }
     };
 
-    // Optional real fail-closed live JSON-RPC check against Sepolia / Base / Arbitrum / BSC Testnet!
+    // Fail-closed live JSON-RPC check using ONLY the static allowlisted chain RPC (prevents SSRF/spoofing!)
     let (live_rpc_verified, confirmations, block_hash_str) = if verify_live {
-        let rpc_url = req
-            .rpc_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&spec.default_rpc_url);
+        let rpc_url = &spec.default_rpc_url;
         let verified = penumbra_consensus_simplex::verify_evm_deposit_rpc(
             rpc_url,
             spec.chain_id,
@@ -3070,6 +3082,8 @@ async fn handle_ibc_v1_status(
         "consensus": "simplex-bft-with-07-tendermint-cosign",
         "ibc_v1_in_pq_pool": true,
         "legacy_v1_frozen": g.pool.legacy_v1_frozen,
+        "turnstile_breaker_tripped": g.pool.turnstile_breaker_tripped,
+        "turnstile_window_bps": g.pool.turnstile_window_bps,
         "height": g.height,
         "epoch": g.pool.nullifiers.current_epoch,
         "validators_hash": hex::encode(g.tm_bridge.validators_hash().as_bytes()),
@@ -3086,6 +3100,26 @@ async fn handle_ibc_v1_status(
             { "channel_id": "channel-4", "counterparty": "celestia", "client_type": "07-tendermint" },
             { "channel_id": "channel-6", "counterparty": "hydration", "client_type": "08-wasm-simplex" }
         ]
+    })))
+}
+
+async fn handle_ibc_v1_reset_breaker(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (snapshot, path) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        g.pool.reset_turnstile_breaker();
+        (postcard::to_allocvec(&g.pool).ok(), g.pq_state_path.clone())
+    };
+    if let Some(bytes) = snapshot {
+        persist_pq_pool_fsync(&path, &bytes);
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "turnstile_breaker_tripped": false,
     })))
 }
 
@@ -3152,10 +3186,7 @@ async fn handle_ibc_v1_freeze_legacy(
         (postcard::to_allocvec(&g.pool).ok(), g.pq_state_path.clone())
     };
     if let Some(bytes) = snapshot {
-        let tmp = path.with_extension("postcard.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        persist_pq_pool_fsync(&path, &bytes);
     }
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -3171,10 +3202,19 @@ async fn handle_ibc_v1_relay(
     if req.messages.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "empty IBC relay batch".to_string()));
     }
+    if req.messages.len() > 64 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "IBC relay batch exceeds max 64 messages".to_string(),
+        ));
+    }
     // Optional PQ Ligerito fee tx verification via the live Simplex PQ submit channel
     if let Some(fee_hex) = &req.pq_fee_tx_hex {
         let tx_bytes = hex::decode(fee_hex.trim())
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid pq_fee_tx_hex: {e}")))?;
+        if tx_bytes.len() > 512 * 1024 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "PQ fee tx exceeds 512 KB cap".to_string()));
+        }
         let (tx_reply, rx_reply) = oneshot::channel();
         st.pq_submit
             .send(PendingPqTx {
@@ -3182,8 +3222,9 @@ async fn handle_ibc_v1_relay(
                 reply: tx_reply,
             })
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver offline".to_string()))?;
-        let res = rx_reply
+        let res = tokio::time::timeout(Duration::from_secs(15), rx_reply)
             .await
+            .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "PQ fee tx timed out".to_string()))?
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "driver dropped reply".to_string()))?;
         if !res.ok {
             return Err((
@@ -3192,21 +3233,126 @@ async fn handle_ibc_v1_relay(
             ));
         }
     }
-    let (height, total_relayed) = {
+
+    // Parse raw protobuf Any messages `(type_url, value_bytes)` and execute through real Penumbra IBC!
+    let mut raw_actions = Vec::with_capacity(req.messages.len());
+    for msg in &req.messages {
+        let type_url = msg
+            .get("type_url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing type_url in IBC relay message".to_string()))?;
+        let value_hex = msg
+            .get("value_hex")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing value_hex in IBC relay message".to_string()))?;
+        let value_bytes = hex::decode(value_hex.trim())
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid value_hex: {e}")))?;
+        raw_actions.push((type_url.to_string(), value_bytes));
+    }
+
+    let (relay_reply, relay_rx) = oneshot::channel();
+    st.ibc_relay_submit
+        .send(PendingIbcRelay {
+            raw_actions,
+            reply: relay_reply,
+        })
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver offline".to_string()))?;
+    let (height, tx_hash, events) = tokio::time::timeout(Duration::from_secs(15), relay_rx)
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "IBC relay execution timed out".to_string()))?
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "driver dropped IBC relay reply".to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let total_relayed = {
         let mut g = st
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
         g.ibc_relayed_msgs = g.ibc_relayed_msgs.saturating_add(req.messages.len() as u64);
-        (g.height, g.ibc_relayed_msgs)
+        g.ibc_relayed_msgs
     };
     Ok(Json(serde_json::json!({
         "ok": true,
         "accepted_messages": req.messages.len(),
+        "events_emitted": events.len(),
         "height": height,
+        "tx_hash": tx_hash,
+        "events": events,
         "total_relayed": total_relayed,
         "fee_mode": if req.pq_fee_tx_hex.is_some() { "ligerito-pq" } else { "relayer-pq-direct" },
     })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TmJsonRpcRequest {
+    #[serde(default)]
+    id: serde_json::Value,
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+async fn handle_tm_jsonrpc_post(
+    State(st): State<PqHttpState>,
+    Json(req): Json<TmJsonRpcRequest>,
+) -> Json<serde_json::Value> {
+    let id = if req.id.is_null() {
+        serde_json::json!(1)
+    } else {
+        req.id
+    };
+    let result = {
+        match st.bridge.lock() {
+            Ok(g) => g.tm_bridge.dispatch_tm_rpc(&req.method, &req.params),
+            Err(_) => Err(anyhow!("bridge lock poisoned")),
+        }
+    };
+    match result {
+        Ok(res) => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": res,
+        })),
+        Err(e) => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32603,
+                "message": "Internal error",
+                "data": e.to_string(),
+            }
+        })),
+    }
+}
+
+async fn handle_tm_jsonrpc_get(
+    State(st): State<PqHttpState>,
+    axum::extract::Path(method): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let params_val = serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({}));
+    let result = {
+        match st.bridge.lock() {
+            Ok(g) => g.tm_bridge.dispatch_tm_rpc(&method, &params_val),
+            Err(_) => Err(anyhow!("bridge lock poisoned")),
+        }
+    };
+    match result {
+        Ok(res) => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": -1,
+            "result": res,
+        })),
+        Err(e) => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": -1,
+            "error": {
+                "code": -32603,
+                "message": "Internal error",
+                "data": e.to_string(),
+            }
+        })),
+    }
 }
 
 async fn handle_pq_zoda_verify_latest(
@@ -3259,7 +3405,12 @@ pub async fn run_simplex_node(
     let mut app = App::new(storage.latest_snapshot());
     let existing_height = storage.latest_snapshot().get_block_height().await.ok();
     let mut current_height = existing_height.unwrap_or(0);
-    let mut last_app_hash = [0u8; 32];
+    let mut last_app_hash = storage
+        .latest_snapshot()
+        .root_hash()
+        .await
+        .map(|r| r.0)
+        .unwrap_or([0u8; 32]);
 
     if existing_height.is_none() {
         let mut genesis = GenesisContent::default();
@@ -3382,6 +3533,7 @@ pub async fn run_simplex_node(
     let v1_tx_sender_http = v1_tx_sender.clone();
     let (pq_tx_sender, mut pq_tx_rx) = mpsc::unbounded_channel::<PendingPqTx>();
     let (faucet_sender, mut faucet_rx) = mpsc::unbounded_channel::<PendingFaucetMint>();
+    let (ibc_relay_sender, mut ibc_relay_rx) = mpsc::unbounded_channel::<PendingIbcRelay>();
 
     let proxy_state = Arc::new(RwLock::new(SharedProxyState {
         chain_id: chain_id.clone(),
@@ -3736,6 +3888,7 @@ pub async fn run_simplex_node(
     tokio::spawn(async move {
         let mut view: u64 = 0;
         let mut last_header_digest = [0u8; 32];
+        let mut last_slot_time_ms: u64 = 0;
         let mut tick = tokio::time::interval(Duration::from_millis(slot_ms.max(200)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -3743,7 +3896,12 @@ pub async fn run_simplex_node(
             tick.tick().await;
             let t0 = Instant::now();
             let next_height = current_height + 1;
-            let slot_time_ms = now_unix_ms();
+            // Enforce strictly monotonic block timestamps for 07-tendermint light client safety
+            let slot_time_ms = now_unix_ms().max(last_slot_time_ms.saturating_add(1));
+            last_slot_time_ms = slot_time_ms;
+            // Capture pre-commit JMT root (JMT(H-1)): CometBFT ABCI embeds JMT(H-1) in Header(H).app_hash
+            // so Header(H+1).app_hash == JMT(H), matching Penumbra IBC proof_height = H + 1!
+            let header_app_hash = last_app_hash;
 
             // Drain all queued v1 gRPC txs & penumbra-2 PQ txs into this 3s JAM slot batch!
             let mut v1_batch = Vec::new();
@@ -3758,6 +3916,10 @@ pub async fn run_simplex_node(
             while let Ok(item) = faucet_rx.try_recv() {
                 faucet_batch.push(item);
             }
+            let mut ibc_relay_batch = Vec::new();
+            while let Ok(item) = ibc_relay_rx.try_recv() {
+                ibc_relay_batch.push(item);
+            }
 
             let begin_req = match make_begin_block(&driver_chain_id, next_height, slot_time_ms, last_app_hash) {
                 Ok(r) => r,
@@ -3766,7 +3928,9 @@ pub async fn run_simplex_node(
                     continue;
                 }
             };
-            app.begin_block(&begin_req).await;
+            let mut block_ibc_events: Vec<tendermint::abci::Event> = Vec::new();
+            let begin_events = app.begin_block(&begin_req).await;
+            block_ibc_events.extend(begin_events);
 
             // 0. Mint real old-pool (penumbra-1) testnet faucet shielded notes into this block!
             let mut faucet_results: Vec<(
@@ -3834,7 +3998,8 @@ pub async fn run_simplex_node(
             for (tx_bytes, reply) in v1_batch {
                 let res = app.deliver_tx_bytes(&tx_bytes).await;
                 match res {
-                    Ok(_) => {
+                    Ok(events) => {
+                        block_ibc_events.extend(events);
                         included_tx_blobs.push(tx_bytes);
                         if let Some(r) = reply {
                             let _ = r.send(Ok(()));
@@ -3854,15 +4019,36 @@ pub async fn run_simplex_node(
             for item in pq_batch {
                 let mut dex_swaps_to_route = Vec::new();
                 let mut dex_positions_to_open = Vec::new();
-                let apply_res = {
+                let mut ibc_packets_to_commit: Vec<(String, u64, [u8; 32], String, u64, u64, u64, String, u64)> =
+                    Vec::new();
+                let apply_res = if item.tx_bytes.len() > 512 * 1024 {
+                    Err("PQ transaction exceeds 512 KB byte cap".to_string())
+                } else {
                     match driver_bridge.lock() {
                         Ok(mut g) => {
                             let first_pos = g.pool.state_tree.len();
+                            let prev_ibc_len = g.pool.pending_ibcv1_packets.len();
                             match postcard::from_bytes::<PqTransaction>(&item.tx_bytes) {
                                 Ok(pq_tx) => {
                                     let out_count = pq_tx.body.output_commitments.len();
                                     match g.pool.apply_tx(&pq_tx) {
                                         Ok(_) => {
+                                            for pkt in &g.pool.pending_ibcv1_packets[prev_ibc_len..] {
+                                                let ics20_json =
+                                                    String::from_utf8_lossy(&pkt.ics20_json_bytes())
+                                                        .into_owned();
+                                                ibc_packets_to_commit.push((
+                                                    pkt.channel_id.clone(),
+                                                    pkt.sequence,
+                                                    pkt.ics20_commitment_hash(),
+                                                    ics20_json,
+                                                    pkt.timeout_revision_number,
+                                                    pkt.timeout_height,
+                                                    pkt.timeout_timestamp,
+                                                    pkt.denom.clone(),
+                                                    pkt.amount,
+                                                ));
+                                            }
                                             for sw in &pq_tx.body.swaps {
                                                 if let (Some(a1), Some(a2)) = (
                                                     map_pq_asset_to_sdk_id(&sw.asset_1),
@@ -3944,14 +4130,110 @@ pub async fn run_simplex_node(
                         tracing::warn!(?e, "PQ swap DEX routing warning");
                     }
                 }
+                // Commit any PQ IBC v1 outbound packet commitments straight into Cnidarium JMT
+                // and emit real `send_packet` ABCI events so Hermes picks them up natively!
+                for (ch, seq, commit_hash, ics20_json, rev, th, ts, denom_str, amt) in
+                    ibc_packets_to_commit
+                {
+                    match app
+                        .commit_pq_ibc_v1_packet(
+                            &ch,
+                            seq,
+                            commit_hash,
+                            &ics20_json,
+                            rev,
+                            th,
+                            ts,
+                            &denom_str,
+                            amt,
+                        )
+                        .await
+                    {
+                        Ok((_assigned_seq, send_ev)) => {
+                            block_ibc_events.push(send_ev);
+                        }
+                        Err(e) => {
+                            tracing::warn!(?e, channel = %ch, sequence = seq, "PQ IBCv1 Cnidarium commit warning");
+                        }
+                    }
+                }
                 pq_results.push((item.reply, apply_res));
             }
 
+            // 2b. Execute any queued Hermes PQ-direct `IbcRelay` batches against real Penumbra IBC!
+            let mut relayed_tx_records: Vec<(String, Vec<tendermint::abci::Event>)> = Vec::new();
+            let mut ibc_relay_results: Vec<(
+                oneshot::Sender<Result<(u64, String, Vec<tendermint::abci::Event>), String>>,
+                Result<(u64, String, Vec<tendermint::abci::Event>), String>,
+            )> = Vec::with_capacity(ibc_relay_batch.len());
+            for (idx, item) in ibc_relay_batch.into_iter().enumerate() {
+                match app.deliver_pq_ibc_relay(item.raw_actions).await {
+                    Ok(events) => {
+                        let tx_hash = hex::encode(blake3_hash(
+                            b"penumbra2-pq-ibc-relay-txhash",
+                            format!("{next_height}:{idx}:{}", events.len()).as_bytes(),
+                        ))
+                        .to_uppercase();
+                        block_ibc_events.extend(events.clone());
+                        relayed_tx_records.push((tx_hash.clone(), events.clone()));
+                        ibc_relay_results.push((item.reply, Ok((next_height, tx_hash, events))));
+                    }
+                    Err(e) => {
+                        ibc_relay_results.push((item.reply, Err(e.to_string())));
+                    }
+                }
+            }
+
+            // 2c. Drain inbound ICS-20 PQ mints/refunds queued by `transfer.rs` (`pq_pool/ibc_v1_mints/*`)
+            // and directly insert the shielded PQ notes into `PqShieldedPool.state_tree`!
+            let mut drained_ibc_mints = 0usize;
+            if let Ok(queued_mints) = app.drain_pq_ibc_v1_mints().await {
+                if !queued_mints.is_empty() {
+                    if let Ok(mut bg) = driver_bridge.lock() {
+                        for q in queued_mints {
+                            let ch = q.get("channel_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let seq = q.get("packet_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let denom = q.get("denom").and_then(|v| v.as_str()).unwrap_or("");
+                            let amt = q
+                                .get("amount")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let recv = q.get("receiver").and_then(|v| v.as_str()).unwrap_or("");
+                            let is_refund = q.get("is_refund").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if amt > 0 {
+                                if let Some(pq_addr) = penumbra_pq_pool::PqAddress::from_penumbra2_string(recv) {
+                                    let rseed = blake3_hash(
+                                        b"penumbra2-ibc-mint-rseed",
+                                        format!("{ch}:{seq}:{is_refund}:{amt}").as_bytes(),
+                                    );
+                                    let note = penumbra_pq_pool::PqNote::new(
+                                        asset_id_from_denom(denom),
+                                        amt,
+                                        pq_addr,
+                                        rseed,
+                                    );
+                                    if bg
+                                        .pool
+                                        .consensus_mint_ibc_note(ch, seq, note.commitment(), is_refund)
+                                        .is_ok()
+                                    {
+                                        drained_ibc_mints += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 3. EndBlock (runs real DEX batch auction clearing + compact block construction!) & Commit!
-            app.end_block(&request::EndBlock {
-                height: next_height as i64,
-            })
-            .await;
+            let end_events = app
+                .end_block(&request::EndBlock {
+                    height: next_height as i64,
+                })
+                .await;
+            block_ibc_events.extend(end_events);
             let jmt_root = app.commit(driver_storage.clone()).await;
             last_app_hash = jmt_root.0;
             current_height = next_height;
@@ -4042,7 +4324,7 @@ pub async fn run_simplex_node(
             let mut pq_epoch = 0u64;
             let mut pq_state_snapshot: Option<Vec<u8>> = None;
             if let Ok(mut bg) = driver_bridge.lock() {
-                let mut pq_mutated = !pq_results.is_empty();
+                let mut pq_mutated = !pq_results.is_empty() || drained_ibc_mints > 0;
                 if current_height % 16 == 0 {
                     bg.pool.advance_epoch();
                     pq_mutated = true;
@@ -4059,20 +4341,33 @@ pub async fn run_simplex_node(
                 bg.last_notarize_bytes = notarize_bytes;
                 bg.last_finalize_bytes = finalize_bytes;
                 bg.last_block_ms = block_ms;
-                let _ = bg.tm_bridge.sign_finalized_block(current_height, slot_time_ms, last_app_hash);
+                if let Err(e) = bg.tm_bridge.sign_finalized_block(
+                    current_height,
+                    slot_time_ms,
+                    header_app_hash,
+                    last_app_hash,
+                ) {
+                    tracing::error!(?e, height = current_height, "07-tendermint header co-signing failed");
+                }
+                if !block_ibc_events.is_empty() {
+                    bg.tm_bridge.record_block_events(current_height, block_ibc_events);
+                }
+                for (tx_hash, evs) in relayed_tx_records {
+                    bg.tm_bridge.record_tx_events(tx_hash, current_height, evs);
+                }
                 bg.da_blocks.push(encoded_da);
                 if bg.da_blocks.len() > 16 {
                     bg.da_blocks.remove(0);
                 }
             }
             if let Some(bytes) = pq_state_snapshot {
-                let tmp = pq_state_path.with_extension("postcard.tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, &pq_state_path);
-                }
+                persist_pq_pool_fsync(&pq_state_path, &bytes);
             }
 
             for (reply, res) in faucet_results {
+                let _ = reply.send(res);
+            }
+            for (reply, res) in ibc_relay_results {
                 let _ = reply.send(res);
             }
 
@@ -4132,7 +4427,9 @@ pub async fn run_simplex_node(
         pq_submit: pq_tx_sender,
         v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
+        ibc_relay_submit: ibc_relay_sender,
     };
+    let tm_http_state = pq_http_state.clone();
     let pq_router = Router::new()
         .route("/status", get(handle_pq_status))
         .route("/faucet", post(handle_testnet_faucet))
@@ -4175,34 +4472,50 @@ pub async fn run_simplex_node(
         .route("/ibc/v1/signed_header", get(handle_ibc_v1_signed_header))
         .route("/ibc/v1/packets", get(handle_ibc_v1_packets))
         .route("/ibc/v1/freeze_legacy", post(handle_ibc_v1_freeze_legacy))
+        .route("/ibc/v1/reset_breaker", post(handle_ibc_v1_reset_breaker))
         .route("/ibc/v1/relay", post(handle_ibc_v1_relay))
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(pq_http_state);
+
+    let tm_rpc_bind = SocketAddr::new(pq_rpc_bind.ip(), pq_rpc_bind.port().saturating_add(1));
+    let tm_router = Router::new()
+        .route("/", post(handle_tm_jsonrpc_post))
+        .route("/:method", get(handle_tm_jsonrpc_get))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(CorsLayer::permissive())
+        .with_state(tm_http_state);
 
     let pq_listener = tokio::net::TcpListener::bind(pq_rpc_bind)
         .await
         .with_context(|| format!("failed to bind PQ RPC on {pq_rpc_bind}"))?;
+    let tm_listener = tokio::net::TcpListener::bind(tm_rpc_bind)
+        .await
+        .with_context(|| format!("failed to bind CometBFT JSON-RPC shim on {tm_rpc_bind}"))?;
 
     tracing::info!(
         %grpc_bind,
         %pq_rpc_bind,
+        %tm_rpc_bind,
         %chain_id,
         slot_ms,
         validators,
         seed_dex,
-        "pd simplex-start READY (full Penumbra gRPC/gRPC-Web + DEX + penumbra-2 PQ Simplex BFT, zero CometBFT!)"
+        "pd simplex-start READY (Penumbra gRPC + PQ Simplex RPC + CometBFT 07-tendermint JSON-RPC shim!)"
     );
 
     let grpc_task = tokio::spawn(
         axum_server::bind(grpc_bind).serve(grpc_routes.into_make_service()),
     );
     let pq_task = tokio::spawn(async move { axum::serve(pq_listener, pq_router).await });
+    let tm_task = tokio::spawn(async move { axum::serve(tm_listener, tm_router).await });
 
     tokio::select! {
         r = grpc_task => { r??; }
         r = pq_task => { r??; }
+        r = tm_task => { r??; }
     }
     Ok(())
 }

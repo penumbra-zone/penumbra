@@ -1,4 +1,4 @@
-//! `07-tendermint` IBC v1 Light-Client Bridge for 2-second Simplex BFT Consensus.
+//! `07-tendermint` IBC v1 Light-Client & CometBFT JSON-RPC Bridge for 2-second Simplex BFT Consensus.
 //!
 //! Counterparty Cosmos chains (Osmosis, Noble, Celestia, Injective, Neutron, Cosmos Hub) verify
 //! Penumbra's IBC v1 state proofs via the standard `07-tendermint` light client, which checks ONLY:
@@ -11,6 +11,10 @@
 //! Simplex validators co-sign the deterministic Tendermint `CanonicalVote` at every 2-second
 //! Simplex finalization lets EVERY existing Cosmos IBC v1 channel verify Simplex BFT finality
 //! natively — zero counterparty upgrades and zero `08-wasm` governance proposals required!
+//!
+//! This module also implements the exact CometBFT JSON-RPC 2.0 responses (`status`, `abci_info`,
+//! `commit`, `validators`, `block_results`, `genesis`, `health`) so `~/rotko/hermes` connects
+//! directly to `pd simplex-start` via standard `tendermint-rpc`!
 
 use std::collections::BTreeMap;
 
@@ -19,19 +23,22 @@ use ed25519_consensus::SigningKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tendermint::{
+    abci,
     account,
     block::{
-        header::Version, parts::Header as PartsHeader, Commit, CommitSig, Header, Height, Id as BlockId,
-        Round, signed_header::SignedHeader,
+        header::Version, parts::Header as PartsHeader, signed_header::SignedHeader, Commit,
+        CommitSig, Header, Height, Id as BlockId, Round,
     },
     chain::Id as ChainId,
+    node,
     public_key::PublicKey,
     time::Time,
     validator::{Info as ValidatorInfo, Set as ValidatorSet},
     vote::{CanonicalVote, Power, Type as VoteType},
-    Hash, Signature,
+    AppHash, Hash, Signature,
 };
 use tendermint_proto::v0_37::types::CanonicalVote as RawCanonicalVote;
+use tendermint_rpc::endpoint;
 
 /// A single Simplex validator's Ed25519 consensus key used for `07-tendermint` commit co-signing.
 struct SimplexConsensusValidator {
@@ -39,18 +46,29 @@ struct SimplexConsensusValidator {
     info: ValidatorInfo,
 }
 
-/// Maintains the `07-tendermint` compatible validator set and signed headers produced by
-/// Simplex BFT finalization at every 2-second block.
+/// Maximum recent blocks retained in the in-memory CometBFT JSON-RPC ring buffer (~2.3 hours at 2s slots).
+const MAX_RETAINED_HEADERS: usize = 4096;
+
+/// Maintains the `07-tendermint` compatible validator set, signed headers, and ABCI block events
+/// produced by Simplex BFT finalization at every 2-second block.
 pub struct SimplexTendermintBridge {
     chain_id: ChainId,
+    genesis_time: Time,
     validators: Vec<SimplexConsensusValidator>,
     validator_set: ValidatorSet,
     validators_hash: Hash,
     proposer_address: account::Id,
+    proposer_info: ValidatorInfo,
     last_block_id: Option<BlockId>,
     last_commit_hash: Option<Hash>,
-    /// Recent signed headers indexed by block height (capped to last 256 blocks).
+    /// Exact JMT root committed at the latest block `H` (returned in `/abci_info`, embedded in `Header(H + 1).app_hash`).
+    last_committed_app_hash: [u8; 32],
+    /// Recent signed headers indexed by block height (capped to `MAX_RETAINED_HEADERS`).
     signed_headers: BTreeMap<u64, SignedHeader>,
+    /// Recent ABCI tx / end-block events indexed by block height (capped to `MAX_RETAINED_HEADERS`).
+    block_events: BTreeMap<u64, Vec<abci::Event>>,
+    /// Indexed relayed tx results (`tx_hash_hex -> (height, events)`) for `/tx` and `/tx_search`.
+    tx_events: BTreeMap<String, (u64, Vec<abci::Event>)>,
 }
 
 /// JSON-serializable summary of a `07-tendermint` signed header produced by Simplex consensus.
@@ -105,22 +123,30 @@ impl SimplexTendermintBridge {
             validators.push(SimplexConsensusValidator { signing_key, info });
         }
 
-        let proposer_address = infos
+        let proposer_info = infos
             .first()
-            .map(|v| v.address)
+            .cloned()
             .ok_or_else(|| anyhow!("empty validator set"))?;
+        let proposer_address = proposer_info.address;
         let validator_set = ValidatorSet::new(infos, None);
         let validators_hash = validator_set.hash();
+        let genesis_time = Time::from_unix_timestamp(1_765_000_000, 0)
+            .map_err(|e| anyhow!("invalid genesis time: {e}"))?;
 
         Ok(Self {
             chain_id,
+            genesis_time,
             validators,
             validator_set,
             validators_hash,
             proposer_address,
+            proposer_info,
             last_block_id: None,
             last_commit_hash: None,
+            last_committed_app_hash: [0u8; 32],
             signed_headers: BTreeMap::new(),
+            block_events: BTreeMap::new(),
+            tx_events: BTreeMap::new(),
         })
     }
 
@@ -136,14 +162,50 @@ impl SimplexTendermintBridge {
         self.proposer_address
     }
 
+    /// Record ABCI events emitted at `height` (e.g. IBC `send_packet`, `recv_packet`, `update_client`)
+    /// so Hermes's `/block_results` and `/tx_search` queries see them cleanly.
+    pub fn record_block_events(&mut self, height: u64, events: Vec<abci::Event>) {
+        if events.is_empty() {
+            return;
+        }
+        self.block_events.entry(height).or_default().extend(events);
+        while self.block_events.len() > MAX_RETAINED_HEADERS {
+            if let Some(oldest) = self.block_events.keys().next().copied() {
+                self.block_events.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Record a relayed IBC transaction hash and its emitted ABCI events for `/tx` & `/tx_search`.
+    pub fn record_tx_events(&mut self, tx_hash_hex: String, height: u64, events: Vec<abci::Event>) {
+        self.tx_events.insert(tx_hash_hex.to_uppercase(), (height, events));
+        while self.tx_events.len() > MAX_RETAINED_HEADERS {
+            if let Some(oldest) = self.tx_events.keys().next().cloned() {
+                self.tx_events.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Produce a `07-tendermint` spec-compliant `SignedHeader` (Header + >=2/3 Ed25519 Commit)
-    /// for a finalized Simplex BFT block `(height, timestamp_ms, app_hash)`.
+    /// for a finalized Simplex BFT block `(height, timestamp_ms, header_app_hash, committed_app_hash)`.
+    ///
+    /// Per CometBFT ABCI & ICS-23 semantics:
+    /// - `header_app_hash` is `JMT(height - 1)` (so `Header(H + 1).app_hash == JMT(H)`, matching
+    ///   Penumbra's IBC gRPC `proof_height = snapshot_height + 1`!).
+    /// - `committed_app_hash` is `JMT(height)` (returned in `/abci_info`).
     pub fn sign_finalized_block(
         &mut self,
         height: u64,
         timestamp_ms: u64,
-        app_hash: [u8; 32],
+        header_app_hash: [u8; 32],
+        committed_app_hash: [u8; 32],
     ) -> Result<SignedHeader> {
+        let app_hash = header_app_hash;
+        self.last_committed_app_hash = committed_app_hash;
         let time = Time::from_unix_timestamp(
             (timestamp_ms / 1000) as i64,
             ((timestamp_ms % 1000) * 1_000_000) as u32,
@@ -240,7 +302,7 @@ impl SimplexTendermintBridge {
         }));
 
         self.signed_headers.insert(height, signed_header.clone());
-        while self.signed_headers.len() > 256 {
+        while self.signed_headers.len() > MAX_RETAINED_HEADERS {
             if let Some(oldest) = self.signed_headers.keys().next().copied() {
                 self.signed_headers.remove(&oldest);
             } else {
@@ -253,10 +315,7 @@ impl SimplexTendermintBridge {
 
     /// Return the signed header for `height` (or latest if `height` is `None`).
     pub fn signed_header_dto(&self, height: Option<u64>) -> Option<SimplexSignedHeaderDto> {
-        let sh = match height {
-            Some(h) => self.signed_headers.get(&h)?,
-            None => self.signed_headers.values().next_back()?,
-        };
+        let sh = self.signed_header(height)?;
         let signer_count = sh
             .commit
             .signatures
@@ -276,6 +335,296 @@ impl SimplexTendermintBridge {
             validator_set: self.validator_set.clone(),
         })
     }
+
+    pub fn signed_header(&self, height: Option<u64>) -> Option<&SignedHeader> {
+        match height {
+            Some(h) => self.signed_headers.get(&h),
+            None => self.signed_headers.values().next_back(),
+        }
+    }
+
+    /// Standard CometBFT `/status` response consumable directly by `tendermint-rpc` & `~/rotko/hermes`.
+    pub fn tm_status_response(&self) -> Result<endpoint::status::Response> {
+        let latest = self
+            .signed_header(None)
+            .ok_or_else(|| anyhow!("no finalized simplex blocks yet"))?;
+        let earliest = self
+            .signed_headers
+            .values()
+            .next()
+            .unwrap_or(latest);
+
+        let node_info = node::Info {
+            protocol_version: node::info::ProtocolVersionInfo {
+                p2p: 8,
+                block: 11,
+                app: 0,
+            },
+            id: node::Id::new([0x22u8; 20]),
+            listen_addr: serde_json::from_value(serde_json::json!("tcp://0.0.0.0:26656"))
+                .map_err(|e| anyhow!("invalid listen_addr: {e}"))?,
+            network: self.chain_id.clone(),
+            version: serde_json::from_value(serde_json::json!("0.37.15"))
+                .map_err(|e| anyhow!("invalid version: {e}"))?,
+            channels: tendermint::channel::Channels::default(),
+            moniker: "penumbra2-simplex"
+                .parse()
+                .map_err(|e| anyhow!("invalid moniker: {e}"))?,
+            other: node::info::OtherInfo {
+                tx_index: node::info::TxIndexStatus::On,
+                rpc_address: "tcp://0.0.0.0:26658".to_string(),
+            },
+        };
+
+        let sync_info = endpoint::status::SyncInfo {
+            latest_block_hash: latest.header.hash(),
+            latest_app_hash: latest.header.app_hash.clone(),
+            latest_block_height: latest.header.height,
+            latest_block_time: latest.header.time,
+            earliest_block_hash: earliest.header.hash(),
+            earliest_app_hash: earliest.header.app_hash.clone(),
+            earliest_block_height: earliest.header.height,
+            earliest_block_time: earliest.header.time,
+            catching_up: false,
+        };
+
+        Ok(endpoint::status::Response {
+            node_info,
+            sync_info,
+            validator_info: self.proposer_info.clone(),
+        })
+    }
+
+    /// Standard CometBFT `/abci_info` response consumable directly by `tendermint-rpc` & `~/rotko/hermes`.
+    pub fn tm_abci_info_response(&self) -> Result<endpoint::abci_info::Response> {
+        let last_block_height = self
+            .signed_header(None)
+            .map(|sh| sh.header.height)
+            .unwrap_or_else(|| Height::from(0u32));
+        let last_block_app_hash = AppHash::try_from(self.last_committed_app_hash.to_vec())
+            .map_err(|e| anyhow!("invalid committed app_hash: {e}"))?;
+        Ok(endpoint::abci_info::Response {
+            response: abci::response::Info {
+                data: "penumbra-2-simplex".to_string(),
+                version: "2.1.1".to_string(),
+                app_version: 2,
+                last_block_height,
+                last_block_app_hash,
+            },
+        })
+    }
+
+    /// Standard CometBFT `/commit` response consumable directly by `tendermint-rpc` & `~/rotko/hermes`.
+    pub fn tm_commit_response(&self, height: Option<u64>) -> Result<endpoint::commit::Response> {
+        let sh = self
+            .signed_header(height)
+            .ok_or_else(|| anyhow!("signed header not found for requested height"))?;
+        Ok(endpoint::commit::Response {
+            signed_header: sh.clone(),
+            canonical: true,
+        })
+    }
+
+    /// Standard CometBFT `/validators` response consumable directly by `tendermint-rpc` & `~/rotko/hermes`.
+    pub fn tm_validators_response(
+        &self,
+        height: Option<u64>,
+    ) -> Result<endpoint::validators::Response> {
+        let block_height = match height {
+            Some(h) => Height::try_from(h).map_err(|e| anyhow!("invalid height: {e}"))?,
+            None => self
+                .signed_header(None)
+                .map(|sh| sh.header.height)
+                .unwrap_or_else(|| Height::from(1u32)),
+        };
+        let vals = self.validator_set.validators().clone();
+        let total = vals.len() as i32;
+        Ok(endpoint::validators::Response::new(block_height, vals, total))
+    }
+
+    /// Standard CometBFT `/block_results` response consumable directly by `tendermint-rpc` & `~/rotko/hermes`.
+    /// Returns an explicit RPC error if the requested height is pruned or in the future (never silently empty!).
+    pub fn tm_block_results_response(
+        &self,
+        height: Option<u64>,
+    ) -> Result<endpoint::block_results::Response> {
+        let sh = self
+            .signed_header(height)
+            .ok_or_else(|| anyhow!("block_results unavailable for requested height (pruned or future)"))?;
+        let h_u64 = sh.header.height.value();
+        let events = self.block_events.get(&h_u64).cloned().unwrap_or_default();
+        Ok(endpoint::block_results::Response {
+            height: sh.header.height,
+            txs_results: Some(vec![]),
+            finalize_block_events: vec![],
+            begin_block_events: Some(vec![]),
+            end_block_events: Some(events),
+            validator_updates: vec![],
+            consensus_param_updates: None,
+            app_hash: sh.header.app_hash.clone(),
+        })
+    }
+
+    /// Standard CometBFT `/header` response required by `PenumbraChain::query_application_status` in Hermes.
+    pub fn tm_header_response(&self, height: Option<u64>) -> Result<serde_json::Value> {
+        let sh = self
+            .signed_header(height)
+            .ok_or_else(|| anyhow!("header not found for requested height"))?;
+        Ok(serde_json::json!({ "header": sh.header }))
+    }
+
+    /// Standard CometBFT `/block` response.
+    pub fn tm_block_response(&self, height: Option<u64>) -> Result<serde_json::Value> {
+        let sh = self
+            .signed_header(height)
+            .ok_or_else(|| anyhow!("block not found for requested height"))?;
+        Ok(serde_json::json!({
+            "block_id": sh.commit.block_id,
+            "block": {
+                "header": sh.header,
+                "data": { "txs": [] },
+                "evidence": { "evidence": [] },
+                "last_commit": sh.commit,
+            }
+        }))
+    }
+
+    /// Standard CometBFT `/tx` response for Hermes transaction confirmation lookups.
+    pub fn tm_tx_response(&self, hash_param: Option<&str>) -> Result<serde_json::Value> {
+        let raw = hash_param
+            .ok_or_else(|| anyhow!("missing tx hash param"))?
+            .trim()
+            .trim_matches('"')
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        // tendermint-rpc passes base64 or hex depending on GET vs POST; accept both
+        let hash_upper = if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            raw.to_uppercase()
+        } else {
+            use base64::Engine as _;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(raw)
+                .map_err(|e| anyhow!("invalid tx hash encoding: {e}"))?;
+            hex::encode(decoded).to_uppercase()
+        };
+        let (height, events) = self
+            .tx_events
+            .get(&hash_upper)
+            .ok_or_else(|| anyhow!("tx {hash_upper} not found"))?;
+        Ok(serde_json::json!({
+            "hash": hash_upper,
+            "height": height.to_string(),
+            "index": 0,
+            "tx_result": {
+                "code": 0,
+                "data": "",
+                "log": "",
+                "info": "",
+                "gas_wanted": "0",
+                "gas_used": "0",
+                "events": events,
+                "codespace": ""
+            },
+            "tx": ""
+        }))
+    }
+
+    /// Standard CometBFT `/tx_search` response for Hermes packet-clearing queries.
+    pub fn tm_tx_search_response(&self) -> serde_json::Value {
+        let txs: Vec<serde_json::Value> = self
+            .tx_events
+            .iter()
+            .map(|(hash, (h, evs))| {
+                serde_json::json!({
+                    "hash": hash,
+                    "height": h.to_string(),
+                    "index": 0,
+                    "tx_result": {
+                        "code": 0,
+                        "data": "",
+                        "log": "",
+                        "info": "",
+                        "gas_wanted": "0",
+                        "gas_used": "0",
+                        "events": evs,
+                        "codespace": ""
+                    },
+                    "tx": ""
+                })
+            })
+            .collect();
+        let total = txs.len().to_string();
+        serde_json::json!({
+            "txs": txs,
+            "total_count": total,
+        })
+    }
+
+    /// Standard CometBFT `/block_search` response for Hermes block event queries.
+    pub fn tm_block_search_response(&self) -> serde_json::Value {
+        let blocks: Vec<serde_json::Value> = self
+            .block_events
+            .keys()
+            .filter_map(|h| self.tm_block_response(Some(*h)).ok())
+            .collect();
+        let total = blocks.len().to_string();
+        serde_json::json!({
+            "blocks": blocks,
+            "total_count": total,
+        })
+    }
+
+    /// Standard CometBFT `/genesis` response consumable directly by `tendermint-rpc` & `~/rotko/hermes`.
+    pub fn tm_genesis_response(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "genesis": {
+                "genesis_time": self.genesis_time.to_rfc3339(),
+                "chain_id": self.chain_id.to_string(),
+                "initial_height": "1",
+                "consensus_params": {
+                    "block": { "max_bytes": "22020096", "max_gas": "-1" },
+                    "evidence": { "max_age_num_blocks": "100000", "max_age_duration": "172800000000000", "max_bytes": "1048576" },
+                    "validator": { "pub_key_types": ["ed25519"] },
+                    "version": { "app": "0" }
+                },
+                "validators": self.validator_set.validators(),
+                "app_hash": "",
+                "app_state": {}
+            }
+        }))
+    }
+
+    /// Dispatch a CometBFT JSON-RPC 2.0 method (`status`, `abci_info`, `commit`, `validators`,
+    /// `block_results`, `genesis`, `health`) and return the JSON `result` object.
+    pub fn dispatch_tm_rpc(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let parse_height = || -> Option<u64> {
+            params.get("height").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim_matches('"').parse::<u64>().ok()))
+            })
+        };
+        match method {
+            "status" => Ok(serde_json::to_value(self.tm_status_response()?)?),
+            "abci_info" => Ok(serde_json::to_value(self.tm_abci_info_response()?)?),
+            "header" => self.tm_header_response(parse_height()),
+            "block" => self.tm_block_response(parse_height()),
+            "commit" => Ok(serde_json::to_value(self.tm_commit_response(parse_height())?)?),
+            "validators" => Ok(serde_json::to_value(self.tm_validators_response(parse_height())?)?),
+            "block_results" => {
+                Ok(serde_json::to_value(self.tm_block_results_response(parse_height())?)?)
+            }
+            "tx" => self.tm_tx_response(params.get("hash").and_then(|v| v.as_str())),
+            "tx_search" => Ok(self.tm_tx_search_response()),
+            "block_search" => Ok(self.tm_block_search_response()),
+            "genesis" => self.tm_genesis_response(),
+            "health" => Ok(serde_json::json!({})),
+            other => Err(anyhow!("unsupported CometBFT RPC method: {other}")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -293,11 +642,15 @@ mod tests {
         let mut bridge = SimplexTendermintBridge::new("penumbra2-testnet", 7)?;
         let base_ms: u64 = 1_765_000_000_000;
 
-        let sh1 = bridge.sign_finalized_block(1, base_ms, [0x11u8; 32])?;
-        let sh2 = bridge.sign_finalized_block(2, base_ms + 2_000, [0x22u8; 32])?;
-        let _sh3 = bridge.sign_finalized_block(3, base_ms + 4_000, [0x33u8; 32])?;
-        let _sh4 = bridge.sign_finalized_block(4, base_ms + 6_000, [0x44u8; 32])?;
-        let sh5 = bridge.sign_finalized_block(5, base_ms + 8_000, [0x55u8; 32])?;
+        let sh1 = bridge.sign_finalized_block(1, base_ms, [0x00u8; 32], [0x11u8; 32])?;
+        let sh2 = bridge.sign_finalized_block(2, base_ms + 2_000, [0x11u8; 32], [0x22u8; 32])?;
+        let _sh3 = bridge.sign_finalized_block(3, base_ms + 4_000, [0x22u8; 32], [0x33u8; 32])?;
+        let _sh4 = bridge.sign_finalized_block(4, base_ms + 6_000, [0x33u8; 32], [0x44u8; 32])?;
+        let sh5 = bridge.sign_finalized_block(5, base_ms + 8_000, [0x44u8; 32], [0x55u8; 32])?;
+
+        // Verify ABCI off-by-one contract: Header(H+1).app_hash == JMT(H)!
+        assert_eq!(sh2.header.app_hash.as_bytes(), &[0x11u8; 32]);
+        assert_eq!(sh5.header.app_hash.as_bytes(), &[0x44u8; 32]);
 
         let verifier = ProdVerifier::default();
         let options = Options {
@@ -337,6 +690,33 @@ mod tests {
             verifier.verify_update_header(untrusted_5, make_trusted(), &options, now),
             Verdict::Success
         );
+
+        // 3. CometBFT JSON-RPC 2.0 round-trip verification matching `~/rotko/hermes` (`tendermint-rpc`)
+        let status_v = bridge.dispatch_tm_rpc("status", &serde_json::json!({}))?;
+        let status: endpoint::status::Response = serde_json::from_value(status_v)?;
+        assert_eq!(status.sync_info.latest_block_height.value(), 5);
+        assert_eq!(status.node_info.network.as_str(), "penumbra2-testnet");
+
+        let commit_v = bridge.dispatch_tm_rpc("commit", &serde_json::json!({ "height": "5" }))?;
+        let commit: endpoint::commit::Response = serde_json::from_value(commit_v)?;
+        assert_eq!(commit.signed_header.header.height.value(), 5);
+
+        let vals_v = bridge.dispatch_tm_rpc("validators", &serde_json::json!({ "height": "5" }))?;
+        let vals: endpoint::validators::Response = serde_json::from_value(vals_v)?;
+        assert_eq!(vals.validators.len(), 7);
+
+        let abci_v = bridge.dispatch_tm_rpc("abci_info", &serde_json::json!({}))?;
+        let abci: endpoint::abci_info::Response = serde_json::from_value(abci_v)?;
+        assert_eq!(abci.response.last_block_height.value(), 5);
+
+        let br_v = bridge.dispatch_tm_rpc("block_results", &serde_json::json!({ "height": "5" }))?;
+        let br: endpoint::block_results::Response = serde_json::from_value(br_v)?;
+        assert_eq!(br.height.value(), 5);
+
+        let hdr_v = bridge.dispatch_tm_rpc("header", &serde_json::json!({ "height": "5" }))?;
+        assert_eq!(hdr_v["header"]["height"].as_str(), Some("5"));
+        // Pruned/future height must error instead of returning silent empty events
+        assert!(bridge.dispatch_tm_rpc("block_results", &serde_json::json!({ "height": "999" })).is_err());
         Ok(())
     }
 }

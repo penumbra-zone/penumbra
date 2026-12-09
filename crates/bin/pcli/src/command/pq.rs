@@ -1114,8 +1114,10 @@ impl PqCmd {
                     amount: *amount,
                     destination_address: to.clone(),
                     return_address: sk.address(0).to_penumbra2_string(),
+                    timeout_revision_number: 1,
                     timeout_height: st.height + 1_000,
                     timeout_timestamp: 0,
+                    memo: String::new(),
                 }];
                 if *fee > 0 {
                     flows.push(ExternalValueFlow::Fee {

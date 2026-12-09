@@ -1121,8 +1121,10 @@ pub fn pq_prove_ibc_withdraw(
         amount,
         destination_address: destination_address.to_string(),
         return_address: sk.address(0).to_penumbra2_string(),
+        timeout_revision_number: 1,
         timeout_height,
         timeout_timestamp: 0,
+        memo: String::new(),
     }];
     if fee > 0 {
         flows.push(ExternalValueFlow::Fee {

@@ -333,7 +333,11 @@ fn is_valid_pq_address(s: &str) -> bool {
     let Some(hex_part) = s.trim().strip_prefix("penumbra2_") else {
         return false;
     };
-    hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    // Reject all-zero spend_tag (trailing 32 hex chars) burn address
+    hex_part[32..].bytes().any(|b| b != b'0')
 }
 
 impl Ics20Receiver {
@@ -348,6 +352,7 @@ impl Ics20Receiver {
 
 /// Queue an inbound ICS-20 IBC v1 mint (or timeout refund) directly for the `penumbra-2` PQ pool
 /// so Osmosis/Noble/Celestia/etc. can send straight to `penumbra2_...` without touching v1 Groth16.
+/// Uses distinct `recv/` and `refund/` key prefixes so inbound seq N never collides with outbound refund seq N.
 fn enqueue_pq_ibc_mint<S: StateWrite>(
     state: &mut S,
     channel_id: &str,
@@ -357,8 +362,15 @@ fn enqueue_pq_ibc_mint<S: StateWrite>(
     pq_receiver: &str,
     sender: &str,
     is_refund: bool,
-) {
-    let key = format!("pq_pool/ibc_v1_mints/{channel_id}/{packet_seq}");
+) -> Result<()> {
+    if amount.value() > u64::MAX as u128 {
+        anyhow::bail!(
+            "ICS-20 transfer amount {} exceeds penumbra-2 PQ note u64::MAX capacity",
+            amount.value()
+        );
+    }
+    let dir = if is_refund { "refund" } else { "recv" };
+    let key = format!("pq_pool/ibc_v1_mints/{dir}/{channel_id}/{packet_seq}");
     let payload = serde_json::json!({
         "channel_id": channel_id,
         "packet_seq": packet_seq,
@@ -369,6 +381,7 @@ fn enqueue_pq_ibc_mint<S: StateWrite>(
         "is_refund": is_refund,
     });
     state.put_raw(key, payload.to_string().into_bytes());
+    Ok(())
 }
 
 // the main entry point for ICS20 transfer packet handling
@@ -469,7 +482,7 @@ async fn recv_transfer_packet_inner<S: StateWrite>(
                     pq_addr,
                     &packet_data.sender,
                     false,
-                );
+                )?;
             }
         }
 
@@ -545,7 +558,7 @@ async fn recv_transfer_packet_inner<S: StateWrite>(
                     pq_addr,
                     &packet_data.sender,
                     false,
-                );
+                )?;
             }
         }
 
@@ -650,7 +663,7 @@ async fn refund_tokens<S: StateWrite>(
                     pq_addr,
                     &packet_data.sender,
                     true,
-                );
+                )?;
             }
         }
 
@@ -714,7 +727,7 @@ async fn refund_tokens<S: StateWrite>(
                     pq_addr,
                     &packet_data.sender,
                     true,
-                );
+                )?;
             }
         }
 

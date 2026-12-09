@@ -721,6 +721,170 @@ impl App {
         state_tx.apply();
         Ok(())
     }
+
+    /// Write a `penumbra-2` PQ `IbcV1Withdrawal` ICS-04 packet commitment directly into Cnidarium's
+    /// standard IBC substore (`commitments/ports/transfer/channels/{channel}/sequences/{seq}`) BEFORE
+    /// `app.commit()`, preserving existing mainnet `nextSequenceSend`, updating ICS-20 escrow balance,
+    /// and emitting a standard `send_packet` ABCI event for `~/rotko/hermes`!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_pq_ibc_v1_packet(
+        &mut self,
+        channel_id: &str,
+        sequence: u64,
+        ics04_commitment_hash: [u8; 32],
+        ics20_json: &str,
+        timeout_revision_number: u64,
+        timeout_height: u64,
+        timeout_timestamp: u64,
+        denom_str: &str,
+        amount: u64,
+    ) -> Result<(u64, tendermint::abci::Event)> {
+        use penumbra_sdk_ibc::{MerklePrefixExt as _, IBC_COMMITMENT_PREFIX};
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .ok_or_else(|| anyhow::anyhow!("state Arc referenced elsewhere"))?;
+
+        // Read authoritative nextSequenceSend from Cnidarium so we NEVER overwrite existing mainnet sequences!
+        let next_seq_key = IBC_COMMITMENT_PREFIX
+            .apply_string(format!("nextSequenceSend/ports/transfer/channels/{channel_id}"));
+        let existing_next_seq: u64 = match state_tx.get_raw(&next_seq_key).await? {
+            Some(bytes) if bytes.len() == 8 => {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&bytes);
+                u64::from_be_bytes(arr)
+            }
+            _ => 1,
+        };
+        let assigned_seq = existing_next_seq.max(sequence);
+
+        let commit_key = IBC_COMMITMENT_PREFIX.apply_string(format!(
+            "commitments/ports/transfer/channels/{channel_id}/sequences/{assigned_seq}"
+        ));
+        state_tx.put_raw(commit_key, ics04_commitment_hash.to_vec());
+        state_tx.put_raw(next_seq_key, assigned_seq.saturating_add(1).to_be_bytes().to_vec());
+
+        // Update ICS-20 escrow value balance for native denoms so timeout/return checks stay consistent
+        if let (Ok(denom_meta), Ok(chan)) = (
+            penumbra_sdk_asset::asset::Metadata::try_from(denom_str),
+            channel_id.parse::<ibc_types::core::channel::ChannelId>(),
+        ) {
+            use penumbra_sdk_proto::{StateReadProto as _, StateWriteProto as _};
+            let bal_key = penumbra_sdk_ibc::component::state_key::ics20_value_balance::by_asset_id(
+                &chan,
+                &denom_meta.id(),
+            );
+            let prev_bal: penumbra_sdk_num::Amount = state_tx
+                .get(&bal_key)
+                .await?
+                .unwrap_or_else(penumbra_sdk_num::Amount::zero);
+            let amt = penumbra_sdk_num::Amount::from(amount as u128);
+            let prefix = format!("transfer/{channel_id}/");
+            let next_bal = if denom_str.starts_with(&prefix) {
+                prev_bal.saturating_sub(&amt)
+            } else {
+                prev_bal.saturating_add(&amt)
+            };
+            state_tx.put(bal_key, next_bal);
+        }
+
+        // Emit standard CometBFT/ICS-04 `send_packet` ABCI event so Hermes EventSource picks it up natively
+        let ev = tendermint::abci::Event::new(
+            "send_packet",
+            vec![
+                tendermint::abci::EventAttribute::from(("packet_data", ics20_json, true)),
+                tendermint::abci::EventAttribute::from((
+                    "packet_timeout_height",
+                    format!("{timeout_revision_number}-{timeout_height}"),
+                    true,
+                )),
+                tendermint::abci::EventAttribute::from((
+                    "packet_timeout_timestamp",
+                    timeout_timestamp.to_string(),
+                    true,
+                )),
+                tendermint::abci::EventAttribute::from((
+                    "packet_sequence",
+                    assigned_seq.to_string(),
+                    true,
+                )),
+                tendermint::abci::EventAttribute::from(("packet_src_port", "transfer", true)),
+                tendermint::abci::EventAttribute::from(("packet_src_channel", channel_id, true)),
+                tendermint::abci::EventAttribute::from(("packet_dst_port", "transfer", true)),
+                tendermint::abci::EventAttribute::from(("packet_dst_channel", channel_id, true)),
+                tendermint::abci::EventAttribute::from(("packet_connection", "connection-0", true)),
+            ],
+        );
+        state_tx.record(ev.clone());
+        state_tx.apply();
+        Ok((assigned_seq, ev))
+    }
+
+    /// Drain all inbound ICS-20 PQ mints/refunds queued by `transfer.rs` under `pq_pool/ibc_v1_mints/`
+    /// so the Simplex block driver deterministically mints them into `PqShieldedPool`!
+    pub async fn drain_pq_ibc_v1_mints(&mut self) -> Result<Vec<serde_json::Value>> {
+        use futures::TryStreamExt as _;
+        let mut keys_and_vals: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut stream = self.state.prefix_raw("pq_pool/ibc_v1_mints/");
+            while let Some((k, v)) = stream.try_next().await? {
+                keys_and_vals.push((k, v));
+            }
+        }
+        if keys_and_vals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .ok_or_else(|| anyhow::anyhow!("state Arc referenced elsewhere"))?;
+        let mut drained = Vec::with_capacity(keys_and_vals.len());
+        for (k, v) in keys_and_vals {
+            state_tx.delete(k);
+            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&v) {
+                drained.push(parsed);
+            }
+        }
+        state_tx.apply();
+        Ok(drained)
+    }
+
+    /// Execute a batch of raw `IbcRelay` protobuf `Any` messages (from `~/rotko/hermes` PQ-direct
+    /// `/ibc/v1/relay`) inside Penumbra's real `IbcRelayWithHandlers<Ics20Transfer, PenumbraHost>`,
+    /// returning the emitted ABCI events for CometBFT `/block_results`!
+    pub async fn deliver_pq_ibc_relay(
+        &mut self,
+        raw_actions: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<tendermint::abci::Event>> {
+        use penumbra_sdk_ibc::IbcRelay;
+        use penumbra_sdk_proto::core::component::ibc::v1::IbcRelay as ProtoIbcRelay;
+        use penumbra_sdk_shielded_pool::component::Ics20Transfer;
+
+        let mut parsed = Vec::with_capacity(raw_actions.len());
+        for (type_url, value) in raw_actions {
+            let proto = ProtoIbcRelay {
+                raw_action: Some(pbjson_types::Any {
+                    type_url,
+                    value: value.into(),
+                }),
+            };
+            let relay = IbcRelay::try_from(proto)?;
+            let handler = relay.with_handler::<Ics20Transfer, PenumbraHost>();
+            handler.check_stateless(()).await?;
+            handler.check_historical(self.state.clone()).await?;
+            parsed.push(handler);
+        }
+
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .ok_or_else(|| anyhow::anyhow!("state Arc referenced elsewhere"))?;
+        for handler in parsed {
+            handler.check_and_execute(&mut state_tx).await?;
+        }
+        let (_cache, events) = state_tx.apply();
+        Ok(events)
+    }
 }
 
 #[async_trait]

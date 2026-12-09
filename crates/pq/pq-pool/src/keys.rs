@@ -29,12 +29,21 @@ pub fn asset_id_from_denom(denom: &str) -> AssetId {
 }
 
 /// Master spend key for a `penumbra-2` wallet (32-byte post-quantum seed).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PqSpendKey {
     seed: [u8; 32],
     spend_auth_seed: [u8; 32],
     nk: [u8; 32],
     spend_tag: [u8; 16],
+}
+
+impl std::fmt::Debug for PqSpendKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqSpendKey")
+            .field("spend_tag", &self.spend_tag)
+            .field("seed", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Public shielded address in `penumbra-2` (diversified + spend-key tag).
@@ -73,6 +82,9 @@ impl PqAddress {
         let mut spend_tag = [0u8; 16];
         diversifier.copy_from_slice(&raw[..16]);
         spend_tag.copy_from_slice(&raw[16..]);
+        if spend_tag == [0u8; 16] {
+            return None;
+        }
         Some(Self {
             diversifier,
             spend_tag,
@@ -127,9 +139,10 @@ impl PqSpendKey {
         WotsKeyPair::derive(&self.spend_auth_seed, Domain::new(entity_id, epoch))
     }
 
-    /// Tachyon-style epoch-scoped nullifier: `PRF(nk, epoch, note_cm)`.
-    pub fn derive_nullifier(&self, epoch: u64, note_cm: &NoteCommitment) -> Nullifier {
-        derive_epoch_nullifier(&self.nk, epoch, note_cm)
+    /// Canonical epoch-independent spend nullifier: `BLAKE3("penumbra2-canonical-nf", nk || note_cm)`.
+    /// Guarantees that spending a note in epoch `E` permanently prevents double-spending in any future epoch `E' > E`.
+    pub fn derive_nullifier(&self, _epoch: u64, note_cm: &NoteCommitment) -> Nullifier {
+        derive_canonical_nullifier(&self.nk, note_cm)
     }
 
     /// Proposal-scoped zero-knowledge governance vote nullifier:

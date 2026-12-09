@@ -1021,6 +1021,11 @@ impl R1csZeroCheckProof {
                 self.num_constraints
             )));
         }
+        if self.num_constraints > (1u32 << MAX_SUMCHECK_VARS) {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "constraint count exceeds MAX_SUMCHECK_VARS".into(),
+            ));
+        }
         let expected_padded = (self.num_constraints as usize).max(2).next_power_of_two();
         let expected_vars = expected_padded.trailing_zeros() as usize;
         if self.num_vars as usize != expected_vars

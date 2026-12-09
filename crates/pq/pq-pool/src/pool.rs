@@ -3,16 +3,23 @@
 //! - Enforces `PoolMigrate` turnstile caps against frozen `penumbra-1`
 //! - Records `pZEC`/`pBTC` validator FROST custody withdrawal orders bound to finalized blocks
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::keys::{blake3_hash, AssetId, Hash32, Nullifier};
 use crate::tree::{
     BatchSwapOutputAccumulator, BatchSwapOutputData, PqStateTree, TachyonNullifierAccumulator,
     MAX_TREE_LEAVES,
 };
-use crate::tx::{verify_tx_independent, ExternalValueFlow, PqPoolError, PqTransaction, TxVerifyMetrics};
+use crate::tx::{
+    verify_tx_independent_with_min_profile, ExternalValueFlow, PqPoolError, PqTransaction,
+    SecurityProfile, TxVerifyMetrics,
+};
+
+/// Maximum historical anchor roots retained in memory to prevent unbounded anchor growth.
+pub const MAX_VALID_ANCHORS: usize = 256;
 
 /// Finalized withdrawal instruction queued for the validator set's `pd custody-signer` FROST session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,9 +61,23 @@ pub struct PendingIbcV1Packet {
     pub amount: u64,
     pub destination_address: String,
     pub return_address: String,
+    #[serde(default)]
+    pub timeout_revision_number: u64,
     pub timeout_height: u64,
     pub timeout_timestamp: u64,
+    #[serde(default)]
+    pub memo: String,
     pub tx_effect_hash: Hash32,
+}
+
+#[derive(Serialize)]
+struct Ics20PacketJson<'a> {
+    denom: &'a str,
+    amount: String,
+    sender: &'a str,
+    receiver: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    memo: &'a str,
 }
 
 impl PendingIbcV1Packet {
@@ -66,28 +87,31 @@ impl PendingIbcV1Packet {
             .into_bytes()
     }
 
-    /// Standard ICS-20 JSON packet payload expected by `ibc-go` / Cosmos chains.
+    /// Standard ICS-20 JSON packet payload matching `ibc-go` exact field ordering & `omitempty` memo.
     pub fn ics20_json_bytes(&self) -> Vec<u8> {
-        serde_json::json!({
-            "denom": self.denom,
-            "amount": self.amount.to_string(),
-            "sender": self.return_address,
-            "receiver": self.destination_address,
-            "memo": "",
+        serde_json::to_vec(&Ics20PacketJson {
+            denom: &self.denom,
+            amount: self.amount.to_string(),
+            sender: &self.return_address,
+            receiver: &self.destination_address,
+            memo: &self.memo,
         })
-        .to_string()
-        .into_bytes()
+        .unwrap_or_default()
     }
 
-    /// Standard ICS-20 SHA-256 packet commitment matching IBC core (`SHA256(timeout_ts || timeout_rev || timeout_h || SHA256(data))`).
+    /// Standard ICS-04 / `ibc-go` SHA-256 packet commitment:
+    /// `SHA256(timeout_ts_be || timeout_rev_be || timeout_height_be || SHA256(ics20_json_bytes))`
     pub fn ics20_commitment_hash(&self) -> Hash32 {
-        let data_hash = blake3_hash(b"ics20-v1-data", &self.ics20_json_bytes());
-        let mut buf = Vec::with_capacity(56);
-        buf.extend_from_slice(&self.timeout_timestamp.to_be_bytes());
-        buf.extend_from_slice(&0u64.to_be_bytes());
-        buf.extend_from_slice(&self.timeout_height.to_be_bytes());
-        buf.extend_from_slice(&data_hash);
-        blake3_hash(b"ics20-v1-packet-commit", &buf)
+        let data_hash = Sha256::digest(self.ics20_json_bytes());
+        let mut h = Sha256::new();
+        h.update(self.timeout_timestamp.to_be_bytes());
+        h.update(self.timeout_revision_number.to_be_bytes());
+        h.update(self.timeout_height.to_be_bytes());
+        h.update(data_hash);
+        let digest = h.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
     }
 }
 
@@ -167,6 +191,24 @@ pub struct PqShieldedPool {
     /// keeping `penumbra-2` PQ pool & IBC v1 transfers 100% live!
     #[serde(default)]
     pub legacy_v1_frozen: bool,
+    /// Automatic per-epoch turnstile velocity cap in basis points of `turnstile_caps[asset]`
+    /// (0 = disabled; e.g. 1000 = 10% per epoch auto-pauses turnstile against silent Groth16 drain!).
+    #[serde(default)]
+    pub turnstile_window_bps: u32,
+    #[serde(default)]
+    pub turnstile_window_migrated: BTreeMap<AssetId, u64>,
+    #[serde(default)]
+    pub turnstile_breaker_tripped: bool,
+    /// Permanent canonical nullifier set (NOT pruned on Tachyon epoch rollover!) preventing
+    /// cross-epoch double-spends until full recursive cross-epoch non-membership proofs are active.
+    #[serde(default)]
+    pub spent_canonical_nullifiers: HashSet<Nullifier>,
+    /// FIFO sliding window of valid anchor roots (bounded to `MAX_VALID_ANCHORS`).
+    #[serde(default)]
+    pub anchor_history: VecDeque<Hash32>,
+    /// Minimum required Ligerito soundness profile (`Classical100` on devnet, `Qrom128` on mainnet).
+    #[serde(default)]
+    pub min_security_profile: SecurityProfile,
 }
 
 impl Default for PqShieldedPool {
@@ -178,8 +220,11 @@ impl Default for PqShieldedPool {
 impl PqShieldedPool {
     pub fn new() -> Self {
         let state_tree = PqStateTree::new();
+        let root = state_tree.root();
         let mut valid_anchors = HashSet::new();
-        valid_anchors.insert(state_tree.root());
+        valid_anchors.insert(root);
+        let mut anchor_history = VecDeque::with_capacity(MAX_VALID_ANCHORS);
+        anchor_history.push_back(root);
         Self {
             state_tree,
             nullifiers: TachyonNullifierAccumulator::new(),
@@ -206,11 +251,43 @@ impl PqShieldedPool {
             pending_ibcv1_packets: Vec::new(),
             next_ibcv1_sequence: BTreeMap::new(),
             legacy_v1_frozen: false,
+            turnstile_window_bps: 0,
+            turnstile_window_migrated: BTreeMap::new(),
+            turnstile_breaker_tripped: false,
+            spent_canonical_nullifiers: HashSet::new(),
+            anchor_history,
+            min_security_profile: SecurityProfile::Classical100,
+        }
+    }
+
+    pub fn set_min_security_profile(&mut self, profile: SecurityProfile) {
+        self.min_security_profile = profile;
+    }
+
+    fn record_anchor(&mut self, root: Hash32) {
+        if self.valid_anchors.insert(root) {
+            self.anchor_history.push_back(root);
+            while self.anchor_history.len() > MAX_VALID_ANCHORS {
+                if let Some(oldest) = self.anchor_history.pop_front() {
+                    self.valid_anchors.remove(&oldest);
+                }
+            }
         }
     }
 
     pub fn set_turnstile_cap(&mut self, asset_id: AssetId, max_supply: u64) {
         self.turnstile_caps.insert(asset_id, max_supply);
+    }
+
+    /// Configure the per-epoch velocity circuit breaker in bps of `turnstile_caps[asset]` (e.g. 1000 = 10%).
+    pub fn set_turnstile_window_bps(&mut self, bps: u32) {
+        self.turnstile_window_bps = bps.min(10_000);
+    }
+
+    /// Governance recovery hook after verifying an anomalous turnstile velocity spike.
+    pub fn reset_turnstile_breaker(&mut self) {
+        self.turnstile_breaker_tripped = false;
+        self.turnstile_window_migrated.clear();
     }
 
     /// Rapid-governance kill switch for the legacy `penumbra-1` Groth16 pool.
@@ -221,8 +298,71 @@ impl PqShieldedPool {
     /// Deserialize `PqShieldedPool` from postcard bytes, falling back seamlessly to older
     /// snapshot layouts so live testnet notes are never lost across upgrades.
     pub fn from_postcard_compat(bytes: &[u8]) -> Option<Self> {
-        if let Ok(v3) = postcard::from_bytes::<Self>(bytes) {
-            return Some(v3);
+        if let Ok(v4) = postcard::from_bytes::<Self>(bytes) {
+            return Some(v4);
+        }
+        #[derive(Deserialize)]
+        struct PqShieldedPoolV3 {
+            state_tree: PqStateTree,
+            nullifiers: TachyonNullifierAccumulator,
+            swap_outputs: BatchSwapOutputAccumulator,
+            valid_anchors: HashSet<Hash32>,
+            turnstile_caps: BTreeMap<AssetId, u64>,
+            turnstile_migrated: BTreeMap<AssetId, u64>,
+            penumbra1_spent_nfs: HashSet<Hash32>,
+            frost_received_deposits: HashSet<(String, Hash32)>,
+            pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
+            ibcv2_received_packets: HashSet<(u64, u64)>,
+            pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
+            next_ibcv2_sequence: u64,
+            claimed_swaps: HashSet<Hash32>,
+            closed_positions: HashSet<Hash32>,
+            withdrawn_positions: HashSet<Hash32>,
+            used_vote_nullifiers: HashSet<Hash32>,
+            gov_tallies: BTreeMap<u64, GovTally>,
+            delegated_by_validator: BTreeMap<Hash32, u128>,
+            active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
+            withdrawn_auctions: HashSet<Hash32>,
+            ibcv1_received_packets: HashSet<(String, u64)>,
+            ibcv1_refunded_packets: HashSet<(String, u64)>,
+            pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
+            next_ibcv1_sequence: BTreeMap<String, u64>,
+            legacy_v1_frozen: bool,
+        }
+        if let Ok(v3) = postcard::from_bytes::<PqShieldedPoolV3>(bytes) {
+            return Some(Self {
+                state_tree: v3.state_tree,
+                nullifiers: v3.nullifiers,
+                swap_outputs: v3.swap_outputs,
+                valid_anchors: v3.valid_anchors,
+                turnstile_caps: v3.turnstile_caps,
+                turnstile_migrated: v3.turnstile_migrated,
+                penumbra1_spent_nfs: v3.penumbra1_spent_nfs,
+                frost_received_deposits: v3.frost_received_deposits,
+                pending_frost_withdrawals: v3.pending_frost_withdrawals,
+                ibcv2_received_packets: v3.ibcv2_received_packets,
+                pending_ibcv2_packets: v3.pending_ibcv2_packets,
+                next_ibcv2_sequence: v3.next_ibcv2_sequence,
+                claimed_swaps: v3.claimed_swaps,
+                closed_positions: v3.closed_positions,
+                withdrawn_positions: v3.withdrawn_positions,
+                used_vote_nullifiers: v3.used_vote_nullifiers,
+                gov_tallies: v3.gov_tallies,
+                delegated_by_validator: v3.delegated_by_validator,
+                active_auctions: v3.active_auctions,
+                withdrawn_auctions: v3.withdrawn_auctions,
+                ibcv1_received_packets: v3.ibcv1_received_packets,
+                ibcv1_refunded_packets: v3.ibcv1_refunded_packets,
+                pending_ibcv1_packets: v3.pending_ibcv1_packets,
+                next_ibcv1_sequence: v3.next_ibcv1_sequence,
+                legacy_v1_frozen: v3.legacy_v1_frozen,
+                turnstile_window_bps: 0,
+                turnstile_window_migrated: BTreeMap::new(),
+                turnstile_breaker_tripped: false,
+                spent_canonical_nullifiers: HashSet::new(),
+                anchor_history: VecDeque::new(),
+                min_security_profile: SecurityProfile::Classical100,
+            });
         }
         #[derive(Deserialize)]
         struct PqShieldedPoolV2 {
@@ -274,6 +414,12 @@ impl PqShieldedPool {
                 pending_ibcv1_packets: Vec::new(),
                 next_ibcv1_sequence: BTreeMap::new(),
                 legacy_v1_frozen: false,
+                turnstile_window_bps: 0,
+                turnstile_window_migrated: BTreeMap::new(),
+                turnstile_breaker_tripped: false,
+                spent_canonical_nullifiers: HashSet::new(),
+                anchor_history: VecDeque::new(),
+                min_security_profile: SecurityProfile::Classical100,
             });
         }
         #[derive(Deserialize)]
@@ -319,6 +465,12 @@ impl PqShieldedPool {
                 pending_ibcv1_packets: Vec::new(),
                 next_ibcv1_sequence: BTreeMap::new(),
                 legacy_v1_frozen: false,
+                turnstile_window_bps: 0,
+                turnstile_window_migrated: BTreeMap::new(),
+                turnstile_breaker_tripped: false,
+                spent_canonical_nullifiers: HashSet::new(),
+                anchor_history: VecDeque::new(),
+                min_security_profile: SecurityProfile::Classical100,
             })
     }
 
@@ -341,9 +493,12 @@ impl PqShieldedPool {
             return Err(PqPoolError::TreeFull);
         }
 
-        let metrics = verify_tx_independent(tx, &self.valid_anchors, |nf| {
-            self.nullifiers.contains_active(nf)
-        })?;
+        let metrics = verify_tx_independent_with_min_profile(
+            tx,
+            &self.valid_anchors,
+            self.min_security_profile,
+            |nf| self.nullifiers.contains_active(nf) || self.spent_canonical_nullifiers.contains(nf),
+        )?;
 
         // Atomic pre-commit validation across ALL flows (blocks cross-tx AND within-tx replay/cap bypass!)
         let mut seen_p1_nfs: HashSet<Hash32> = HashSet::new();
@@ -368,6 +523,9 @@ impl PqShieldedPool {
                     if self.legacy_v1_frozen {
                         return Err(PqPoolError::LegacyPoolFrozen);
                     }
+                    if self.turnstile_breaker_tripped {
+                        return Err(PqPoolError::TurnstileBreakerTripped);
+                    }
                     if self.penumbra1_spent_nfs.contains(penumbra1_nullifier)
                         || !seen_p1_nfs.insert(*penumbra1_nullifier)
                     {
@@ -375,10 +533,34 @@ impl PqShieldedPool {
                     }
                     let acc = batch_migrated.entry(*asset_id).or_default();
                     *acc = acc.saturating_add(*amount as u128);
-                    if let Some(&cap) = self.turnstile_caps.get(asset_id) {
+                    // Fail-closed whenever turnstile caps are configured: unlisted assets are rejected!
+                    let cap_opt = if self.turnstile_caps.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            *self
+                                .turnstile_caps
+                                .get(asset_id)
+                                .ok_or(PqPoolError::TurnstileCapExceeded)?,
+                        )
+                    };
+                    if let Some(cap) = cap_opt {
                         let cur = self.turnstile_migrated.get(asset_id).copied().unwrap_or(0) as u128;
                         if cur.saturating_add(*acc) > cap as u128 {
                             return Err(PqPoolError::TurnstileCapExceeded);
+                        }
+                        if self.turnstile_window_bps > 0 {
+                            let max_window =
+                                ((cap as u128).saturating_mul(self.turnstile_window_bps as u128) / 10_000).max(1);
+                            let win_cur = self
+                                .turnstile_window_migrated
+                                .get(asset_id)
+                                .copied()
+                                .unwrap_or(0) as u128;
+                            if win_cur.saturating_add(*acc) > max_window {
+                                // Atomic rejection: never mutate pool state on a rejected tx!
+                                return Err(PqPoolError::TurnstileBreakerTripped);
+                            }
                         }
                     }
                 }
@@ -479,10 +661,11 @@ impl PqShieldedPool {
             }
         }
 
-        // Commit nullifiers, notes, turnstile accounting, and FROST/IBC bridge records
+        // Commit nullifiers (both active epoch accumulator AND permanent canonical set), notes, etc.
         let effect_hash = tx.body.effect_hash();
         for &nf in &tx.body.nullifiers {
             self.nullifiers.insert(nf);
+            self.spent_canonical_nullifiers.insert(nf);
         }
         for &cm in &tx.body.output_commitments {
             let _ = self.state_tree.try_insert(cm);
@@ -497,6 +680,18 @@ impl PqShieldedPool {
                     self.penumbra1_spent_nfs.insert(*penumbra1_nullifier);
                     let entry = self.turnstile_migrated.entry(*asset_id).or_default();
                     *entry = entry.saturating_add(*amount);
+                    let win_entry = self.turnstile_window_migrated.entry(*asset_id).or_default();
+                    *win_entry = win_entry.saturating_add(*amount);
+                    // Trip circuit breaker only when ACCEPTED cumulative migrations hit the window threshold
+                    if self.turnstile_window_bps > 0 {
+                        if let Some(&cap) = self.turnstile_caps.get(asset_id) {
+                            let max_window =
+                                ((cap as u128).saturating_mul(self.turnstile_window_bps as u128) / 10_000).max(1);
+                            if (*win_entry as u128) >= max_window {
+                                self.turnstile_breaker_tripped = true;
+                            }
+                        }
+                    }
                 }
                 ExternalValueFlow::FrostBridgeMint {
                     chain_tag,
@@ -561,8 +756,10 @@ impl PqShieldedPool {
                     amount,
                     destination_address,
                     return_address,
+                    timeout_revision_number,
                     timeout_height,
                     timeout_timestamp,
+                    memo,
                 } => {
                     let seq_entry = self
                         .next_ibcv1_sequence
@@ -578,8 +775,10 @@ impl PqShieldedPool {
                         amount: *amount,
                         destination_address: destination_address.clone(),
                         return_address: return_address.clone(),
+                        timeout_revision_number: *timeout_revision_number,
                         timeout_height: *timeout_height,
                         timeout_timestamp: *timeout_timestamp,
+                        memo: memo.clone(),
                         tx_effect_hash: effect_hash,
                     });
                 }
@@ -672,8 +871,33 @@ impl PqShieldedPool {
                 _ => {}
             }
         }
-        self.valid_anchors.insert(self.state_tree.root());
+        self.record_anchor(self.state_tree.root());
         Ok(metrics)
+    }
+
+    /// Direct consensus-authorized mint of an inbound IBC v1 note drained from Cnidarium
+    /// (`pq_pool/ibc_v1_mints/recv/...` or `refund/...`), returning the inserted leaf position.
+    pub fn consensus_mint_ibc_note(
+        &mut self,
+        channel_id: &str,
+        packet_seq: u64,
+        note_commitment: Hash32,
+        is_refund: bool,
+    ) -> Result<u64, PqPoolError> {
+        let key = (channel_id.to_string(), packet_seq);
+        if is_refund {
+            if !self.ibcv1_refunded_packets.insert(key) {
+                return Err(PqPoolError::DuplicateIbcPacket);
+            }
+        } else if !self.ibcv1_received_packets.insert(key) {
+            return Err(PqPoolError::DuplicateIbcPacket);
+        }
+        let pos = self
+            .state_tree
+            .try_insert(note_commitment)
+            .ok_or(PqPoolError::TreeFull)?;
+        self.record_anchor(self.state_tree.root());
+        Ok(pos)
     }
 
     pub fn record_batch_swap_output(&mut self, bsod: &BatchSwapOutputData) -> u64 {
@@ -682,6 +906,7 @@ impl PqShieldedPool {
 
     /// Tachyon epoch transition: seal and prune active nullifiers into a 32-byte accumulator root.
     pub fn advance_epoch(&mut self) -> (u64, Hash32, u64, Vec<Nullifier>) {
+        self.turnstile_window_migrated.clear();
         self.nullifiers.seal_and_prune_epoch()
     }
 

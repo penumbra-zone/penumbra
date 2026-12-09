@@ -48,11 +48,18 @@ impl PqWalletFile {
         }
         let txt = serde_json::to_string_pretty(self).map_err(|e| format!("encode wallet: {e}"))?;
         let tmp_path = path.with_extension("tmp");
-        std::fs::write(&tmp_path, txt).map_err(|e| format!("write wallet tmp: {e}"))?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path).map_err(|e| format!("create wallet tmp: {e}"))?;
+            f.write_all(txt.as_bytes()).map_err(|e| format!("write wallet tmp: {e}"))?;
+            let _ = f.sync_all();
         }
         std::fs::rename(&tmp_path, path).map_err(|e| format!("commit wallet file: {e}"))
     }
@@ -106,7 +113,7 @@ impl PqWalletFile {
         let mut indices = Vec::new();
         let mut total = 0u64;
         for (i, tn) in self.notes.iter().enumerate() {
-            if !tn.spent && (tn.denom == denom || tn.note.asset_id == target_asset) {
+            if !tn.spent && tn.note.asset_id == target_asset {
                 plans.push(SpendPlan {
                     note: tn.note.clone(),
                     position: tn.position,

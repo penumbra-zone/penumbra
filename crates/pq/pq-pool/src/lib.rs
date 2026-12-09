@@ -31,9 +31,10 @@ pub use tree::{
     SortedEpochNonMembershipProof, TachyonNullifierAccumulator, MAX_TREE_LEAVES, TREE_DEPTH,
 };
 pub use tx::{
-    verify_tx_independent, ExternalValueFlow, GovVoteWitness, PqPoolError, PqSwapBody,
-    PqTransaction, PqTransactionBody, PqTransactionPlan, PqTxProver, SecurityProfile, SpendPlan,
-    TxProveMetrics, TxVerifyMetrics, MAX_LIGERITO_PROOF_BYTES,
+    verify_tx_independent, verify_tx_independent_with_min_profile, ExternalValueFlow,
+    GovVoteWitness, PqPoolError, PqSwapBody, PqTransaction, PqTransactionBody, PqTransactionPlan,
+    PqTxProver, SecurityProfile, SpendPlan, TxProveMetrics, TxVerifyMetrics,
+    MAX_LIGERITO_PROOF_BYTES, MAX_TX_EXTERNAL_FLOWS, MAX_TX_OUTPUTS, MAX_TX_SPENDS, MAX_TX_SWAPS,
 };
 pub use wallet::{hex_decode_32, PqWalletFile, TrackedNote};
 
@@ -805,8 +806,10 @@ mod tests {
                         amount: 2_000_000,
                         destination_address: "osmo1receiverxyz".into(),
                         return_address: alice.address(0).to_penumbra2_string(),
+                        timeout_revision_number: 1,
                         timeout_height: 99_999,
                         timeout_timestamp: 1_900_000_000_000_000_000,
+                        memo: String::new(),
                     }],
                 },
                 &pool.state_tree,
@@ -844,5 +847,124 @@ mod tests {
             pool.apply_tx(&refund_tx),
             Err(PqPoolError::DuplicateIbcPacket)
         ));
+
+        // 5. Turnstile velocity circuit breaker auto-pauses when >10% of cap tries to migrate in 1 epoch
+        pool.set_legacy_v1_frozen(false);
+        pool.set_turnstile_cap(um, 10_000);
+        pool.set_turnstile_window_bps(1_000); // 10% = 1,000 max per epoch
+        let (spike_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(um, 1_500, alice.address(0), [5u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: um,
+                        amount: 1_500,
+                        penumbra1_nullifier: [0x22u8; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        assert!(matches!(
+            pool.apply_tx(&spike_tx),
+            Err(PqPoolError::TurnstileBreakerTripped)
+        ));
+        // Atomic rejection: a rejected tx must NOT trip the breaker!
+        assert!(!pool.turnstile_breaker_tripped);
+        // Accepting cumulative migrations hitting the 10% window (1,000) DOES trip the breaker!
+        let (ok_window_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(um, 1_000, alice.address(0), [6u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: um,
+                        amount: 1_000,
+                        penumbra1_nullifier: [0x33u8; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        pool.apply_tx(&ok_window_tx).unwrap();
+        assert!(pool.turnstile_breaker_tripped);
+        let (small_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(um, 100, alice.address(0), [7u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: um,
+                        amount: 100,
+                        penumbra1_nullifier: [0x44u8; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        assert!(matches!(
+            pool.apply_tx(&small_tx),
+            Err(PqPoolError::TurnstileBreakerTripped)
+        ));
+        pool.reset_turnstile_breaker();
+        pool.apply_tx(&small_tx).unwrap();
+
+        // 6. Cross-epoch double-spend regression (P0-3): spending a note in epoch 0 then advancing
+        // to epoch 1 MUST reject re-spending that exact same note in epoch 1!
+        let spent_note = PqNote::new(usdc, 5_000_000, alice.address(0), [2u8; 32]);
+        pool.advance_epoch();
+        let (cross_epoch_double_spend, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 1,
+                    spends: vec![SpendPlan {
+                        note: spent_note,
+                        position: 0,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 5_000_000, alice.address(0), [8u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        assert!(matches!(
+            pool.apply_tx(&cross_epoch_double_spend),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+
+        // 7. IBC denom/asset_id confusion exploit regression (P0-2): burning junk asset while
+        // declaring USDC denom MUST be rejected!
+        let junk = asset_id_from_denom("junk_token");
+        let bad_ibc_res = prover.prove_tx(
+            &PqTransactionPlan {
+                epoch: 1,
+                spends: vec![],
+                outputs: vec![PqNote::new(junk, 100, alice.address(0), [9u8; 32])],
+                swaps: vec![],
+                external_flows: vec![ExternalValueFlow::IbcV1Mint {
+                    channel_id: "channel-2".into(),
+                    packet_seq: 999,
+                    denom: "transfer/channel-2/uusdc".into(),
+                    asset_id: junk,
+                    amount: 100,
+                    sender: "attacker".into(),
+                }],
+            },
+            &pool.state_tree,
+            &alice,
+        );
+        assert!(matches!(bad_ibc_res, Err(PqPoolError::InvalidIbcFlow)));
     }
 }

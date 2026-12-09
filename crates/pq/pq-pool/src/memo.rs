@@ -94,9 +94,14 @@ pub struct PqEncryptedMemo {
     pub tag: Hash32,
 }
 
+fn derive_subkey(key: &[u8; 32], domain: &[u8]) -> [u8; 32] {
+    blake3_hash(domain, key)
+}
+
 fn xor_keystream(key: &[u8; 32], nonce: &[u8; 24], data: &mut [u8]) {
+    let k_enc = derive_subkey(key, b"penumbra2-pq-memo-kenc-v1");
     let mut block_input = [0u8; 64];
-    block_input[..32].copy_from_slice(key);
+    block_input[..32].copy_from_slice(&k_enc);
     block_input[32..56].copy_from_slice(nonce);
     for (idx, chunk) in data.chunks_mut(32).enumerate() {
         block_input[56..64].copy_from_slice(&(idx as u64).to_le_bytes());
@@ -114,8 +119,9 @@ fn compute_mac(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Hash32 {
+    let k_mac = derive_subkey(key, b"penumbra2-pq-memo-kmac-v1");
     let mut buf = Vec::with_capacity(64 + aad.len() + ciphertext.len());
-    buf.extend_from_slice(key);
+    buf.extend_from_slice(&k_mac);
     buf.extend_from_slice(nonce);
     buf.extend_from_slice(&(tier.bucket_bytes() as u32).to_le_bytes());
     buf.extend_from_slice(&(aad.len() as u32).to_le_bytes());
@@ -124,13 +130,13 @@ fn compute_mac(
     blake3_hash(b"penumbra2-pq-memo-mac-v1", &buf)
 }
 
-#[inline]
+#[inline(never)]
 fn ct_eq_32(a: &Hash32, b: &Hash32) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff |= core::hint::black_box(a[i] ^ b[i]);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 impl PqEncryptedMemo {

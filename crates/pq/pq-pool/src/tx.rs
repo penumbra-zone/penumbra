@@ -56,6 +56,11 @@ const TX16_PUBLIC_ROWS: usize = 8;
 
 /// Hard upper bound on serialized Ligerito HVZK proof bytes to prevent deserialization DoS.
 pub const MAX_LIGERITO_PROOF_BYTES: usize = 2 * 1024 * 1024;
+/// Hard cardinality bounds on transaction vectors to prevent deserialization / memory DoS.
+pub const MAX_TX_SPENDS: usize = 64;
+pub const MAX_TX_OUTPUTS: usize = 64;
+pub const MAX_TX_SWAPS: usize = 32;
+pub const MAX_TX_EXTERNAL_FLOWS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum PqPoolError {
@@ -79,6 +84,8 @@ pub enum PqPoolError {
     LigeritoError(String),
     #[error("PoolMigrate turnstile cap exceeded")]
     TurnstileCapExceeded,
+    #[error("PoolMigrate turnstile velocity circuit breaker tripped — awaiting governance review")]
+    TurnstileBreakerTripped,
     #[error("legacy penumbra-1 pool is frozen by governance (use PQ seed-recovery)")]
     LegacyPoolFrozen,
     #[error("IBC v1 packet already processed or refunded")]
@@ -99,6 +106,12 @@ pub enum PqPoolError {
     ProofTooLarge { got: usize, max: usize },
     #[error("binary-field R1CS constraint system unsatisfied: {0}")]
     ConstraintUnsatisfied(String),
+    #[error("IBC v1 denom does not match asset_id or missing timeout")]
+    InvalidIbcFlow,
+    #[error("transaction security profile below consensus minimum")]
+    SecurityProfileTooLow,
+    #[error("transaction exceeds cardinality limit")]
+    TxCardinalityExceeded,
 }
 
 /// Public swap input matching live `penumbra-1` `Swap::Body` (`delta_1_i`, `delta_2_i`).
@@ -172,8 +185,12 @@ pub enum ExternalValueFlow {
         amount: u64,
         destination_address: String,
         return_address: String,
+        #[serde(default)]
+        timeout_revision_number: u64,
         timeout_height: u64,
         timeout_timestamp: u64,
+        #[serde(default)]
+        memo: String,
     },
     /// ICS-20 IBC v1 timeout refund re-minting an unacknowledged outbound withdrawal back into
     /// the sender's `penumbra-2` PQ shielded wallet.
@@ -307,7 +324,7 @@ pub struct PqTransactionPlan {
 }
 
 /// Soundness security profile for `penumbra-2` Ligerito HVZK proofs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SecurityProfile {
     /// 100-bit classical BCS soundness (`num_queries = 148`, rate `1/4`, ~97 KB proof).
     Classical100,
@@ -435,10 +452,26 @@ fn compute_and_check_balance(
     let mut visible: BTreeMap<AssetId, i128> = BTreeMap::new();
     for flow in external_flows {
         match flow {
+            ExternalValueFlow::IbcV1Mint {
+                denom,
+                asset_id,
+                amount,
+                ..
+            } => {
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                if crate::keys::asset_id_from_denom(denom) != *asset_id {
+                    return Err(PqPoolError::InvalidIbcFlow);
+                }
+                let entry = visible.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_add(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
             ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
             | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
             | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV1Mint { asset_id, amount, .. }
             | ExternalValueFlow::IbcV1TimeoutRefund { asset_id, amount, .. } => {
                 if *amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
@@ -448,9 +481,33 @@ fn compute_and_check_balance(
                     .checked_add(*amount as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
+            ExternalValueFlow::IbcV1Withdrawal {
+                channel_id,
+                denom,
+                asset_id,
+                amount,
+                destination_address,
+                timeout_height,
+                timeout_timestamp,
+                ..
+            } => {
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                if channel_id.trim().is_empty()
+                    || destination_address.trim().is_empty()
+                    || (*timeout_height == 0 && *timeout_timestamp == 0)
+                    || crate::keys::asset_id_from_denom(denom) != *asset_id
+                {
+                    return Err(PqPoolError::InvalidIbcFlow);
+                }
+                let entry = visible.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
             ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV1Withdrawal { asset_id, amount, .. } => {
+            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. } => {
                 if *amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -1013,7 +1070,8 @@ impl PqTxProver {
     }
 
     /// Generate a zero-witness simulated HVZK proof for any public `(PqTransactionBody, R1csZeroCheckProof)`
-    /// (verifies zero-knowledge indistinguishability of the Ligerito PCS layer).
+    /// (test-only helper verifying zero-knowledge indistinguishability of the Ligerito PCS layer).
+    #[cfg(test)]
     pub fn simulate_tx_hvzk(
         &self,
         body: &PqTransactionBody,
@@ -1056,7 +1114,34 @@ pub fn verify_tx_independent(
     valid_anchors: &HashSet<Hash32>,
     is_nullifier_spent: impl Fn(&Nullifier) -> bool,
 ) -> Result<TxVerifyMetrics, PqPoolError> {
+    verify_tx_independent_with_min_profile(
+        tx,
+        valid_anchors,
+        SecurityProfile::Classical100,
+        is_nullifier_spent,
+    )
+}
+
+/// Standalone zero-trust verifier enforcing a minimum consensus `SecurityProfile` (e.g. `Qrom128` on mainnet).
+pub fn verify_tx_independent_with_min_profile(
+    tx: &PqTransaction,
+    valid_anchors: &HashSet<Hash32>,
+    min_profile: SecurityProfile,
+    is_nullifier_spent: impl Fn(&Nullifier) -> bool,
+) -> Result<TxVerifyMetrics, PqPoolError> {
     let t0 = PerfTimer::start();
+
+    if tx.body.profile < min_profile {
+        return Err(PqPoolError::SecurityProfileTooLow);
+    }
+
+    if tx.body.nullifiers.len() > MAX_TX_SPENDS
+        || tx.body.output_commitments.len() > MAX_TX_OUTPUTS
+        || tx.body.swaps.len() > MAX_TX_SWAPS
+        || tx.body.external_flows.len() > MAX_TX_EXTERNAL_FLOWS
+    {
+        return Err(PqPoolError::TxCardinalityExceeded);
+    }
 
     if tx.ligerito_hvzk_proof.len() > MAX_LIGERITO_PROOF_BYTES {
         return Err(PqPoolError::ProofTooLarge {
@@ -1095,10 +1180,26 @@ pub fn verify_tx_independent(
     let mut expected_vis: BTreeMap<AssetId, i128> = BTreeMap::new();
     for flow in &tx.body.external_flows {
         match flow {
+            ExternalValueFlow::IbcV1Mint {
+                denom,
+                asset_id,
+                amount,
+                ..
+            } => {
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                if crate::keys::asset_id_from_denom(denom) != *asset_id {
+                    return Err(PqPoolError::InvalidIbcFlow);
+                }
+                let entry = expected_vis.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_add(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
             ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
             | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
             | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV1Mint { asset_id, amount, .. }
             | ExternalValueFlow::IbcV1TimeoutRefund { asset_id, amount, .. } => {
                 if *amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
@@ -1108,9 +1209,33 @@ pub fn verify_tx_independent(
                     .checked_add(*amount as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
+            ExternalValueFlow::IbcV1Withdrawal {
+                channel_id,
+                denom,
+                asset_id,
+                amount,
+                destination_address,
+                timeout_height,
+                timeout_timestamp,
+                ..
+            } => {
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                if channel_id.trim().is_empty()
+                    || destination_address.trim().is_empty()
+                    || (*timeout_height == 0 && *timeout_timestamp == 0)
+                    || crate::keys::asset_id_from_denom(denom) != *asset_id
+                {
+                    return Err(PqPoolError::InvalidIbcFlow);
+                }
+                let entry = expected_vis.entry(*asset_id).or_default();
+                *entry = entry
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
             ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
-            | ExternalValueFlow::IbcV1Withdrawal { asset_id, amount, .. } => {
+            | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. } => {
                 if *amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
