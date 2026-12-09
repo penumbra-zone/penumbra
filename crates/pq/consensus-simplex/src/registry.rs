@@ -20,8 +20,8 @@ pub const MAX_ICON_BYTES: usize = 16 * 1024;
 
 /// Core tickers permanently reserved for `Canonical` / governance-registered assets.
 pub const RESERVED_TICKERS: &[&str] = &[
-    "UM", "PENUMBRA", "USDC", "USDT", "ZEC", "PZEC", "OPZEC", "BPZEC", "BTC", "PBTC", "ETH",
-    "PETH", "WBTC", "BNB",
+    "UM", "PENUMBRA", "USDC", "USDT", "BUSD", "ZEC", "PZEC", "OPZEC", "BPZEC", "BTC", "PBTC",
+    "ETH", "PETH", "WBTC", "BNB",
 ];
 
 #[derive(Debug, Error, PartialEq, Eq)]

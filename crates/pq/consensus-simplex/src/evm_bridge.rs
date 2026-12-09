@@ -95,7 +95,7 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             slug: "bsc-testnet".to_string(),
             name: "BNB Smart Chain Testnet".to_string(),
             native_symbol: "BNB".to_string(),
-            supported_assets: vec!["BNB".into(), "USDT".into(), "USDC".into()],
+            supported_assets: vec!["BNB".into(), "bUSD".into(), "USDT".into(), "USDC".into()],
             vault_contract: "0x0097000000000000000000000000000000000002".to_string(),
             default_rpc_url: "https://bsc-testnet-rpc.publicnode.com".to_string(),
             explorer_tx_prefix: "https://testnet.bscscan.com/tx/".to_string(),
