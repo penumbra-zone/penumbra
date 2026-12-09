@@ -363,6 +363,22 @@ impl PqR1csBuilder {
                     assets.insert(*asset_id);
                     inflows.entry(*asset_id).or_default().push(*amount);
                 }
+                ExternalValueFlow::DexPositionOpen {
+                    asset_1,
+                    asset_2,
+                    r1,
+                    r2,
+                    ..
+                } => {
+                    if *r1 > 0 {
+                        assets.insert(*asset_1);
+                        outflows.entry(*asset_1).or_default().push(*r1);
+                    }
+                    if *r2 > 0 {
+                        assets.insert(*asset_2);
+                        outflows.entry(*asset_2).or_default().push(*r2);
+                    }
+                }
                 ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
                 | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
                 | ExternalValueFlow::Fee { asset_id, amount } => {

@@ -147,6 +147,18 @@ pub enum ExternalValueFlow {
         amount: u64,
         recipient_evm_addr: [u8; 20],
     },
+    /// Open a real Penumbra DEX liquidity position funded directly from `penumbra-2` PQ notes.
+    /// Market makers can pack N positions (e.g. 10-30 quote levels) into ONE ~20ms Ligerito proof!
+    DexPositionOpen {
+        asset_1: AssetId,
+        asset_2: AssetId,
+        r1: u64,
+        r2: u64,
+        p: u64,
+        q: u64,
+        fee_bps: u32,
+        nonce: [u8; 32],
+    },
     /// Explicit transaction fee paid in public visible balance.
     Fee { asset_id: AssetId, amount: u64 },
 }
@@ -317,6 +329,32 @@ fn compute_and_check_balance(
                 *entry = entry
                     .checked_sub(*amount as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DexPositionOpen {
+                asset_1,
+                asset_2,
+                r1,
+                r2,
+                p,
+                q,
+                fee_bps,
+                ..
+            } => {
+                if asset_1 == asset_2 || (*r1 == 0 && *r2 == 0) || *p == 0 || *q == 0 || *fee_bps > 5000 {
+                    return Err(PqPoolError::InvalidSwap);
+                }
+                if *r1 > 0 {
+                    let entry = visible.entry(*asset_1).or_default();
+                    *entry = entry
+                        .checked_sub(*r1 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+                if *r2 > 0 {
+                    let entry = visible.entry(*asset_2).or_default();
+                    *entry = entry
+                        .checked_sub(*r2 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
             }
             ExternalValueFlow::Fee { asset_id, amount } => {
                 let entry = visible.entry(*asset_id).or_default();
@@ -718,6 +756,32 @@ pub fn verify_tx_independent(
                 *entry = entry
                     .checked_sub(*amount as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DexPositionOpen {
+                asset_1,
+                asset_2,
+                r1,
+                r2,
+                p,
+                q,
+                fee_bps,
+                ..
+            } => {
+                if asset_1 == asset_2 || (*r1 == 0 && *r2 == 0) || *p == 0 || *q == 0 || *fee_bps > 5000 {
+                    return Err(PqPoolError::InvalidSwap);
+                }
+                if *r1 > 0 {
+                    let entry = expected_vis.entry(*asset_1).or_default();
+                    *entry = entry
+                        .checked_sub(*r1 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+                if *r2 > 0 {
+                    let entry = expected_vis.entry(*asset_2).or_default();
+                    *entry = entry
+                        .checked_sub(*r2 as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
             }
             ExternalValueFlow::Fee { asset_id, amount } => {
                 let entry = expected_vis.entry(*asset_id).or_default();

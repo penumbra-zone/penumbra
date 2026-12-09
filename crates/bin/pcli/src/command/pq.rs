@@ -47,11 +47,11 @@ pub enum PqSubcmd {
         #[clap(long)]
         amount: u64,
     },
-    /// Credit a finalized `pZEC` (Orchard) or `pBTC` (Taproot) FROST bridge deposit into `penumbra-2`.
+    /// Credit a finalized `opZEC` (Orchard) or `pBTC` (Taproot) FROST bridge deposit into `penumbra-2`.
     FrostMint {
         #[clap(long, default_value = "zcash-orchard")]
         chain: String,
-        #[clap(long, default_value = "pZEC")]
+        #[clap(long, default_value = "opZEC")]
         asset: String,
         #[clap(long)]
         amount: u64,
@@ -71,18 +71,42 @@ pub enum PqSubcmd {
     Swap {
         #[clap(long, default_value = "upenumbra")]
         from: String,
-        #[clap(long, default_value = "pZEC")]
+        #[clap(long, default_value = "opZEC")]
         to_asset: String,
         #[clap(long)]
         amount: u64,
         #[clap(long, default_value_t = 10)]
         fee: u64,
     },
-    /// Burn `pZEC` or `pBTC` in `penumbra-2` to queue a validator 5-of-7 FROST withdrawal.
+    /// Open a multi-level DEX market-making LP quote ladder in ONE ~20ms Ligerito HVZK proof!
+    LpLadder {
+        #[clap(long, default_value = "upenumbra")]
+        base: String,
+        #[clap(long, default_value = "USDC")]
+        quote: String,
+        /// Total base asset amount split evenly across all `levels` LP positions.
+        #[clap(long)]
+        amount: u64,
+        /// Number of price levels to open in ONE Ligerito proof (e.g. 10 or 30).
+        #[clap(long, default_value_t = 10)]
+        levels: u32,
+        /// Starting price numerator `p` per `10_000` `q` (e.g. 5200 = 0.52 quote/base).
+        #[clap(long, default_value_t = 5200)]
+        start_price_bps: u64,
+        /// Step between levels in bps (e.g. 100 = +0.01 quote/base per rung).
+        #[clap(long, default_value_t = 100)]
+        step_bps: u64,
+        /// LP swap fee in bps (default 30 = 0.30%).
+        #[clap(long, default_value_t = 30)]
+        fee_bps: u32,
+        #[clap(long, default_value_t = 10)]
+        fee: u64,
+    },
+    /// Burn `opZEC` or `pBTC` in `penumbra-2` to queue a validator 67-of-100 FROST withdrawal.
     Withdraw {
         #[clap(long, default_value = "zcash-orchard")]
         chain: String,
-        #[clap(long, default_value = "pZEC")]
+        #[clap(long, default_value = "opZEC")]
         asset: String,
         #[clap(long)]
         amount: u64,
@@ -360,7 +384,12 @@ impl PqCmd {
                 }
 
                 let aid = asset_id_from_denom(asset);
-                let mut outputs = vec![PqNote::new(aid, *amount, dest, random_32())];
+                let out_note = PqNote::new(aid, *amount, dest, random_32());
+                let is_self_send = wf
+                    .default_address()
+                    .map(|mine| mine.spend_tag == dest.spend_tag)
+                    .unwrap_or(false);
+                let mut outputs = vec![out_note.clone()];
                 let change = total_in - needed;
                 let change_note = if change > 0 {
                     let cn = PqNote::new(
@@ -393,6 +422,9 @@ impl PqCmd {
                     .map_err(|e| anyhow!("{e}"))?;
                 let res = submit_tx(&client, &self.rpc, &tx).await?;
                 wf.mark_spent(&spent_idxs);
+                if is_self_send {
+                    wf.record_note(asset, out_note, res.first_output_pos);
+                }
                 if let Some(cn) = change_note {
                     wf.record_note(asset, cn, res.first_output_pos + 1);
                 }
@@ -471,6 +503,101 @@ impl PqCmd {
                 println!(
                     "[pcli pq swap] OK height={} epoch={} swapped={amount} {from} -> {to_asset} prove={:.1}ms block={:.1}ms",
                     res.height, res.epoch, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::LpLadder {
+                base,
+                quote,
+                amount,
+                levels,
+                start_price_bps,
+                step_bps,
+                fee_bps,
+                fee,
+            } => {
+                if *levels == 0 || *levels > 64 {
+                    bail!("levels must be 1..=64");
+                }
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let needed = amount.saturating_add(*fee);
+                let (spends, spent_idxs, total_in) =
+                    wf.select_notes(base, needed).map_err(|e| anyhow!("{e}"))?;
+
+                let mut anchor = [0u8; 32];
+                let mut epoch = 0u64;
+                let mut witnesses = Vec::with_capacity(spends.len());
+                for sp in &spends {
+                    let (a, ep, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                    anchor = a;
+                    epoch = ep;
+                    witnesses.push(path);
+                }
+
+                let a1 = asset_id_from_denom(base);
+                let a2 = asset_id_from_denom(quote);
+                let per_level = amount / (*levels as u64);
+                let remainder = amount % (*levels as u64);
+                if per_level == 0 {
+                    bail!("amount must be >= levels");
+                }
+
+                let mut external_flows = Vec::with_capacity(*levels as usize + 1);
+                for lvl in 0..*levels {
+                    let r1 = if lvl == 0 { per_level + remainder } else { per_level };
+                    let p = start_price_bps.saturating_add((lvl as u64).saturating_mul(*step_bps));
+                    external_flows.push(ExternalValueFlow::DexPositionOpen {
+                        asset_1: a1,
+                        asset_2: a2,
+                        r1,
+                        r2: 0,
+                        p,
+                        q: 10_000,
+                        fee_bps: *fee_bps,
+                        nonce: random_32(),
+                    });
+                }
+                if *fee > 0 {
+                    external_flows.push(ExternalValueFlow::Fee {
+                        asset_id: a1,
+                        amount: *fee,
+                    });
+                }
+
+                let change = total_in - needed;
+                let mut outputs = Vec::new();
+                let change_note = if change > 0 {
+                    let cn = PqNote::new(
+                        a1,
+                        change,
+                        wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                        random_32(),
+                    );
+                    outputs.push(cn.clone());
+                    Some(cn)
+                } else {
+                    None
+                };
+
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs,
+                    swaps: vec![],
+                    external_flows,
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.mark_spent(&spent_idxs);
+                if let Some(cn) = change_note {
+                    wf.record_note(base, cn, res.first_output_pos);
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq lp-ladder] OK height={} epoch={} opened={} DEX LP positions ({amount} {base} vs {quote}) in 1 proof! prove={:.1}ms proof={:.1}KB block={:.1}ms ({profile:?})",
+                    res.height, res.epoch, levels, pm.prove_ms, pm.proof_bytes as f64 / 1024.0, res.block_ms
                 );
             }
             PqSubcmd::Withdraw {

@@ -3605,6 +3605,7 @@ pub async fn run_simplex_node(
                 Vec::with_capacity(pq_batch.len());
             for item in pq_batch {
                 let mut dex_swaps_to_route = Vec::new();
+                let mut dex_positions_to_open = Vec::new();
                 let apply_res = {
                     match driver_bridge.lock() {
                         Ok(mut g) => {
@@ -3629,6 +3630,30 @@ pub async fn run_simplex_node(
                                                     }
                                                 }
                                             }
+                                            for flow in &pq_tx.body.external_flows {
+                                                if let ExternalValueFlow::DexPositionOpen {
+                                                    asset_1,
+                                                    asset_2,
+                                                    r1,
+                                                    r2,
+                                                    p,
+                                                    q,
+                                                    fee_bps,
+                                                    ..
+                                                } = flow
+                                                {
+                                                    if let (Some(a1), Some(a2)) = (
+                                                        map_pq_asset_to_sdk_id(asset_1),
+                                                        map_pq_asset_to_sdk_id(asset_2),
+                                                    ) {
+                                                        if a1 != a2 {
+                                                            dex_positions_to_open.push((
+                                                                a1, a2, *r1, *r2, *p, *q, *fee_bps,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             included_tx_blobs.push(item.tx_bytes);
                                             Ok((first_pos, out_count))
                                         }
@@ -3641,6 +3666,24 @@ pub async fn run_simplex_node(
                         Err(_) => Err("pq bridge lock poisoned".to_string()),
                     }
                 };
+                // Open any single-proof PQ market-making LP positions directly on penumbra_sdk_dex!
+                for (a1, a2, r1, r2, p, q, fee_bps) in dex_positions_to_open {
+                    let pair = DirectedTradingPair::new(a1, a2);
+                    let pos = Position::new(
+                        OsRng,
+                        pair,
+                        fee_bps,
+                        Amount::from(p as u128),
+                        Amount::from(q as u128),
+                        Reserves {
+                            r1: Amount::from(r1 as u128),
+                            r2: Amount::from(r2 as u128),
+                        },
+                    );
+                    if let Err(e) = app.seed_dex_position(pos).await {
+                        tracing::warn!(?e, "PQ LP position open warning");
+                    }
+                }
                 // Route any verified PQ swaps directly through Penumbra's real DEX batch auction!
                 for (a1, a2, d1, d2) in dex_swaps_to_route {
                     let tp = TradingPair::new(a1, a2);
