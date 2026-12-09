@@ -3,6 +3,7 @@
 
 pub mod custody;
 pub mod escrow;
+pub mod evm_bridge;
 pub mod launchpad;
 pub mod p2p;
 pub mod pq_transport;
@@ -22,6 +23,11 @@ pub use escrow::{
     verify_dispute_verdict, BitcoinNestedEscrowRoom, DisputeClaim, DisputeVerdictCert,
     EscrowError, EscrowSettlementSignature, ZcashNestedEscrowRoom, SEAT_ALICE, SEAT_BOB,
     SEAT_PENUMBRA,
+};
+pub use evm_bridge::{
+    evm_testnet_by_id, parse_evm_address, parse_evm_tx_hash, supported_evm_testnets,
+    verify_evm_deposit_rpc, EvmBridgeError, EvmTestnetSpec, VerifiedEvmReceipt,
+    CHAIN_ID_ARB_SEPOLIA, CHAIN_ID_BASE_SEPOLIA, CHAIN_ID_BSC_TESTNET, CHAIN_ID_ETH_SEPOLIA,
 };
 pub use launchpad::{
     BatchFillReceipt, BatchOrder, ChainTapeEvent, CurveTranche, CurveType, GovernanceAction,

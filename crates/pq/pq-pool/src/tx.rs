@@ -45,6 +45,7 @@ use ligerito_binary_fields::{BinaryElem32, BinaryElem128};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::circuit::{PqR1csBuilder, R1csZeroCheckProof};
 use crate::keys::{
     blake3_hash, AssetId, Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqNote, PqSpendKey,
 };
@@ -90,6 +91,8 @@ pub enum PqPoolError {
     TreeFull,
     #[error("Ligerito proof too large: {got} bytes > max {max} bytes")]
     ProofTooLarge { got: usize, max: usize },
+    #[error("binary-field R1CS constraint system unsatisfied: {0}")]
+    ConstraintUnsatisfied(String),
 }
 
 /// Public swap input matching live `penumbra-1` `Swap::Body` (`delta_1_i`, `delta_2_i`).
@@ -225,11 +228,15 @@ impl PqTransactionBody {
     }
 }
 
-/// Complete `penumbra-2` transaction (body + per-note WOTS+C spend auth + raw Ligerito HVZK proof).
+/// Complete `penumbra-2` transaction (body + per-note WOTS+C spend auth + binary-field R1CS
+/// `GF(2^128)` Zero-Check Sumcheck + Ligerito HVZK PCS proof).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqTransaction {
     pub body: PqTransactionBody,
     pub spend_auths: Vec<NoteWotsAuth>,
+    /// Algebraic `GF(2^128)` Zero-Check Sumcheck proving Spend + 24-level Merkle + Nullifier +
+    /// Output + Swap + 128-bit Binary Full-Adder Value Conservation R1CS gates!
+    pub r1cs_zerocheck: R1csZeroCheckProof,
     /// Ephemeral serialized `FinalizedLigeritoProof<BinaryElem32, BinaryElem128>` (lives on ZODA DA).
     pub ligerito_hvzk_proof: Vec<u8>,
 }
@@ -240,12 +247,14 @@ pub struct TxProveMetrics {
     pub wots_ms: f64,
     pub proof_bytes: usize,
     pub wots_bytes: usize,
+    pub r1cs_constraints: u32,
 }
 
 #[derive(Clone, Debug)]
 pub struct TxVerifyMetrics {
     pub verify_ms: f64,
     pub ligerito_ok: bool,
+    pub r1cs_ok: bool,
     pub wots_ok: bool,
     pub balance_ok: bool,
 }
@@ -337,7 +346,11 @@ fn compute_and_check_balance(
     Ok(visible.into_iter().filter(|(_, v)| *v != 0).collect())
 }
 
-fn build_tx_public_words(body: &PqTransactionBody, effect_hash: &Hash32) -> Vec<BinaryElem32> {
+fn build_tx_public_words(
+    body: &PqTransactionBody,
+    effect_hash: &Hash32,
+    r1cs_digest: &Hash32,
+) -> Vec<BinaryElem32> {
     let mut words = Vec::with_capacity(48);
     // 8 words: effect_hash (256-bit binding of all public tx fields)
     for c in effect_hash.chunks_exact(4) {
@@ -355,7 +368,7 @@ fn build_tx_public_words(body: &PqTransactionBody, effect_hash: &Hash32) -> Vec<
     words.push(BinaryElem32::from(body.output_commitments.len() as u32));
     words.push(BinaryElem32::from(body.swaps.len() as u32));
     words.push(BinaryElem32::from(body.external_flows.len() as u32));
-    // Digest of nullifiers + outputs + balance
+    // Digest of nullifiers + outputs + R1CS zero-check sumcheck proof
     let nf_digest = blake3_hash(
         b"penumbra2-pub-nfs",
         &postcard::to_allocvec(&body.nullifiers).unwrap_or_default(),
@@ -368,6 +381,9 @@ fn build_tx_public_words(body: &PqTransactionBody, effect_hash: &Hash32) -> Vec<
         &postcard::to_allocvec(&body.output_commitments).unwrap_or_default(),
     );
     for c in out_digest.chunks_exact(4) {
+        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    }
+    for c in r1cs_digest.chunks_exact(4) {
         words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
     }
     words
@@ -501,7 +517,51 @@ impl PqTxProver {
             visible_balance,
         };
         let effect_hash = body.effect_hash();
-        let pub_words = build_tx_public_words(&body, &effect_hash);
+
+        // 2b. Synthesize & prove the Penumbra v2 Binary-Field R1CS Constraint System
+        //     (Spend + 24-level Merkle + Nullifier + Output + Swap + 128-bit Binary Full-Adder Balance)!
+        let mut r1cs = PqR1csBuilder::new();
+        for (i, (sp, path)) in plan.spends.iter().zip(witnesses.iter()).enumerate() {
+            r1cs.enforce_spend(
+                sp,
+                path,
+                spend_key,
+                plan.epoch,
+                &anchor_root,
+                &body.nullifiers[i],
+            )
+            .map_err(|e| match e {
+                PqPoolError::InvalidMerkleWitness(_) => PqPoolError::InvalidMerkleWitness(i),
+                other => other,
+            })?;
+        }
+        for (o, cm) in plan.outputs.iter().zip(body.output_commitments.iter()) {
+            r1cs.enforce_output(o, cm);
+        }
+        for sw in &plan.swaps {
+            r1cs.enforce_swap(sw)?;
+        }
+        r1cs.enforce_value_balance(
+            &plan.spends,
+            &plan.outputs,
+            &plan.swaps,
+            &plan.external_flows,
+        )?;
+        let r1cs_constraints = r1cs.len() as u32;
+        let t_prove = PerfTimer::start();
+        let r1cs_zerocheck = r1cs.prove_zerocheck(&effect_hash)?;
+        let r1cs_digest = r1cs_zerocheck.digest();
+
+        // Embed the R1CS (A, B, C) trace into the Ligerito HVZK private witness (clamped to layout capacity).
+        let cap = self.layout16.private_capacity();
+        for w in r1cs.witness_words() {
+            if secret_witness.len() >= cap {
+                break;
+            }
+            secret_witness.push(w);
+        }
+
+        let pub_words = build_tx_public_words(&body, &effect_hash, &r1cs_digest);
         let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
             .iter()
             .enumerate()
@@ -511,8 +571,7 @@ impl PqTxProver {
             })
             .collect();
 
-        // 3. Prove ONE Ligerito HVZK proof over the entire transaction witness
-        let t_prove = PerfTimer::start();
+        // 3. Prove ONE Ligerito HVZK proof over the entire transaction + R1CS trace witness
         let mut fs = FiatShamir::new_blake3();
         fs.absorb_bytes(b"penumbra2-tx-hvzk-v1", &effect_hash);
         let mut rng = rand::thread_rng();
@@ -543,6 +602,7 @@ impl PqTxProver {
         let tx = PqTransaction {
             body,
             spend_auths,
+            r1cs_zerocheck,
             ligerito_hvzk_proof: proof_bytes,
         };
         let metrics = TxProveMetrics {
@@ -550,15 +610,21 @@ impl PqTxProver {
             wots_ms,
             proof_bytes: tx.ligerito_hvzk_proof.len(),
             wots_bytes,
+            r1cs_constraints,
         };
         Ok((tx, metrics))
     }
 
-    /// Generate a zero-witness simulated HVZK proof for any public `PqTransactionBody`
-    /// (verifies zero-knowledge indistinguishability).
-    pub fn simulate_tx_hvzk(&self, body: &PqTransactionBody) -> Result<Vec<u8>, PqPoolError> {
+    /// Generate a zero-witness simulated HVZK proof for any public `(PqTransactionBody, R1csZeroCheckProof)`
+    /// (verifies zero-knowledge indistinguishability of the Ligerito PCS layer).
+    pub fn simulate_tx_hvzk(
+        &self,
+        body: &PqTransactionBody,
+        r1cs_zerocheck: &R1csZeroCheckProof,
+    ) -> Result<Vec<u8>, PqPoolError> {
         let effect_hash = body.effect_hash();
-        let pub_words = build_tx_public_words(body, &effect_hash);
+        let r1cs_digest = r1cs_zerocheck.digest();
+        let pub_words = build_tx_public_words(body, &effect_hash, &r1cs_digest);
         let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
             .iter()
             .enumerate()
@@ -680,6 +746,10 @@ pub fn verify_tx_independent(
         }
     }
 
+    // Verify binary-field R1CS GF(2^128) Zero-Check Sumcheck BEFORE verifying Ligerito HVZK!
+    tx.r1cs_zerocheck.verify(&tx.body, &effect_hash)?;
+    let r1cs_digest = tx.r1cs_zerocheck.digest();
+
     // Deserialize and independently verify Ligerito HVZK proof under tx.body.profile
     let proof: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> =
         postcard::from_bytes(&tx.ligerito_hvzk_proof)
@@ -687,7 +757,7 @@ pub fn verify_tx_independent(
     let vcfg = tx.body.profile.verifier_config_16();
     let layout = ZkLayout::for_config(&vcfg, TX16_PUBLIC_ROWS)
         .map_err(|e| PqPoolError::LigeritoError(format!("layout: {e:?}")))?;
-    let pub_words = build_tx_public_words(&tx.body, &effect_hash);
+    let pub_words = build_tx_public_words(&tx.body, &effect_hash, &r1cs_digest);
     let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
         .iter()
         .enumerate()
@@ -707,6 +777,7 @@ pub fn verify_tx_independent(
     Ok(TxVerifyMetrics {
         verify_ms: t0.elapsed_ms(),
         ligerito_ok: true,
+        r1cs_ok: true,
         wots_ok: true,
         balance_ok: true,
     })

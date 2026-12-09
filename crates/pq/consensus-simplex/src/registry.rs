@@ -20,7 +20,7 @@ pub const MAX_ICON_BYTES: usize = 16 * 1024;
 
 /// Core tickers permanently reserved for `Canonical` / governance-registered assets.
 pub const RESERVED_TICKERS: &[&str] = &[
-    "UM", "PENUMBRA", "USDC", "USDT", "ZEC", "PZEC", "BTC", "PBTC", "ETH", "PETH", "WBTC",
+    "UM", "PENUMBRA", "USDC", "USDT", "ZEC", "PZEC", "BTC", "PBTC", "ETH", "PETH", "WBTC", "BNB",
 ];
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -298,12 +298,24 @@ impl OnChainRegistry {
                 "ETH",
                 "Ether",
                 18,
-                "Bridged Ether via IBC v2 Ethereum Beacon light-client bridge.",
+                "Bridged Ether via IBC v2 Ethereum/Base/Arbitrum light-client bridge.",
                 AssetOrigin::IbcV2Evm {
-                    evm_chain_id: 1,
+                    evm_chain_id: 11_155_111,
                     contract: "0x0000000000000000000000000000000000000000".into(),
                 },
                 "#a3a3a3",
+            ),
+            (
+                "ibcv2/97/bnb",
+                "BNB",
+                "BNB",
+                18,
+                "Bridged BNB via IBC v2 BNB Smart Chain (BSC Testnet) bridge.",
+                AssetOrigin::IbcV2Evm {
+                    evm_chain_id: 97,
+                    contract: "0x0000000000000000000000000000000000000000".into(),
+                },
+                "#f3ba2f",
             ),
         ];
 
@@ -469,7 +481,7 @@ mod tests {
     #[test]
     fn test_onchain_registry_canonical_anti_spoof_icon_pinning_and_graduation() {
         let mut reg = OnChainRegistry::with_canonical_genesis("penumbra-1");
-        assert_eq!(reg.assets.len(), 5); // UM, pZEC, pBTC, USDC, ETH
+        assert_eq!(reg.assets.len(), 6); // UM, pZEC, pBTC, USDC, ETH, BNB
 
         // 1. Spoofing reserved canonical tickers (USDC / pZEC / UM / BTC) MUST fail closed!
         for spoof in ["USDC", "pZEC", "um", "BTC"] {
@@ -524,6 +536,6 @@ mod tests {
         // 4. Bonding-curve graduation promotes Community -> Verified!
         let promoted = reg.promote_to_verified("asset3").unwrap();
         assert_eq!(promoted.tier, AssetTier::Verified);
-        assert_eq!(reg.snapshot().total_assets, 6);
+        assert_eq!(reg.snapshot().total_assets, 7);
     }
 }

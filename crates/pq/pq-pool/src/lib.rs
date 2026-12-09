@@ -1,10 +1,13 @@
 //! `penumbra-pq-pool`: the `penumbra-2` coexisting post-quantum shielded pool & DEX tx engine.
 
+pub mod circuit;
 pub mod keys;
 pub mod pool;
 pub mod tree;
 pub mod tx;
 pub mod wallet;
+
+pub use circuit::{PqR1csBuilder, R1csZeroCheckProof};
 
 pub use keys::{
     asset_id_from_denom, blake3_hash, derive_epoch_nullifier, AssetId, Hash32, NoteCommitment,
@@ -120,6 +123,15 @@ mod tests {
         }
         assert!(verify_tx_independent(&redirected_tx, &pool.valid_anchors, |_| false).is_err());
 
+        // (c2) 1-bit flip in R1CS GF(2^128) Zero-Check Sumcheck MUST fail!
+        let mut bad_r1cs_tx = tx2.clone();
+        bad_r1cs_tx.r1cs_zerocheck.round_polys[0][1] ^= 1;
+        assert!(matches!(
+            verify_tx_independent(&bad_r1cs_tx, &pool.valid_anchors, |_| false),
+            Err(PqPoolError::ConstraintUnsatisfied(_))
+        ));
+        assert!(m2.r1cs_constraints >= 1_200);
+
         // (d) Honest tx applies cleanly, queues FROST withdrawal, and blocks double-spend!
         pool.apply_tx(&tx2).unwrap();
         assert_eq!(pool.pending_frost_withdrawals.len(), 1);
@@ -127,7 +139,7 @@ mod tests {
         assert!(pool.apply_tx(&tx2).is_err()); // double-spend rejected!
 
         // 4. HVZK simulator check: zero-witness simulated proof passes Ligerito verifier!
-        let sim_bytes = prover.simulate_tx_hvzk(&tx2.body).unwrap();
+        let sim_bytes = prover.simulate_tx_hvzk(&tx2.body, &tx2.r1cs_zerocheck).unwrap();
         let mut sim_tx = tx2.clone();
         sim_tx.ligerito_hvzk_proof = sim_bytes;
         assert!(verify_tx_independent(&sim_tx, &pool.valid_anchors, |_| false).is_ok());

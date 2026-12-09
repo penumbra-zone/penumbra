@@ -361,6 +361,64 @@ struct EscrowQuantumRecoveryResponse {
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct EvmDepositRequest {
+    chain_id: u64,
+    asset: String,
+    amount_micro: u64,
+    tx_hash: Option<String>,
+    recipient_pq_addr: String,
+    verify_live_rpc: Option<bool>,
+    rpc_url: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct EvmDepositReceiptDto {
+    chain_id: u64,
+    chain_name: String,
+    asset: String,
+    amount_micro: u64,
+    tx_hash: String,
+    recipient_pq_addr: String,
+    live_rpc_verified: bool,
+    confirmations: u64,
+    quorum_voting_power: u64,
+    total_voting_power: u64,
+    qmdb_root: String,
+    timestamp_ms: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EvmWithdrawRequest {
+    chain_id: u64,
+    asset: String,
+    amount_micro: u64,
+    recipient_evm_addr: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct EvmWithdrawReceiptDto {
+    sequence: u64,
+    chain_id: u64,
+    chain_name: String,
+    asset: String,
+    amount_micro: u64,
+    recipient_evm_addr: String,
+    qmdb_key: String,
+    qmdb_root: String,
+    mmr_proof_hex: String,
+    mmr_verified: bool,
+    timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct EvmBridgeInfoResponse {
+    chains: Vec<penumbra_consensus_simplex::EvmTestnetSpec>,
+    qmdb_root: String,
+    deposits: Vec<EvmDepositReceiptDto>,
+    withdrawals: Vec<EvmWithdrawReceiptDto>,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct EscrowDepositRequest {
     chain: String,
     l1_txid: String,
@@ -482,6 +540,11 @@ struct PqBridgeState {
     seen_escrow_deposits: std::collections::HashSet<(String, String)>,
     deposits: Vec<EscrowDepositReceipt>,
     withdrawals: Vec<EscrowWithdrawReceipt>,
+    evm_qmdb: penumbra_consensus_simplex::QmdbStore,
+    seen_evm_deposits: std::collections::HashSet<(u64, String)>,
+    evm_deposits: Vec<EvmDepositReceiptDto>,
+    evm_withdrawals: Vec<EvmWithdrawReceiptDto>,
+    evm_next_seq: u64,
     launchpad: TokenLaunchpad,
     registry: OnChainRegistry,
     chain_tape: Vec<ChainTapeEvent>,
@@ -1522,6 +1585,294 @@ async fn handle_escrow_quantum_recovery(
     }))
 }
 
+async fn handle_evm_info(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<EvmBridgeInfoResponse>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(EvmBridgeInfoResponse {
+        chains: penumbra_consensus_simplex::supported_evm_testnets(),
+        qmdb_root: hex::encode(g.evm_qmdb.root()),
+        deposits: g.evm_deposits.clone(),
+        withdrawals: g.evm_withdrawals.clone(),
+    }))
+}
+
+async fn handle_evm_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EvmDepositRequest>,
+) -> std::result::Result<Json<EvmDepositReceiptDto>, (StatusCode, String)> {
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(req.chain_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let asset = req.asset.trim().to_uppercase();
+    if !spec.supported_assets.iter().any(|a| a == &asset) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("asset '{asset}' not supported on {}", spec.name),
+        ));
+    }
+    if req.amount_micro == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "amount_micro must be > 0".to_string(),
+        ));
+    }
+    let clean_recipient = req.recipient_pq_addr.trim().to_string();
+    if clean_recipient.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "recipient_pq_addr must be non-empty".to_string(),
+        ));
+    }
+
+    let verify_live = req.verify_live_rpc.unwrap_or(false);
+    let tx_hash = match req.tx_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => {
+            let _ = penumbra_consensus_simplex::parse_evm_tx_hash(h)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            h.to_lowercase()
+        }
+        None => {
+            if verify_live {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "tx_hash required when verify_live_rpc=true".to_string(),
+                ));
+            }
+            let synth = blake3_hash(
+                b"penumbra2-evm-testnet-tx",
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    spec.chain_id,
+                    asset,
+                    req.amount_micro,
+                    clean_recipient,
+                    now_unix_ms()
+                )
+                .as_bytes(),
+            );
+            format!("0x{}", hex::encode(synth))
+        }
+    };
+
+    // Optional real fail-closed live JSON-RPC check against Sepolia / Base / Arbitrum / BSC Testnet!
+    let (live_rpc_verified, confirmations, block_hash_str) = if verify_live {
+        let rpc_url = req
+            .rpc_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&spec.default_rpc_url);
+        let verified = penumbra_consensus_simplex::verify_evm_deposit_rpc(
+            rpc_url,
+            spec.chain_id,
+            &tx_hash,
+            spec.min_confirmations,
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("EVM RPC verify failed: {e}")))?;
+        (true, verified.confirmations, hex::encode(verified.state_proof_hash))
+    } else {
+        (
+            false,
+            spec.min_confirmations,
+            hex::encode(blake3_hash(b"evm-testnet-block", tx_hash.as_bytes())),
+        )
+    };
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let replay_key = (spec.chain_id, tx_hash.clone());
+    if g.seen_evm_deposits.contains(&replay_key) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("duplicate EVM deposit replay rejected for chain {} tx {}", spec.chain_id, tx_hash),
+        ));
+    }
+
+    let att = DepositAttestation {
+        chain_tag: format!("evm-{}", spec.chain_id),
+        genesis_hash: format!("evm-chain-{}", spec.chain_id),
+        branch_id: spec.slug.clone(),
+        block_hash: block_hash_str,
+        confirmations: confirmations as i64,
+        txid: tx_hash.clone(),
+        amount: req.amount_micro,
+        recipient_pq_addr: clean_recipient.clone(),
+    };
+    let digest = att.digest();
+    let epoch = g.pool.nullifiers.current_epoch;
+    let total_power: u64 = g
+        .proxy_registry
+        .vaults
+        .values()
+        .map(|v| v.voting_power)
+        .fold(0u64, |a, b| a.saturating_add(b));
+    let authorized_indices: Vec<usize> = g
+        .proxy_registry
+        .vaults
+        .keys()
+        .copied()
+        .filter(|&i| {
+            g.proxy_registry
+                .is_authorized(i, EscrowProxyScope::DEPOSIT_WATCH, epoch)
+        })
+        .collect();
+    let (view, sigs, signed_power) = sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest);
+    let cert = DepositQuorumCert {
+        attestation: att,
+        view,
+        signatures: sigs,
+    };
+    verify_deposit_quorum_via_proxy(&cert, &g.proxy_registry, epoch)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("EVM proxy quorum failed: {e}")))?;
+
+    // Commit inbound deposit receipt into QMDB & mark replay key spent!
+    let qmdb_key = format!("ibcv2/deposits/{}/{}", spec.chain_id, tx_hash).into_bytes();
+    let qmdb_val = format!("{}:{}:{}", asset, req.amount_micro, clean_recipient).into_bytes();
+    let _ = g.evm_qmdb.put(qmdb_key, qmdb_val);
+    let qmdb_root = g
+        .evm_qmdb
+        .commit()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    g.seen_evm_deposits.insert(replay_key);
+
+    let receipt = EvmDepositReceiptDto {
+        chain_id: spec.chain_id,
+        chain_name: spec.name.clone(),
+        asset: asset.clone(),
+        amount_micro: req.amount_micro,
+        tx_hash,
+        recipient_pq_addr: clean_recipient,
+        live_rpc_verified,
+        confirmations,
+        quorum_voting_power: signed_power,
+        total_voting_power: total_power,
+        qmdb_root: hex::encode(qmdb_root),
+        timestamp_ms: now_unix_ms(),
+    };
+    g.evm_deposits.insert(0, receipt.clone());
+    g.evm_deposits.truncate(20);
+
+    push_tape(
+        &mut g,
+        "evm",
+        &asset,
+        &spec.native_symbol,
+        format!(
+            "Deposit {:.4} {} from {} ({})",
+            req.amount_micro as f64 / 1_000_000.0,
+            asset,
+            spec.name,
+            if live_rpc_verified { "live RPC" } else { "testnet" }
+        ),
+        None,
+    );
+
+    Ok(Json(receipt))
+}
+
+async fn handle_evm_withdraw(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EvmWithdrawRequest>,
+) -> std::result::Result<Json<EvmWithdrawReceiptDto>, (StatusCode, String)> {
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(req.chain_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let asset = req.asset.trim().to_uppercase();
+    if !spec.supported_assets.iter().any(|a| a == &asset) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("asset '{asset}' not supported on {}", spec.name),
+        ));
+    }
+    if req.amount_micro == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "amount_micro must be > 0".to_string(),
+        ));
+    }
+    let addr_bytes = penumbra_consensus_simplex::parse_evm_address(&req.recipient_evm_addr)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let clean_addr = format!("0x{}", hex::encode(addr_bytes));
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let seq = g.evm_next_seq;
+    g.evm_next_seq = g.evm_next_seq.saturating_add(1);
+
+    let qmdb_key_str = format!("ibcv2/packets/{}/{}", spec.chain_id, seq);
+    let pkt_payload = format!("{}:{}:{}:{}", spec.chain_id, asset, req.amount_micro, clean_addr);
+    g.evm_qmdb
+        .put(qmdb_key_str.as_bytes().to_vec(), pkt_payload.as_bytes().to_vec())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let qmdb_root = g
+        .evm_qmdb
+        .commit()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let proof = g
+        .evm_qmdb
+        .prove_inclusion(qmdb_key_str.as_bytes())
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to build QMDB MMR inclusion proof".to_string(),
+            )
+        })?;
+    let mmr_verified = penumbra_consensus_simplex::verify_qmdb_inclusion(
+        &qmdb_root,
+        qmdb_key_str.as_bytes(),
+        pkt_payload.as_bytes(),
+        &proof,
+    );
+    if !mmr_verified {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "QMDB MMR inclusion self-check failed".to_string(),
+        ));
+    }
+    let proof_bytes = postcard::to_allocvec(&proof)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?;
+
+    let receipt = EvmWithdrawReceiptDto {
+        sequence: seq,
+        chain_id: spec.chain_id,
+        chain_name: spec.name.clone(),
+        asset: asset.clone(),
+        amount_micro: req.amount_micro,
+        recipient_evm_addr: clean_addr,
+        qmdb_key: qmdb_key_str,
+        qmdb_root: hex::encode(qmdb_root),
+        mmr_proof_hex: hex::encode(proof_bytes),
+        mmr_verified,
+        timestamp_ms: now_unix_ms(),
+    };
+    g.evm_withdrawals.insert(0, receipt.clone());
+    g.evm_withdrawals.truncate(20);
+
+    push_tape(
+        &mut g,
+        "evm",
+        &asset,
+        &spec.native_symbol,
+        format!(
+            "Withdraw {:.4} {} -> {} (QMDB MMR #{})",
+            req.amount_micro as f64 / 1_000_000.0,
+            asset,
+            spec.name,
+            seq
+        ),
+        None,
+    );
+
+    Ok(Json(receipt))
+}
+
 async fn handle_launch_tokens(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<Vec<LaunchedToken>>, StatusCode> {
@@ -2252,6 +2603,10 @@ pub async fn run_simplex_node(
         }
     }
 
+    let evm_qmdb_dir = std::env::temp_dir().join(format!("penumbra2-evm-qmdb-{}", now_unix_ms()));
+    let evm_qmdb = penumbra_consensus_simplex::QmdbStore::open(&evm_qmdb_dir)
+        .map_err(|e| anyhow!("open evm qmdb: {e}"))?;
+
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
         zcash_frost,
@@ -2267,6 +2622,11 @@ pub async fn run_simplex_node(
         seen_escrow_deposits: std::collections::HashSet::new(),
         deposits: Vec::new(),
         withdrawals: Vec::new(),
+        evm_qmdb,
+        seen_evm_deposits: std::collections::HashSet::new(),
+        evm_deposits: Vec::new(),
+        evm_withdrawals: Vec::new(),
+        evm_next_seq: 0,
         launchpad,
         registry,
         chain_tape: initial_tape,
@@ -2578,6 +2938,9 @@ pub async fn run_simplex_node(
         .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
         .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
         .route("/escrow/quantum-recovery", post(handle_escrow_quantum_recovery))
+        .route("/evm/info", get(handle_evm_info))
+        .route("/evm/deposit", post(handle_evm_deposit))
+        .route("/evm/withdraw", post(handle_evm_withdraw))
         .route("/launch/tokens", get(handle_launch_tokens))
         .route("/launch/create", post(handle_launch_create))
         .route("/launch/trade", post(handle_launch_trade))
