@@ -271,6 +271,15 @@ pub enum ExternalValueFlow {
         voting_power: u64,
         vote_nullifier: Hash32,
     },
+    /// Zero-knowledge non-spending Liquidity Tournament v2 vote proving ownership of a staked
+    /// delegation note at `anchor_root` with an epoch-scoped nullifier (zero unbonding needed!).
+    LqtVote {
+        epoch_index: u64,
+        incentivized_asset: AssetId,
+        validator_id: Hash32,
+        voting_power: u64,
+        vote_nullifier: Hash32,
+    },
     /// Schedule a private Dutch auction locking `input_amount` behind a shielded `auctionnft` UTXO.
     DutchAuctionSchedule {
         auction_id: Hash32,
@@ -692,6 +701,13 @@ fn compute_and_check_balance(
                 if *vote_choice > 2 || *voting_power == 0 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid governance vote choice or zero voting power".into(),
+                    ));
+                }
+            }
+            ExternalValueFlow::LqtVote { voting_power, .. } => {
+                if *voting_power == 0 {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "zero LQT voting power".into(),
                     ));
                 }
             }
@@ -1420,6 +1436,13 @@ pub fn verify_tx_independent_with_min_profile(
                 if *vote_choice > 2 || *voting_power == 0 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid governance vote choice or zero voting power".into(),
+                    ));
+                }
+            }
+            ExternalValueFlow::LqtVote { voting_power, .. } => {
+                if *voting_power == 0 {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "zero LQT voting power".into(),
                     ));
                 }
             }

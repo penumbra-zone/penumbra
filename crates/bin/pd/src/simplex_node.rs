@@ -28,8 +28,9 @@ use penumbra_consensus_simplex::{
     SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation,
     TieredSyndicateChat, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
     ZodaEncodedBlock, RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt,
-    CreateListingParams, EncryptedListing, EncryptedMarketplace, MarketOrder, PerpSnapshot,
-    ShieldedPerpEngine, VendorProfile, swap_asset_to_quote, SETTLEMENT_FEE_BPS,
+    CreateListingParams, EncryptedListing, EncryptedMarketplace, LendingMarginEngine, LqtSnapshot,
+    MarginSnapshot, MarketOrder, PerpSnapshot, PqLiquidityTournamentEngine, ShieldedPerpEngine,
+    VendorProfile, swap_asset_to_quote, SETTLEMENT_FEE_BPS,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -726,6 +727,8 @@ struct PqBridgeState {
     migration_seq: u64,
     launchpad: TokenLaunchpad,
     perps: ShieldedPerpEngine,
+    margin: LendingMarginEngine,
+    tournament: PqLiquidityTournamentEngine,
     chat: TieredSyndicateChat,
     market_state_path: PathBuf,
     marketplace: EncryptedMarketplace,
@@ -3542,6 +3545,293 @@ async fn handle_perps_mark(
     Ok(Json(g.perps.snapshot()))
 }
 
+#[derive(serde::Deserialize)]
+struct MarginOfferRequest {
+    market_id: String,
+    #[serde(default)]
+    lender_label: String,
+    lend_asset: String,
+    amount_micro: u64,
+    min_apr_bps: u32,
+    max_leverage_x: f64,
+    #[serde(default)]
+    term_days: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct MarginCancelOfferRequest {
+    offer_id: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct MarginOpenRequest {
+    market_id: String,
+    is_long: bool,
+    margin_micro: u64,
+    leverage_x: f64,
+    #[serde(default = "default_max_apr_bps")]
+    max_apr_bps: u32,
+    #[serde(default)]
+    owner_label: String,
+}
+
+fn default_max_apr_bps() -> u32 {
+    2_500 // 25% APR cap default
+}
+
+#[derive(serde::Deserialize)]
+struct MarginAddCollateralRequest {
+    position_id: u64,
+    added_quote_micro: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct MarginCloseRequest {
+    position_id: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct TournamentVoteRequest {
+    #[serde(default)]
+    voter_label: String,
+    asset_symbol: String,
+    voting_power: u64,
+    #[serde(default)]
+    note_commitment_tag: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TournamentRecordLpRequest {
+    lp_label: String,
+    asset_symbol: String,
+    #[serde(default)]
+    is_validator: bool,
+    volume_micro: u64,
+    fees_micro: u64,
+    #[serde(default)]
+    depth_delta_micro: u64,
+}
+
+async fn handle_margin_markets(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<MarginSnapshot>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(g.margin.snapshot()))
+}
+
+async fn handle_margin_post_offer(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarginOfferRequest>,
+) -> std::result::Result<Json<MarginSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let offer = g
+        .margin
+        .post_offer(
+            &req.market_id,
+            req.lender_label,
+            req.lend_asset,
+            req.amount_micro,
+            req.min_apr_bps,
+            req.max_leverage_x,
+            req.term_days,
+            height,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "lending",
+        &offer.market_id,
+        &offer.lend_asset,
+        format!(
+            "Lender @{} offered {:.2} {} at {:.2}% APR (max {:.1}x)",
+            offer.lender_label,
+            offer.available_micro as f64 / 1_000_000.0,
+            offer.lend_asset,
+            offer.min_apr_bps as f64 / 100.0,
+            offer.max_leverage_x,
+        ),
+        None,
+    );
+    Ok(Json(g.margin.snapshot()))
+}
+
+async fn handle_margin_cancel_offer(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarginCancelOfferRequest>,
+) -> std::result::Result<Json<MarginSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let _ = g
+        .margin
+        .cancel_offer(req.offer_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(g.margin.snapshot()))
+}
+
+async fn handle_margin_open(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarginOpenRequest>,
+) -> std::result::Result<Json<MarginSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let (pos, syn_fee) = g
+        .margin
+        .open_margin(
+            &req.market_id,
+            req.is_long,
+            req.margin_micro,
+            req.leverage_x,
+            req.max_apr_bps,
+            req.owner_label,
+            height,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some((ref tid, fee_share)) = syn_fee {
+        if fee_share > 0 {
+            let _ = g.launchpad.credit_storefront_revenue(tid, fee_share);
+        }
+    }
+    let label = if pos.is_loop_stake {
+        "LOOP-STAKE"
+    } else if pos.is_long {
+        "LONG"
+    } else {
+        "SHORT"
+    };
+    push_tape(
+        &mut g,
+        "margin",
+        &pos.market_id,
+        &pos.debt_asset,
+        format!(
+            "Opened {:.1}x {} #{} ({:.2} collateral, {:.2}% APR, {} lender(s))",
+            pos.leverage_x,
+            label,
+            pos.id,
+            pos.margin_micro as f64 / 1_000_000.0,
+            pos.blended_apr_bps as f64 / 100.0,
+            pos.matched_loans.len(),
+        ),
+        syn_fee.map(|(tid, _)| tid),
+    );
+    Ok(Json(g.margin.snapshot()))
+}
+
+async fn handle_margin_add_collateral(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarginAddCollateralRequest>,
+) -> std::result::Result<Json<MarginSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let _ = g
+        .margin
+        .add_collateral(req.position_id, req.added_quote_micro)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(g.margin.snapshot()))
+}
+
+async fn handle_margin_close(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarginCloseRequest>,
+) -> std::result::Result<Json<MarginSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let closed = g
+        .margin
+        .close_margin(req.position_id, height)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "margin",
+        &closed.market_id,
+        &closed.debt_asset,
+        format!(
+            "Closed vault #{} PnL {:+.2} · lenders repaid principal + interest",
+            closed.id,
+            closed.realized_pnl_micro as f64 / 1_000_000.0,
+        ),
+        None,
+    );
+    Ok(Json(g.margin.snapshot()))
+}
+
+async fn handle_tournament_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<LqtSnapshot>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(g.tournament.snapshot(&g.margin)))
+}
+
+async fn handle_tournament_vote(
+    State(st): State<PqHttpState>,
+    Json(req): Json<TournamentVoteRequest>,
+) -> std::result::Result<Json<LqtSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let tag = if req.note_commitment_tag.trim().is_empty() {
+        format!("{}_{}", req.voter_label, now_unix_ms())
+    } else {
+        req.note_commitment_tag
+    };
+    let entry = g
+        .tournament
+        .cast_vote(req.voter_label, &req.asset_symbol, req.voting_power, &tag)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "tournament",
+        &entry.voted_asset,
+        "UM",
+        format!(
+            "LQT v2 epoch #{} vote: {} power -> {}",
+            entry.epoch, entry.voting_power, entry.voted_asset
+        ),
+        None,
+    );
+    Ok(Json(g.tournament.snapshot(&g.margin)))
+}
+
+async fn handle_tournament_record_lp(
+    State(st): State<PqHttpState>,
+    Json(req): Json<TournamentRecordLpRequest>,
+) -> std::result::Result<Json<LqtSnapshot>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    g.tournament.record_lp_execution(
+        &req.lp_label,
+        &req.asset_symbol,
+        req.is_validator,
+        req.volume_micro,
+        req.fees_micro,
+        req.depth_delta_micro,
+    );
+    Ok(Json(g.tournament.snapshot(&g.margin)))
+}
+
 async fn handle_chat_messages(
     State(st): State<PqHttpState>,
     Query(q): Query<ChatQueryParams>,
@@ -4784,6 +5074,87 @@ pub async fn run_simplex_node(
         }
     }
 
+    // Seed 100% Solvent Lending Orderbook + Isolated Spot Margin + Per-Validator Loop-Staking
+    // (Lender offers ONLY — ZERO phantom borrower positions on boot!)
+    let mut margin = LendingMarginEngine::new();
+    for tok in launchpad.tokens.values() {
+        if tok.charter_mode == CharterMode::PermanentCapital {
+            let mid = format!("{}-{}", tok.symbol, tok.quote_asset);
+            margin.register_spot_market(
+                &mid,
+                &tok.symbol,
+                &tok.quote_asset,
+                tok.spot_price_micro,
+                3.0,
+                Some(tok.token_id.clone()),
+            );
+            // Syndicate treasury lends idle USDC & shares into its own Lending Orderbook for yield
+            let _ = margin.post_offer(
+                &mid,
+                format!("{}_treasury", tok.symbol.to_lowercase()),
+                tok.quote_asset.clone(),
+                150_000_000, // 150 USDC
+                650,         // 6.50% APR
+                3.0,
+                0,
+                1,
+            );
+        }
+    }
+    // Competing Lender Offers on core Spot Margin pairs (varied APRs, max leverages & terms)
+    let _ = margin.post_offer("UM-USDC", "conservative_vault".into(), "USDC".into(), 50_000_000_000, 480, 2.0, 0, 1);
+    let _ = margin.post_offer("UM-USDC", "zurich_desk".into(), "USDC".into(), 120_000_000_000, 720, 4.0, 7, 1);
+    let _ = margin.post_offer("UM-USDC", "rotko_mm".into(), "UM".into(), 200_000_000_000, 650, 4.0, 0, 1);
+    let _ = margin.post_offer("pBTC-USDC", "btc_yield_coop".into(), "USDC".into(), 500_000_000_000, 520, 3.0, 0, 1);
+    let _ = margin.post_offer("pBTC-USDC", "alpha_credit".into(), "USDC".into(), 800_000_000_000, 850, 5.0, 14, 1);
+    let _ = margin.post_offer("pBTC-USDC", "hard_syndicate".into(), "pBTC".into(), 10_000_000, 590, 5.0, 0, 1);
+    let _ = margin.post_offer("opZEC-USDC", "zec_treasury".into(), "USDC".into(), 90_000_000_000, 680, 3.0, 0, 1);
+    let _ = margin.post_offer("opZEC-USDC", "zec_treasury".into(), "opZEC".into(), 2_000_000_000, 740, 3.0, 0, 1);
+
+    // Register 5 Active Competing Validators for Per-Validator Loop-Staking (`delUM_v / UM`)
+    // Each validator competes via commission cap, DEX instant-exit LP depth, and UM loop-lending offers!
+    let validator_specs: &[(&str, &str, u64, u32, u32, u32, u64, u64, u32)] = &[
+        ("rotko", "Rotko Networks", 1_064_000, 300, 800, 9_995, 180_000_000_000, 250_000_000_000, 390),
+        ("radiant", "Radiant Commons", 1_058_000, 400, 1_000, 9_990, 125_000_000_000, 180_000_000_000, 420),
+        ("zurich", "Zurich Relay", 1_052_000, 500, 1_000, 9_980, 95_000_000_000, 140_000_000_000, 450),
+        ("nordic", "Nordic Provers", 1_049_000, 450, 900, 9_985, 70_000_000_000, 110_000_000_000, 440),
+        ("tokyo", "Tokyo Liquidity", 1_044_000, 600, 1_000, 9_970, 55_000_000_000, 85_000_000_000, 490),
+    ];
+    let mut tournament = PqLiquidityTournamentEngine::new();
+    for &(slug, vname, rate, comm, cap, uptime, exit_lp, lend_um, borrow_apr) in validator_specs {
+        margin.register_validator_loop_market(slug, vname, rate, 1_120, comm, cap, uptime, exit_lp);
+        let mid = format!("delUM_{slug}-UM");
+        let _ = margin.post_offer(
+            &mid,
+            format!("{slug}_validator_desk"),
+            "UM".to_string(),
+            lend_um,
+            borrow_apr,
+            6.0,
+            0,
+            1,
+        );
+        let del_sym = format!("delUM_{slug}");
+        tournament.register_gauge(&del_sym, &format!("{vname} ({del_sym}/UM)"), true, Some(slug.to_string()));
+        tournament.record_lp_execution(
+            &format!("{slug}_validator_lp"),
+            &del_sym,
+            true,
+            exit_lp / 2,
+            exit_lp / 400,
+            exit_lp,
+        );
+    }
+    // Seed live PQ Liquidity Tournament v2 epoch votes & core DEX LP execution entries
+    let _ = tournament.cast_vote("rotko_stakers".into(), "USDC", 620_000, "seed_v1");
+    let _ = tournament.cast_vote("btc_desk".into(), "pBTC", 410_000, "seed_v2");
+    let _ = tournament.cast_vote("rotko_delegators".into(), "delUM_rotko", 380_000, "seed_v3");
+    let _ = tournament.cast_vote("radiant_delegators".into(), "delUM_radiant", 240_000, "seed_v4");
+    let _ = tournament.cast_vote("hard_coop".into(), "HARD", 190_000, "seed_v5");
+    tournament.record_lp_execution("rotko_mm", "USDC", true, 320_000_000_000, 480_000_000, 150_000_000_000);
+    tournament.record_lp_execution("radiant_lp", "pBTC", true, 210_000_000_000, 315_000_000, 120_000_000_000);
+    tournament.record_lp_execution("hard_syndicate", "HARD", false, 85_000_000_000, 127_500_000, 40_000_000_000);
+
     // Seed tiered ownership-encrypted channels for flagship Syndicates ($VOC & $COMPUTE)
     let mut chat = TieredSyndicateChat::new();
     if let Some(voc_id) = launchpad
@@ -4890,6 +5261,8 @@ pub async fn run_simplex_node(
         migration_seq: 0,
         launchpad,
         perps,
+        margin,
+        tournament,
         chat,
         market_state_path,
         marketplace,
@@ -5501,6 +5874,15 @@ pub async fn run_simplex_node(
         .route("/perps/margin", post(handle_perps_margin))
         .route("/perps/close", post(handle_perps_close))
         .route("/perps/mark", post(handle_perps_mark))
+        .route("/margin/markets", get(handle_margin_markets))
+        .route("/margin/offer", post(handle_margin_post_offer))
+        .route("/margin/offer/cancel", post(handle_margin_cancel_offer))
+        .route("/margin/open", post(handle_margin_open))
+        .route("/margin/collateral", post(handle_margin_add_collateral))
+        .route("/margin/close", post(handle_margin_close))
+        .route("/tournament/status", get(handle_tournament_status))
+        .route("/tournament/vote", post(handle_tournament_vote))
+        .route("/tournament/record-lp", post(handle_tournament_record_lp))
         .route("/chat/messages", get(handle_chat_messages))
         .route("/chat/send", post(handle_chat_send))
         .route("/chat/verify", post(handle_chat_verify))

@@ -6,6 +6,7 @@ pub mod custody;
 pub mod escrow;
 pub mod evm_bridge;
 pub mod launchpad;
+pub mod margin;
 pub mod market;
 pub mod p2p;
 pub mod perps;
@@ -15,6 +16,7 @@ pub mod qmdb;
 pub mod quantum_recovery;
 pub mod registry;
 pub mod simplex;
+pub mod tournament;
 pub mod watcher;
 pub mod zoda;
 
@@ -41,6 +43,14 @@ pub use launchpad::{
     CurveType, DerivativeKind, DerivativePosition, DividendDeclaration, GovernanceAction,
     LaunchedToken, LaunchpadError, LegalEntityAttestation, TokenCandle, TokenLaunchParams,
     TokenLaunchpad, TokenProposal, TreasuryHolding, VocCharterState, VocSubscriberEntry,
+};
+pub use margin::{
+    LendingMarginEngine, LendingOffer, MarginError, MarginMarket, MarginSnapshot,
+    MarginVaultPosition, MarketLiquiditySummary, MatchedLoanSlice,
+};
+pub use tournament::{
+    LqtAssetGauge, LqtDelegatorEntry, LqtEpochSummary, LqtLpLeaderboardEntry, LqtSnapshot,
+    PqLiquidityTournamentEngine, TournamentError, ValidatorBuilderRank,
 };
 pub use market::{
     swap_asset_to_quote, swap_to_um_micro, BuyListingReceipt, CreateListingParams,

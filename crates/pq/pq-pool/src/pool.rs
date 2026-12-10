@@ -643,7 +643,8 @@ impl PqShieldedPool {
                         return Err(PqPoolError::NullifierAlreadySpent);
                     }
                 }
-                ExternalValueFlow::GovernanceDelegatorVote { vote_nullifier, .. } => {
+                ExternalValueFlow::GovernanceDelegatorVote { vote_nullifier, .. }
+                | ExternalValueFlow::LqtVote { vote_nullifier, .. } => {
                     if self.used_vote_nullifiers.contains(vote_nullifier)
                         || !seen_vote_nfs.insert(*vote_nullifier)
                     {
@@ -838,6 +839,9 @@ impl PqShieldedPool {
                         2 => tally.no = tally.no.saturating_add(*voting_power as u128),
                         _ => {}
                     }
+                }
+                ExternalValueFlow::LqtVote { vote_nullifier, .. } => {
+                    self.used_vote_nullifiers.insert(*vote_nullifier);
                 }
                 ExternalValueFlow::DutchAuctionSchedule {
                     auction_id,

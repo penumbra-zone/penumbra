@@ -573,6 +573,9 @@ impl PqR1csBuilder {
                     self.add_gate(b0, b1, BinaryElem32::zero());
                     let _ = self.constrain_u64_bits(*voting_power);
                 }
+                ExternalValueFlow::LqtVote { voting_power, .. } => {
+                    let _ = self.constrain_u64_bits(*voting_power);
+                }
                 ExternalValueFlow::DutchAuctionSchedule {
                     input_asset,
                     output_asset,
@@ -754,7 +757,8 @@ impl PqR1csBuilder {
                         inflows.entry(*um_asset_id).or_default().push(*claimed_um);
                     }
                 }
-                ExternalValueFlow::GovernanceDelegatorVote { .. } => {}
+                ExternalValueFlow::GovernanceDelegatorVote { .. }
+                | ExternalValueFlow::LqtVote { .. } => {}
                 ExternalValueFlow::DutchAuctionSchedule {
                     input_asset,
                     input_amount,
