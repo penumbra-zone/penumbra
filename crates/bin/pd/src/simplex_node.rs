@@ -335,6 +335,12 @@ struct SecurityBudgetDto {
 #[derive(Clone, Debug, serde::Serialize)]
 struct EscrowInfoResponse {
     zcash_escrow_pk: String,
+    zcash_network: String,
+    zcash_unified_address: String,
+    zcash_ufvk: String,
+    zcash_scanned_height: u32,
+    zcash_tip_height: u32,
+    zcash_scanner_connected: bool,
     bitcoin_p2tr_spk: String,
     zcash_quantum_recoverable: bool,
     zcash_qr_commitment: Option<String>,
@@ -348,6 +354,11 @@ struct EscrowInfoResponse {
     rooms: Vec<EscrowRoomDto>,
     deposits: Vec<EscrowDepositReceipt>,
     withdrawals: Vec<EscrowWithdrawReceipt>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ZcashAddressQuery {
+    recipient: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -827,6 +838,7 @@ fn persist_pq_pool_fsync(path: &std::path::Path, bytes: &[u8]) {
 #[derive(Clone)]
 struct PqHttpState {
     bridge: Arc<Mutex<PqBridgeState>>,
+    zcash_vault: Arc<Mutex<crate::zcash_scanner::ZcashVaultRuntime>>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
     v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
@@ -1248,6 +1260,12 @@ fn build_escrow_info(g: &PqBridgeState) -> EscrowInfoResponse {
 
     EscrowInfoResponse {
         zcash_escrow_pk: hex::encode(g.zcash_frost.group_key_bytes()),
+        zcash_network: String::new(),
+        zcash_unified_address: String::new(),
+        zcash_ufvk: String::new(),
+        zcash_scanned_height: 0,
+        zcash_tip_height: 0,
+        zcash_scanner_connected: false,
         bitcoin_p2tr_spk: g.bitcoin_frost.taproot_p2tr_script_pubkey_hex(),
         zcash_quantum_recoverable: g.zcash_frost.is_quantum_recoverable(),
         zcash_qr_commitment: g
@@ -1275,11 +1293,36 @@ fn build_escrow_info(g: &PqBridgeState) -> EscrowInfoResponse {
 async fn handle_escrow_info(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<EscrowInfoResponse>, StatusCode> {
-    let g = st
-        .bridge
+    let mut info = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        build_escrow_info(&g)
+    };
+    if let Ok(zv) = st.zcash_vault.lock() {
+        info.zcash_network = zv.network_label.clone();
+        info.zcash_unified_address = zv.default_ua.clone();
+        info.zcash_ufvk = zv.ufvk.clone();
+        info.zcash_scanned_height = zv.last_scanned_height;
+        info.zcash_tip_height = zv.tip_height;
+        info.zcash_scanner_connected = zv.scanner_connected;
+    }
+    Ok(Json(info))
+}
+
+async fn handle_escrow_zcash_address(
+    State(st): State<PqHttpState>,
+    axum::extract::Query(q): axum::extract::Query<ZcashAddressQuery>,
+) -> std::result::Result<Json<crate::zcash_scanner::ZcashUserAddressInfo>, (StatusCode, String)> {
+    let mut zv = st
+        .zcash_vault
         .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(build_escrow_info(&g)))
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "zcash vault lock poisoned".to_string()))?;
+    let info = zv
+        .get_or_register_user_address(&q.recipient)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(info))
 }
 
 /// Allocate a strictly monotonic WOTS+C proxy view (NEVER wraps `% 32` / NEVER reuses a one-time key!)
@@ -5307,9 +5350,37 @@ pub async fn run_simplex_node(
         val_roots_buf.extend_from_slice(&id.epoch_root);
     }
     let validator_pq_root = blake3_hash(b"penumbra2-validator-pq-epoch-root", &val_roots_buf);
-    let zcash_frost =
-        ZcashFrostCommittee::run_quantum_recoverable_dkg(0, stake_allocation.clone())
-            .map_err(|e| anyhow!("zcash QR frost DKG: {e}"))?;
+    let zcash_network_env =
+        std::env::var("ZCASH_NETWORK").unwrap_or_else(|_| "test".to_string());
+    let default_zidecar_url = if zcash_network_env.eq_ignore_ascii_case("main")
+        || zcash_network_env.eq_ignore_ascii_case("mainnet")
+    {
+        "http://10.7.0.201:50051".to_string()
+    } else {
+        "http://10.7.0.202:50051".to_string()
+    };
+    let zcash_zidecar_url =
+        std::env::var("ZCASH_ZIDECAR_URL").unwrap_or(default_zidecar_url);
+    let zcash_vault_rt = crate::zcash_scanner::ZcashVaultRuntime::load_or_create(
+        &data_dir,
+        &zcash_network_env,
+        zcash_zidecar_url.clone(),
+    )
+    .map_err(|e| anyhow!("init persisted Zcash Orchard vault: {e}"))?;
+    tracing::info!(
+        zcash_network = %zcash_vault_rt.network_label,
+        zcash_ua = %zcash_vault_rt.default_ua,
+        zidecar_url = %zcash_vault_rt.zidecar_url,
+        routes = zcash_vault_rt.routes.len(),
+        "loaded persisted Zcash Orchard custody vault"
+    );
+    let zcash_frost = ZcashFrostCommittee::from_orchard_sk(
+        0,
+        stake_allocation.clone(),
+        zcash_vault_rt.sk,
+    )
+    .map_err(|e| anyhow!("zcash QR frost DKG: {e}"))?;
+    let zcash_vault = Arc::new(Mutex::new(zcash_vault_rt));
     let bitcoin_frost = BitcoinTaprootCommittee::run_quantum_recoverable_dkg(
         0,
         stake_allocation.clone(),
@@ -6946,8 +7017,252 @@ pub async fn run_simplex_node(
         .into_axum_router()
         .layer(CorsLayer::permissive());
 
+    let scanner_bridge = pq_bridge.clone();
+    let scanner_vault = zcash_vault.clone();
+    let scanner_pq_path = data_dir.join("pq_pool_state.postcard");
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            let (zidecar_url, last_scanned, ivk_ext, network_label) = match scanner_vault.lock() {
+                Ok(zv) => (
+                    zv.zidecar_url.clone(),
+                    zv.last_scanned_height,
+                    zv.ivk_ext.clone(),
+                    zv.network_label.clone(),
+                ),
+                Err(_) => break,
+            };
+            let tip = match crate::zcash_scanner::zidecar_get_tip(&zidecar_url).await {
+                Ok((h, _)) => h,
+                Err(e) => {
+                    if let Ok(mut zv) = scanner_vault.lock() {
+                        zv.scanner_connected = false;
+                        zv.last_error = Some(e);
+                    }
+                    continue;
+                }
+            };
+            // On first boot of a fresh vault, start scanning near the current tip (last 20 blocks).
+            let start = if last_scanned == 0 {
+                tip.saturating_sub(20).max(1)
+            } else {
+                last_scanned.saturating_add(1)
+            };
+            if let Ok(mut zv) = scanner_vault.lock() {
+                zv.tip_height = tip;
+                zv.scanner_connected = true;
+                zv.last_error = None;
+                if last_scanned == 0 {
+                    zv.last_scanned_height = start.saturating_sub(1);
+                    let _ = zv.save();
+                }
+            }
+            if start > tip {
+                continue;
+            }
+            let end = start.saturating_add(199).min(tip);
+            let blocks =
+                match crate::zcash_scanner::zidecar_get_compact_blocks(&zidecar_url, start, end)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if let Ok(mut zv) = scanner_vault.lock() {
+                            zv.last_error = Some(e);
+                        }
+                        continue;
+                    }
+                };
+
+            let mut decrypted = Vec::new();
+            for blk in &blocks {
+                for act in &blk.actions {
+                    if let Some(d) = crate::zcash_scanner::decrypt_compact_action(
+                        &ivk_ext, act, blk.height, false,
+                    ) {
+                        decrypted.push(d);
+                    }
+                }
+                for act in &blk.ironwood_actions {
+                    if let Some(d) = crate::zcash_scanner::decrypt_compact_action(
+                        &ivk_ext, act, blk.height, true,
+                    ) {
+                        decrypted.push(d);
+                    }
+                }
+            }
+
+            let mut minted_any = false;
+            for dep in decrypted {
+                let nf_hex = hex::encode(dep.nullifier);
+                let recipient_pq_addr = match scanner_vault.lock() {
+                    Ok(zv) => {
+                        if zv.seen_nullifiers.contains(&nf_hex) {
+                            continue;
+                        }
+                        match zv.routes.get(&dep.recipient_raw) {
+                            Some(addr) => addr.clone(),
+                            None => continue,
+                        }
+                    }
+                    Err(_) => break,
+                };
+                let Some(pq_addr) =
+                    penumbra_pq_pool::PqAddress::from_penumbra2_string(&recipient_pq_addr)
+                else {
+                    tracing::warn!(
+                        recipient = %recipient_pq_addr,
+                        "zcash scanner: skipping deposit for invalid Penumbra PQ address"
+                    );
+                    continue;
+                };
+                let rseed = blake3_hash(b"penumbra2-zcash-deposit-rseed-v1", &dep.nullifier);
+                let note = penumbra_pq_pool::PqNote::new(
+                    asset_id_from_denom("opZEC"),
+                    dep.value_zat,
+                    pq_addr,
+                    rseed,
+                );
+                let cm = note.commitment();
+
+                let mint_outcome: Result<(u64, EscrowDepositReceipt), String> = (|| {
+                    let mut g = scanner_bridge
+                        .lock()
+                        .map_err(|_| "bridge lock poisoned".to_string())?;
+                    let chain_tag = "zcash-orchard".to_string();
+                    let replay_key = (chain_tag.clone(), nf_hex.clone());
+                    if g.seen_escrow_deposits.contains(&replay_key) {
+                        return Err("already minted".to_string());
+                    }
+                    let att = DepositAttestation {
+                        chain_tag: chain_tag.clone(),
+                        genesis_hash: if network_label == "main" {
+                            "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08"
+                                .to_string()
+                        } else {
+                            "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38"
+                                .to_string()
+                        },
+                        branch_id: dep.pool.to_string(),
+                        block_hash: hex::encode(dep.cmx),
+                        confirmations: tip.saturating_sub(dep.block_height).saturating_add(1) as i64,
+                        txid: nf_hex.clone(),
+                        amount: dep.value_zat,
+                        recipient_pq_addr: recipient_pq_addr.clone(),
+                    };
+                    let digest = att.digest();
+                    let epoch = g.pool.nullifiers.current_epoch;
+                    let total_power: u64 = g
+                        .proxy_registry
+                        .vaults
+                        .values()
+                        .map(|v| v.voting_power)
+                        .fold(0u64, |a, b| a.saturating_add(b));
+                    let authorized_indices: Vec<usize> = g
+                        .proxy_registry
+                        .vaults
+                        .keys()
+                        .copied()
+                        .filter(|&i| {
+                            g.proxy_registry
+                                .is_authorized(i, EscrowProxyScope::DEPOSIT_WATCH, epoch)
+                        })
+                        .collect();
+                    let (view, sigs, signed_power) =
+                        sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest);
+                    let cert = DepositQuorumCert {
+                        attestation: att,
+                        view,
+                        signatures: sigs,
+                    };
+                    verify_deposit_quorum_via_proxy(&cert, &g.proxy_registry, epoch)
+                        .map_err(|e| format!("proxy quorum failed: {e}"))?;
+                    g.security_budget
+                        .check_and_record_mint(false, dep.value_zat)
+                        .map_err(|e| e.to_string())?;
+                    let pos = g
+                        .pool
+                        .insert_bridge_note_commitment(cm)
+                        .map_err(|e| format!("pq pool insert failed: {e}"))?;
+                    g.seen_escrow_deposits.insert(replay_key);
+                    let receipt = EscrowDepositReceipt {
+                        chain: chain_tag,
+                        l1_txid: nf_hex.clone(),
+                        amount: dep.value_zat,
+                        recipient_pq_addr: recipient_pq_addr.clone(),
+                        attestation_digest: hex::encode(digest),
+                        quorum_voting_power: signed_power,
+                        total_voting_power: total_power,
+                        verified_via_proxy_nft: true,
+                        timestamp_ms: now_unix_ms(),
+                    };
+                    g.deposits.insert(0, receipt.clone());
+                    g.deposits.truncate(50);
+                    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+                        let tmp = scanner_pq_path.with_extension("postcard.tmp");
+                        if std::fs::write(&tmp, &bytes).is_ok() {
+                            let _ = std::fs::rename(&tmp, &scanner_pq_path);
+                        }
+                    }
+                    Ok((pos, receipt))
+                })();
+
+                match mint_outcome {
+                    Ok((pos, _)) => {
+                        minted_any = true;
+                        tracing::info!(
+                            zcash_height = dep.block_height,
+                            pool = dep.pool,
+                            value_zat = dep.value_zat,
+                            pq_position = pos,
+                            recipient = %recipient_pq_addr,
+                            "minted real shielded opZEC note from live Zcash transaction"
+                        );
+                        if let Ok(mut zv) = scanner_vault.lock() {
+                            let znet = zv.network_label.clone();
+                            zv.seen_nullifiers.insert(nf_hex.clone());
+                            zv.minted_notes
+                                .push(crate::zcash_scanner::ZcashMintedNoteRecord {
+                                    recipient_pq_addr,
+                                    zcash_network: znet,
+                                    zcash_pool: dep.pool.to_string(),
+                                    zcash_block_height: dep.block_height,
+                                    zcash_nullifier_hex: nf_hex,
+                                    zcash_cmx_hex: hex::encode(dep.cmx),
+                                    value_zat: dep.value_zat,
+                                    asset: "opZEC".to_string(),
+                                    pq_position: pos,
+                                    pq_commitment_hex: hex::encode(cm),
+                                    pq_rseed_hex: hex::encode(rseed),
+                                    minted_at_ms: now_unix_ms(),
+                                });
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            zcash_height = dep.block_height,
+                            error = %e,
+                            "zcash scanner: skipped deposit mint"
+                        );
+                    }
+                }
+            }
+
+            if let Ok(mut zv) = scanner_vault.lock() {
+                if end > zv.last_scanned_height {
+                    zv.last_scanned_height = end;
+                    if minted_any || end % 20 == 0 || end == tip {
+                        let _ = zv.save();
+                    }
+                }
+            }
+        }
+    });
+
     let pq_http_state = PqHttpState {
         bridge: pq_bridge,
+        zcash_vault,
         pq_submit: pq_tx_sender,
         v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
@@ -6962,6 +7277,7 @@ pub async fn run_simplex_node(
         .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))
         .route("/zoda_verify_latest", get(handle_pq_zoda_verify_latest))
         .route("/escrow/info", get(handle_escrow_info))
+        .route("/escrow/zcash-address", get(handle_escrow_zcash_address))
         .route("/escrow/deposit", post(handle_escrow_deposit))
         .route("/escrow/withdraw", post(handle_escrow_withdraw))
         .route("/escrow/room/open", post(handle_escrow_room_open))

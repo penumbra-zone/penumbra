@@ -1524,6 +1524,20 @@ impl PqShieldedPool {
         Ok(pos)
     }
 
+    /// Insert a consensus-verified L1 bridge deposit note commitment (e.g. Zcash Orchard -> opZEC)
+    /// into the PQ shielded pool Merkle tree and record the new anchor root.
+    pub fn insert_bridge_note_commitment(
+        &mut self,
+        note_commitment: Hash32,
+    ) -> Result<u64, PqPoolError> {
+        let pos = self
+            .state_tree
+            .try_insert(note_commitment)
+            .ok_or(PqPoolError::TreeFull)?;
+        self.record_anchor(self.state_tree.root());
+        Ok(pos)
+    }
+
     pub fn record_batch_swap_output(&mut self, bsod: &BatchSwapOutputData) -> u64 {
         self.swap_outputs.record(bsod)
     }

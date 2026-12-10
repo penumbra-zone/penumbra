@@ -58,6 +58,7 @@ metrics-tracing-context          = { workspace = true }
 metrics-util                     = "0.18.0"
 mime_guess                       = "2"
 once_cell                        = { workspace = true }
+orchard                          = { package = "zakura-orchard", version = "=1.0.0", default-features = false, features = ["std"] }
 pbjson-types                     = { workspace = true }
 penumbra-consensus-simplex       = { workspace = true }
 penumbra-pq-pool                 = { workspace = true }
@@ -118,6 +119,9 @@ tower-http = { workspace = true, features = ["cors", "trace"] }
 tower-service = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "ansi"] }
+zcash_address = { version = "0.13", default-features = false }
+zcash_note_encryption = "0.4"
+zcash_protocol = { version = "0.10", default-features = false }
 url = { workspace = true }
 zip = "0.6"
 

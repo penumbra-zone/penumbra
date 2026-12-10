@@ -396,7 +396,24 @@ impl ZcashFrostCommittee {
         if num_dealers == 0 {
             return Err(CustodyError::InvalidAllocation("no active validators".into()));
         }
-        let (sk, ask, ak, meta) = sample_distributed_orchard_sk(num_dealers);
+        let (sk, _, _, _) = sample_distributed_orchard_sk(num_dealers);
+        Self::from_orchard_sk(epoch, allocation, sk)
+    }
+
+    /// Deterministically reconstruct a Quantum-Recoverable stake-weighted Zcash Orchard
+    /// `67-of-100` committee from a persisted 32-byte Orchard `sk` so the committee's
+    /// Zcash Unified Address (`u1...` / `utest1...`) remains permanent across restarts.
+    pub fn from_orchard_sk(
+        epoch: u64,
+        allocation: StakeWeightedAllocation,
+        sk: [u8; 32],
+    ) -> Result<Self, CustodyError> {
+        if allocation.active_validators().is_empty() {
+            return Err(CustodyError::InvalidAllocation("no active validators".into()));
+        }
+        let (ask, ak, meta) = derive_orchard_qr_keys(&sk).ok_or_else(|| {
+            CustodyError::InvalidAllocation("invalid Orchard spending key sk".into())
+        })?;
         let qr_vault = Gf32ShamirVault::split_secret(epoch, &sk, &allocation)?;
         let shares = split_pallas_ask_feldman(&ask, &ak, &allocation)?;
 
