@@ -5036,6 +5036,60 @@ struct TmJsonRpcRequest {
     params: serde_json::Value,
 }
 
+fn decode_tm_tx_param(raw: &str) -> anyhow::Result<Vec<u8>> {
+    use base64::Engine as _;
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(hex_part) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        return hex::decode(hex_part).map_err(|e| anyhow!("invalid hex tx: {e}"));
+    }
+    if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        return Ok(b);
+    }
+    hex::decode(trimmed).map_err(|e| anyhow!("invalid tx encoding (expected 0x-hex or base64): {e}"))
+}
+
+async fn handle_tm_broadcast(
+    st: &PqHttpState,
+    method: &str,
+    tx_param: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let tx_bytes = decode_tm_tx_param(tx_param)?;
+    let hash_hex = hex::encode_upper(Sha256::digest(&tx_bytes));
+    if method == "broadcast_tx_async" {
+        st.v1_submit
+            .send((tx_bytes, None))
+            .map_err(|_| anyhow!("simplex mempool closed"))?;
+        return Ok(serde_json::json!({
+            "code": 0,
+            "data": "",
+            "log": "",
+            "codespace": "",
+            "hash": hash_hex,
+        }));
+    }
+    let (tx, rx) = oneshot::channel();
+    st.v1_submit
+        .send((tx_bytes, Some(tx)))
+        .map_err(|_| anyhow!("simplex mempool closed"))?;
+    match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        Ok(Ok(Ok(()))) => Ok(serde_json::json!({
+            "code": 0,
+            "data": "",
+            "log": "",
+            "codespace": "",
+            "hash": hash_hex,
+        })),
+        Ok(Ok(Err(e))) => Ok(serde_json::json!({
+            "code": 1,
+            "data": "",
+            "log": e,
+            "codespace": "penumbra",
+            "hash": hash_hex,
+        })),
+        _ => Err(anyhow!("timed out waiting for Simplex block inclusion")),
+    }
+}
+
 async fn handle_tm_jsonrpc_post(
     State(st): State<PqHttpState>,
     Json(req): Json<TmJsonRpcRequest>,
@@ -5045,7 +5099,15 @@ async fn handle_tm_jsonrpc_post(
     } else {
         req.id
     };
-    let result = {
+    let result = if req.method == "broadcast_tx_sync" || req.method == "broadcast_tx_async" {
+        let tx_str = req
+            .params
+            .get("tx")
+            .and_then(|v| v.as_str())
+            .or_else(|| req.params.get(0).and_then(|v| v.as_str()))
+            .unwrap_or("");
+        handle_tm_broadcast(&st, &req.method, tx_str).await
+    } else {
         match st.bridge.lock() {
             Ok(g) => g.tm_bridge.dispatch_tm_rpc(&req.method, &req.params),
             Err(_) => Err(anyhow!("bridge lock poisoned")),
@@ -5074,8 +5136,11 @@ async fn handle_tm_jsonrpc_get(
     axum::extract::Path(method): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Json<serde_json::Value> {
-    let params_val = serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({}));
-    let result = {
+    let result = if method == "broadcast_tx_sync" || method == "broadcast_tx_async" {
+        let tx_str = params.get("tx").map(String::as_str).unwrap_or("");
+        handle_tm_broadcast(&st, &method, tx_str).await
+    } else {
+        let params_val = serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({}));
         match st.bridge.lock() {
             Ok(g) => g.tm_bridge.dispatch_tm_rpc(&method, &params_val),
             Err(_) => Err(anyhow!("bridge lock poisoned")),

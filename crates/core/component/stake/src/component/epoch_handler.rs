@@ -338,9 +338,16 @@ pub trait EpochHandler: StateWriteExt + ConsensusIndexRead {
             "computing base rate for the upcoming epoch"
         );
 
-        let base_reward_rate =
+        let base_reward_rate = if total_active_stake_previous_epoch == Amount::zero() {
+            tracing::warn!(
+                ?issuance_budget_for_epoch,
+                "total active classical stake is zero at epoch boundary (Simplex PQ validator mode); using 0 base reward rate"
+            );
+            U128x128::from(0u64)
+        } else {
             U128x128::ratio(issuance_budget_for_epoch, total_active_stake_previous_epoch)
-                .expect("total active stake is nonzero");
+                .expect("total active stake is nonzero")
+        };
         let base_reward_rate: Amount = (base_reward_rate * *BPS_SQUARED_SCALING_FACTOR)
             .expect("base reward rate is around one")
             .round_down()
