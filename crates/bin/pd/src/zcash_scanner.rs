@@ -123,6 +123,8 @@ pub struct ZcashMintedNoteRecord {
     pub pq_position: u64,
     pub pq_commitment_hex: String,
     pub pq_rseed_hex: String,
+    #[serde(default)]
+    pub pq_note_hex: String,
     pub minted_at_ms: u64,
 }
 

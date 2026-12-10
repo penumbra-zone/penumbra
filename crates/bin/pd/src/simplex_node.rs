@@ -7235,6 +7235,9 @@ pub async fn run_simplex_node(
                                     pq_position: pos,
                                     pq_commitment_hex: hex::encode(cm),
                                     pq_rseed_hex: hex::encode(rseed),
+                                    pq_note_hex: postcard::to_allocvec(&note)
+                                        .map(hex::encode)
+                                        .unwrap_or_default(),
                                     minted_at_ms: now_unix_ms(),
                                 });
                         }
