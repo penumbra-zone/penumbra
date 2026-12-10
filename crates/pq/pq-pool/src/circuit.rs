@@ -830,6 +830,94 @@ impl PqR1csBuilder {
                         inflows.entry(*asset_id).or_default().push(total);
                     }
                 }
+                ExternalValueFlow::LoanOfferOpen {
+                    asset_id,
+                    amount,
+                    loan_offer_nft_id,
+                    ..
+                } => {
+                    assets.insert(*asset_id);
+                    outflows.entry(*asset_id).or_default().push(*amount);
+                    assets.insert(*loan_offer_nft_id);
+                    inflows.entry(*loan_offer_nft_id).or_default().push(1);
+                }
+                ExternalValueFlow::LoanOfferCancel {
+                    loan_offer_nft_id,
+                    asset_id,
+                    refund_amount,
+                    ..
+                } => {
+                    assets.insert(*loan_offer_nft_id);
+                    outflows.entry(*loan_offer_nft_id).or_default().push(1);
+                    assets.insert(*asset_id);
+                    inflows.entry(*asset_id).or_default().push(*refund_amount);
+                }
+                ExternalValueFlow::MarginPositionOpen {
+                    collateral_asset_id,
+                    collateral_amount,
+                    position_nft_id,
+                    ..
+                } => {
+                    assets.insert(*collateral_asset_id);
+                    outflows
+                        .entry(*collateral_asset_id)
+                        .or_default()
+                        .push(*collateral_amount);
+                    assets.insert(*position_nft_id);
+                    inflows.entry(*position_nft_id).or_default().push(1);
+                }
+                ExternalValueFlow::MarginPositionClose {
+                    position_nft_id,
+                    payout_asset_id,
+                    payout_amount,
+                    ..
+                } => {
+                    assets.insert(*position_nft_id);
+                    outflows.entry(*position_nft_id).or_default().push(1);
+                    if *payout_amount > 0 {
+                        assets.insert(*payout_asset_id);
+                        inflows
+                            .entry(*payout_asset_id)
+                            .or_default()
+                            .push(*payout_amount);
+                    }
+                }
+                ExternalValueFlow::SyndicateSubscribe {
+                    quote_asset_id,
+                    quote_amount,
+                    share_asset_id,
+                    share_amount,
+                    ..
+                } => {
+                    assets.insert(*quote_asset_id);
+                    outflows
+                        .entry(*quote_asset_id)
+                        .or_default()
+                        .push(*quote_amount);
+                    assets.insert(*share_asset_id);
+                    inflows
+                        .entry(*share_asset_id)
+                        .or_default()
+                        .push(*share_amount);
+                }
+                ExternalValueFlow::SyndicateRedeem {
+                    share_asset_id,
+                    share_amount,
+                    quote_asset_id,
+                    quote_amount,
+                    ..
+                } => {
+                    assets.insert(*share_asset_id);
+                    outflows
+                        .entry(*share_asset_id)
+                        .or_default()
+                        .push(*share_amount);
+                    assets.insert(*quote_asset_id);
+                    inflows
+                        .entry(*quote_asset_id)
+                        .or_default()
+                        .push(*quote_amount);
+                }
                 ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
                 | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
                 | ExternalValueFlow::IbcV1Withdrawal { asset_id, amount, .. }

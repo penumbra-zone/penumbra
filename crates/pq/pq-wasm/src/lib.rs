@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 use penumbra_pq_pool::{
     asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
-    escrow_nft_asset_id, hex_decode_32, lpnft_closed_asset_id, lpnft_opened_asset_id,
-    lpnft_withdrawn_asset_id, unbonding_asset_id, verify_tx_independent, ExternalValueFlow,
+    escrow_nft_asset_id, hex_decode_32, loan_offer_nft_asset_id, lpnft_closed_asset_id,
+    lpnft_opened_asset_id, lpnft_withdrawn_asset_id, margin_position_nft_asset_id,
+    syndicate_token_hash, unbonding_asset_id, verify_tx_independent, ExternalValueFlow,
     GovVoteWitness, MerklePath, PqAddress, PqNote, PqSpendKey, PqSwapBody, PqTransaction,
     PqTransactionPlan, PqTxProver, SecurityProfile,
 };
@@ -1491,6 +1492,400 @@ pub fn pq_prove_escrow_zk_settle(
         "profile": profile,
         "party_a_note": party_a_dto,
         "party_b_note": party_b_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `ExternalValueFlow::LoanOfferOpen` in browser WASM: spends real lender principal
+/// and mints a shielded `LoanOfferNFT`.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_loan_offer_open(
+    seed_hex: &str,
+    note_json: &str,
+    witness_hex: &str,
+    amount: u64,
+    apr_bps: u32,
+    max_leverage_bps: u32,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, spend_note) = decode_note_dto(note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
+    if amount == 0 || spend_note.amount < total_needed {
+        return Err(err_js("insufficient shielded balance for lending offer"));
+    }
+
+    let offer_id = random_32();
+    let nft_id = loan_offer_nft_asset_id(&offer_id);
+    let nft_note = PqNote::new(nft_id, 1, sk.address(0), random_32());
+    let change = spend_note.amount - total_needed;
+    let mut outputs = vec![nft_note.clone()];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(spend_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let mut external_flows = vec![ExternalValueFlow::LoanOfferOpen {
+        offer_id,
+        asset_id: spend_note.asset_id,
+        amount,
+        apr_bps,
+        max_leverage_bps,
+        loan_offer_nft_id: nft_id,
+    }];
+    if fee > 0 {
+        external_flows.push(ExternalValueFlow::Fee {
+            asset_id: spend_note.asset_id,
+            amount: fee,
+        });
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: spend_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let nft_dto = encode_note_dto(&format!("loannft_{}", hex::encode(&offer_id[..8])), &nft_note, 0)?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "offer_id": hex::encode(offer_id),
+        "loan_offer_nft_note": nft_dto,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `ExternalValueFlow::LoanOfferCancel` in browser WASM: burns `LoanOfferNFT` and returns
+/// locked lender principal.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_loan_offer_cancel(
+    seed_hex: &str,
+    nft_note_json: &str,
+    witness_hex: &str,
+    offer_id_hex: &str,
+    asset_denom: &str,
+    refund_amount: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let offer_id = hex_decode_32(offer_id_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, nft_note) = decode_note_dto(nft_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let asset_id = asset_id_from_denom(asset_denom);
+    let refund_note = PqNote::new(asset_id, refund_amount, sk.address(0), random_32());
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: nft_note,
+            position: dto.position,
+        }],
+        outputs: vec![refund_note.clone()],
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::LoanOfferCancel {
+            offer_id,
+            loan_offer_nft_id: loan_offer_nft_asset_id(&offer_id),
+            asset_id,
+            refund_amount,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let refund_dto = encode_note_dto(asset_denom, &refund_note, 0)?;
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "refund_note": refund_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `ExternalValueFlow::MarginPositionOpen` in browser WASM: spends real collateral note,
+/// reserves real lender offer principal, and mints a shielded `MarginPosNFT`.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_margin_open(
+    seed_hex: &str,
+    collateral_note_json: &str,
+    witness_hex: &str,
+    offer_id_hex: &str,
+    collateral_amount: u64,
+    borrow_asset_denom: &str,
+    borrow_amount: u64,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let offer_id = hex_decode_32(offer_id_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, col_note) = decode_note_dto(collateral_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let total_needed = collateral_amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("collateral + fee overflow"))?;
+    if collateral_amount == 0 || borrow_amount == 0 || col_note.amount < total_needed {
+        return Err(err_js("insufficient shielded balance for margin collateral"));
+    }
+
+    let position_id = random_32();
+    let nft_id = margin_position_nft_asset_id(&position_id);
+    let nft_note = PqNote::new(nft_id, 1, sk.address(0), random_32());
+    let change = col_note.amount - total_needed;
+    let mut outputs = vec![nft_note.clone()];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(col_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let mut external_flows = vec![ExternalValueFlow::MarginPositionOpen {
+        position_id,
+        offer_id,
+        collateral_asset_id: col_note.asset_id,
+        collateral_amount,
+        borrow_asset_id: asset_id_from_denom(borrow_asset_denom),
+        borrow_amount,
+        position_nft_id: nft_id,
+    }];
+    if fee > 0 {
+        external_flows.push(ExternalValueFlow::Fee {
+            asset_id: col_note.asset_id,
+            amount: fee,
+        });
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: col_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let nft_dto = encode_note_dto(&format!("marginnft_{}", hex::encode(&position_id[..8])), &nft_note, 0)?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "position_id": hex::encode(position_id),
+        "position_nft_note": nft_dto,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `ExternalValueFlow::MarginPositionClose` in browser WASM: burns `MarginPosNFT` and
+/// mints settled collateral payout back to the borrower's shielded wallet.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_margin_close(
+    seed_hex: &str,
+    pos_nft_note_json: &str,
+    witness_hex: &str,
+    position_id_hex: &str,
+    payout_asset_denom: &str,
+    payout_amount: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let position_id = hex_decode_32(position_id_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, nft_note) = decode_note_dto(pos_nft_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let payout_asset_id = asset_id_from_denom(payout_asset_denom);
+
+    let mut outputs = Vec::new();
+    let mut payout_dto = None;
+    if payout_amount > 0 {
+        let pn = PqNote::new(payout_asset_id, payout_amount, sk.address(0), random_32());
+        payout_dto = Some(encode_note_dto(payout_asset_denom, &pn, 0)?);
+        outputs.push(pn);
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: nft_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::MarginPositionClose {
+            position_id,
+            position_nft_id: margin_position_nft_asset_id(&position_id),
+            payout_asset_id,
+            payout_amount,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "payout_note": payout_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `ExternalValueFlow::SyndicateSubscribe` in browser WASM: spends real shielded quote
+/// asset into a Syndicate's keyless on-chain treasury and mints real shielded Syndicate shares!
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_syndicate_subscribe(
+    seed_hex: &str,
+    quote_note_json: &str,
+    witness_hex: &str,
+    token_id: &str,
+    share_symbol: &str,
+    quote_amount: u64,
+    share_amount: u64,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, quote_note) = decode_note_dto(quote_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let total_needed = quote_amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("quote + fee overflow"))?;
+    if quote_amount == 0 || share_amount == 0 || quote_note.amount < total_needed {
+        return Err(err_js("insufficient shielded balance for syndicate subscription"));
+    }
+
+    let token_id_hash = syndicate_token_hash(token_id);
+    let share_denom = share_symbol.trim();
+    let share_asset_id = asset_id_from_denom(share_denom);
+    let share_note = PqNote::new(share_asset_id, share_amount, sk.address(0), random_32());
+    let change = quote_note.amount - total_needed;
+    let mut outputs = vec![share_note.clone()];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(quote_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let mut external_flows = vec![ExternalValueFlow::SyndicateSubscribe {
+        token_id_hash,
+        quote_asset_id: quote_note.asset_id,
+        quote_amount,
+        share_asset_id,
+        share_amount,
+    }];
+    if fee > 0 {
+        external_flows.push(ExternalValueFlow::Fee {
+            asset_id: quote_note.asset_id,
+            amount: fee,
+        });
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: quote_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let share_dto = encode_note_dto(share_denom, &share_note, 0)?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "token_id_hash": hex::encode(token_id_hash),
+        "share_note": share_dto,
+        "change_note": change_dto,
     }))
     .map_err(err_js)
 }

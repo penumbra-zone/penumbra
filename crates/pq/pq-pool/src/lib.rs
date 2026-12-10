@@ -13,8 +13,9 @@ pub use circuit::{PqR1csBuilder, R1csZeroCheckProof};
 pub use keys::{
     asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
     derive_canonical_nullifier, derive_epoch_nullifier, derive_gov_vote_nullifier,
-    escrow_nft_asset_id, lpnft_closed_asset_id, lpnft_opened_asset_id, lpnft_withdrawn_asset_id,
-    position_id_from_nonce, unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth,
+    escrow_nft_asset_id, loan_offer_nft_asset_id, lpnft_closed_asset_id, lpnft_opened_asset_id,
+    lpnft_withdrawn_asset_id, margin_position_nft_asset_id, position_id_from_nonce,
+    syndicate_token_hash, unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth,
     Nullifier, PqAddress, PqNote, PqSpendKey,
 };
 pub use memo::{
@@ -22,7 +23,8 @@ pub use memo::{
 };
 pub use pool::{
     DutchAuctionRecord, GovTally, PendingFrostWithdrawal, PendingIbcV1Packet, PendingIbcV2Packet,
-    PqShieldedPool, ShieldedEscrowRecord, VerifiedZkVmVerdict,
+    PqShieldedPool, ShieldedEscrowRecord, ShieldedLoanOfferRecord, ShieldedMarginPositionRecord,
+    VerifiedZkVmVerdict,
 };
 pub use tree::{
     merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,
@@ -966,5 +968,239 @@ mod tests {
             &alice,
         );
         assert!(matches!(bad_ibc_res, Err(PqPoolError::InvalidIbcFlow)));
+    }
+
+    #[test]
+    fn test_real_shielded_lending_margin_and_syndicate_solvency() {
+        let usdc = asset_id_from_denom("USDC");
+        let voc_share = asset_id_from_denom("VOC");
+        let lender = PqSpendKey::from_seed([0x31u8; 32]);
+        let borrower = PqSpendKey::from_seed([0x32u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        let prover = PqTxProver::new();
+
+        // Mint 200 USDC to lender, 100 USDC to borrower
+        let lender_usdc = PqNote::new(usdc, 200_000_000, lender.address(0), [1u8; 32]);
+        let borrower_usdc = PqNote::new(usdc, 100_000_000, borrower.address(0), [2u8; 32]);
+        let (seed_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![lender_usdc.clone(), borrower_usdc.clone()],
+                    swaps: vec![],
+                    external_flows: vec![
+                        ExternalValueFlow::PoolMigrateIn {
+                            asset_id: usdc,
+                            amount: 200_000_000,
+                            penumbra1_nullifier: [0xA1u8; 32],
+                        },
+                        ExternalValueFlow::PoolMigrateIn {
+                            asset_id: usdc,
+                            amount: 100_000_000,
+                            penumbra1_nullifier: [0xA2u8; 32],
+                        },
+                    ],
+                },
+                &pool.state_tree,
+                &lender,
+            )
+            .unwrap();
+        pool.apply_tx(&seed_tx).unwrap();
+
+        // 1. Lender locks 100 USDC into real LoanOfferOpen -> receives LoanOfferNFT + 100 USDC change
+        let offer_id = [0x44u8; 32];
+        let offer_nft_id = loan_offer_nft_asset_id(&offer_id);
+        let offer_nft = PqNote::new(offer_nft_id, 1, lender.address(0), [3u8; 32]);
+        let lender_change = PqNote::new(usdc, 100_000_000, lender.address(0), [4u8; 32]);
+        let (open_offer_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: lender_usdc,
+                        position: 0,
+                    }],
+                    outputs: vec![offer_nft.clone(), lender_change],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::LoanOfferOpen {
+                        offer_id,
+                        asset_id: usdc,
+                        amount: 100_000_000,
+                        apr_bps: 650,
+                        max_leverage_bps: 40_000,
+                        loan_offer_nft_id: offer_nft_id,
+                    }],
+                },
+                &pool.state_tree,
+                &lender,
+            )
+            .unwrap();
+        pool.apply_tx(&open_offer_tx).unwrap();
+        assert_eq!(pool.active_loan_offers[&offer_id].available(), 100_000_000);
+
+        // 2. Borrower locks 25 USDC collateral + borrows 75 USDC from offer_id -> receives MarginPosNFT
+        let pos_id = [0x55u8; 32];
+        let pos_nft_id = margin_position_nft_asset_id(&pos_id);
+        let pos_nft = PqNote::new(pos_nft_id, 1, borrower.address(0), [5u8; 32]);
+        let borrower_change = PqNote::new(usdc, 75_000_000, borrower.address(0), [6u8; 32]);
+        let (open_margin_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: borrower_usdc,
+                        position: 1,
+                    }],
+                    outputs: vec![pos_nft.clone(), borrower_change.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::MarginPositionOpen {
+                        position_id: pos_id,
+                        offer_id,
+                        collateral_asset_id: usdc,
+                        collateral_amount: 25_000_000,
+                        borrow_asset_id: usdc,
+                        borrow_amount: 75_000_000,
+                        position_nft_id: pos_nft_id,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        pool.apply_tx(&open_margin_tx).unwrap();
+        assert_eq!(pool.active_loan_offers[&offer_id].available(), 25_000_000);
+
+        // 3. Lender CANNOT cancel offer while 75 USDC is actively borrowed!
+        let (bad_cancel_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: offer_nft.clone(),
+                        position: 2,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 100_000_000, lender.address(0), [7u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::LoanOfferCancel {
+                        offer_id,
+                        loan_offer_nft_id: offer_nft_id,
+                        asset_id: usdc,
+                        refund_amount: 100_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &lender,
+            )
+            .unwrap();
+        assert!(pool.apply_tx(&bad_cancel_tx).is_err());
+
+        // 4. Borrower closes position (cannot mint > 25 USDC collateral; closing at 25 USDC succeeds)
+        let (close_margin_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: pos_nft,
+                        position: 4,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 25_000_000, borrower.address(0), [8u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::MarginPositionClose {
+                        position_id: pos_id,
+                        position_nft_id: pos_nft_id,
+                        payout_asset_id: usdc,
+                        payout_amount: 25_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        pool.apply_tx(&close_margin_tx).unwrap();
+        assert_eq!(pool.active_loan_offers[&offer_id].available(), 100_000_000);
+
+        // Now lender CAN cancel and reclaim 100 USDC cleanly!
+        let (ok_cancel_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: offer_nft,
+                        position: 2,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 100_000_000, lender.address(0), [9u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::LoanOfferCancel {
+                        offer_id,
+                        loan_offer_nft_id: offer_nft_id,
+                        asset_id: usdc,
+                        refund_amount: 100_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &lender,
+            )
+            .unwrap();
+        pool.apply_tx(&ok_cancel_tx).unwrap();
+        assert!(pool.cancelled_loan_offers.contains(&offer_id));
+
+        // 5. Real SyndicateSubscribe: borrower spends 50 USDC into $VOC keyless treasury & receives 50,000 VOC shares!
+        let voc_hash = syndicate_token_hash("voc_1602");
+        let voc_note = PqNote::new(voc_share, 50_000_000_000, borrower.address(0), [10u8; 32]);
+        let rem_usdc = PqNote::new(usdc, 25_000_000, borrower.address(0), [11u8; 32]);
+        let (sub_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: borrower_change,
+                        position: 5,
+                    }],
+                    outputs: vec![voc_note.clone(), rem_usdc],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::SyndicateSubscribe {
+                        token_id_hash: voc_hash,
+                        quote_asset_id: usdc,
+                        quote_amount: 50_000_000,
+                        share_asset_id: voc_share,
+                        share_amount: 50_000_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        pool.apply_tx(&sub_tx).unwrap();
+        assert_eq!(pool.syndicate_treasuries[&(voc_hash, usdc)], 50_000_000);
+        assert_eq!(pool.syndicate_shares_minted[&voc_hash], 50_000_000_000);
+
+        // Over-redemption (51 USDC > 50 USDC treasury) MUST fail!
+        let (over_redeem_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: voc_note,
+                        position: 8,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 51_000_000, borrower.address(0), [12u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::SyndicateRedeem {
+                        token_id_hash: voc_hash,
+                        share_asset_id: voc_share,
+                        share_amount: 50_000_000_000,
+                        quote_asset_id: usdc,
+                        quote_amount: 51_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        assert!(matches!(
+            pool.apply_tx(&over_redeem_tx),
+            Err(PqPoolError::BalanceMismatch)
+        ));
     }
 }

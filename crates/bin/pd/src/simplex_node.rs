@@ -564,6 +564,8 @@ struct LaunchSubscribeRequest {
     token_id: String,
     subscriber: Option<String>,
     quote_amount: u64,
+    #[serde(default)]
+    token_id_hash_hex: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -740,6 +742,15 @@ struct PqBridgeState {
     order_escrows: BTreeMap<String, [u8; 32]>,
     /// Prevents reusing the same on-chain `escrow_id` across two marketplace orders.
     linked_escrows: std::collections::HashSet<[u8; 32]>,
+    /// Maps margin engine `offer_id` (u64) -> on-chain shielded `LoanOfferOpen` `offer_id` (Hash32).
+    margin_offer_links: BTreeMap<u64, [u8; 32]>,
+    linked_loan_offers: std::collections::HashSet<[u8; 32]>,
+    /// Maps margin engine `position_id` (u64) -> on-chain shielded `MarginPositionOpen` `position_id` (Hash32).
+    margin_pos_links: BTreeMap<u64, [u8; 32]>,
+    linked_margin_positions: std::collections::HashSet<[u8; 32]>,
+    /// Tracks how much of `pool.syndicate_treasuries[(token_id_hash, quote_asset)]` has already been
+    /// credited into `launchpad` subscriptions so one on-chain tx cannot be claimed twice.
+    syndicate_treasury_accounted: BTreeMap<([u8; 32], [u8; 32]), u128>,
     registry: OnChainRegistry,
     chain_tape: Vec<ChainTapeEvent>,
     next_tape_id: u64,
@@ -2859,6 +2870,47 @@ async fn handle_launch_subscribe(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let quote_asset_str = g
+        .launchpad
+        .tokens
+        .get(&req.token_id)
+        .map(|t| t.quote_asset.clone())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".to_string()))?;
+    let tid_hash = penumbra_pq_pool::syndicate_token_hash(&req.token_id);
+    if let Some(ref h) = req.token_id_hash_hex {
+        if !h.trim().is_empty() {
+            let parsed = decode_hex_32(h).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            if parsed != tid_hash {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "token_id_hash_hex does not match target syndicate token_id".to_string(),
+                ));
+            }
+        }
+    }
+    let quote_asset_id = asset_id_from_denom(canonical_market_denom(&quote_asset_str));
+    let onchain_total = g
+        .pool
+        .syndicate_treasuries
+        .get(&(tid_hash, quote_asset_id))
+        .copied()
+        .unwrap_or(0);
+    let already_accounted = g
+        .syndicate_treasury_accounted
+        .get(&(tid_hash, quote_asset_id))
+        .copied()
+        .unwrap_or(0);
+    let uncredited = onchain_total.saturating_sub(already_accounted);
+    if uncredited < req.quote_amount as u128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Syndicate subscription must be funded by a real on-chain SyndicateSubscribe PqTransaction via Zafu (uncredited on-chain deposit: {}, required: {}).",
+                uncredited, req.quote_amount
+            ),
+        ));
+    }
+
     let height = g.height;
     let entry = g
         .launchpad
@@ -2869,6 +2921,9 @@ async fn handle_launch_subscribe(
             height,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    *g.syndicate_treasury_accounted
+        .entry((tid_hash, quote_asset_id))
+        .or_default() = already_accounted.saturating_add(req.quote_amount as u128);
     let tok = g
         .launchpad
         .tokens
@@ -2881,7 +2936,7 @@ async fn handle_launch_subscribe(
         &tok.symbol,
         &tok.quote_asset,
         format!(
-            "Subscribed {:.2} {} -> {} ${} shares",
+            "Shielded subscription {:.2} {} -> {} ${} shares (on-chain keyless treasury)",
             entry.quote_committed as f64 / 1_000_000.0,
             tok.quote_asset,
             entry.shares_allocated,
@@ -4199,11 +4254,15 @@ struct MarginOfferRequest {
     max_leverage_x: f64,
     #[serde(default)]
     term_days: u32,
+    #[serde(default)]
+    offer_id_hex: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
 struct MarginCancelOfferRequest {
     offer_id: u64,
+    #[serde(default)]
+    offer_id_hex: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -4216,6 +4275,8 @@ struct MarginOpenRequest {
     max_apr_bps: u32,
     #[serde(default)]
     owner_label: String,
+    #[serde(default)]
+    position_id_hex: Option<String>,
 }
 
 fn default_max_apr_bps() -> u32 {
@@ -4231,6 +4292,8 @@ struct MarginAddCollateralRequest {
 #[derive(serde::Deserialize)]
 struct MarginCloseRequest {
     position_id: u64,
+    #[serde(default)]
+    position_id_hex: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -4265,14 +4328,126 @@ async fn handle_margin_markets(
     Ok(Json(g.margin.snapshot()))
 }
 
+async fn handle_pq_solvency(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let offer_id_by_hash: BTreeMap<[u8; 32], u64> = g
+        .margin_offer_links
+        .iter()
+        .map(|(&k, &v)| (v, k))
+        .collect();
+    let pos_id_by_hash: BTreeMap<[u8; 32], u64> = g
+        .margin_pos_links
+        .iter()
+        .map(|(&k, &v)| (v, k))
+        .collect();
+    let loan_offers: Vec<serde_json::Value> = g
+        .pool
+        .active_loan_offers
+        .values()
+        .map(|o| {
+            serde_json::json!({
+                "offer_id_hex": hex::encode(o.offer_id),
+                "margin_offer_id": offer_id_by_hash.get(&o.offer_id).copied(),
+                "asset_id": hex::encode(o.asset_id),
+                "principal_locked": o.principal_locked,
+                "principal_borrowed": o.principal_borrowed,
+                "available": o.available(),
+                "apr_bps": o.apr_bps,
+                "max_leverage_bps": o.max_leverage_bps,
+            })
+        })
+        .collect();
+    let margin_positions: Vec<serde_json::Value> = g
+        .pool
+        .active_margin_positions
+        .values()
+        .map(|p| {
+            serde_json::json!({
+                "position_id_hex": hex::encode(p.position_id),
+                "margin_position_id": pos_id_by_hash.get(&p.position_id).copied(),
+                "offer_id_hex": hex::encode(p.offer_id),
+                "collateral_amount": p.collateral_amount,
+                "borrow_amount": p.borrow_amount,
+            })
+        })
+        .collect();
+    let treasuries: Vec<serde_json::Value> = g
+        .pool
+        .syndicate_treasuries
+        .iter()
+        .map(|((tid_h, asset_id), &bal)| {
+            serde_json::json!({
+                "token_id_hash": hex::encode(tid_h),
+                "quote_asset_id": hex::encode(asset_id),
+                "treasury_balance": bal,
+                "shares_minted": g.pool.syndicate_shares_minted.get(tid_h).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "height": g.height,
+        "note_count": g.pool.state_tree.len(),
+        "active_escrows": g.pool.active_escrows.len(),
+        "settled_escrows": g.pool.settled_escrows.len(),
+        "verified_zkvm_verdicts": g.pool.verified_zkvm_verdicts.len(),
+        "active_loan_offers": loan_offers,
+        "active_margin_positions": margin_positions,
+        "syndicate_treasuries": treasuries,
+    })))
+}
+
 async fn handle_margin_post_offer(
     State(st): State<PqHttpState>,
     Json(req): Json<MarginOfferRequest>,
 ) -> std::result::Result<Json<MarginSnapshot>, (StatusCode, String)> {
+    let offer_hex = req.offer_id_hex.as_deref().map(str::trim).unwrap_or("");
+    if offer_hex.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Lending offer must be funded by a real on-chain LoanOfferOpen PqTransaction via Zafu."
+                .to_string(),
+        ));
+    }
+    let onchain_offer_id = decode_hex_32(offer_hex).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
     let mut g = st
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.linked_loan_offers.contains(&onchain_offer_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "On-chain offer_id_hex is already linked to an active lending offer.".to_string(),
+        ));
+    }
+    let expected_asset = asset_id_from_denom(canonical_market_denom(&req.lend_asset));
+    let onchain = g
+        .pool
+        .active_loan_offers
+        .get(&onchain_offer_id)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "On-chain loan offer not found in active_loan_offers; submit LoanOfferOpen PqTransaction first."
+                    .to_string(),
+            )
+        })?;
+    if onchain.asset_id != expected_asset || onchain.principal_locked < req.amount_micro {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "On-chain LoanOfferOpen mismatch: locked {} units, requested {}.",
+                onchain.principal_locked, req.amount_micro
+            ),
+        ));
+    }
+
     let height = g.height;
     let offer = g
         .margin
@@ -4287,13 +4462,16 @@ async fn handle_margin_post_offer(
             height,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.margin_offer_links.insert(offer.offer_id, onchain_offer_id);
+    g.linked_loan_offers.insert(onchain_offer_id);
     push_tape(
         &mut g,
         "lending",
         &offer.market_id,
         &offer.lend_asset,
         format!(
-            "Lender @{} offered {:.2} {} at {:.2}% APR (max {:.1}x)",
+            "Shielded LoanOffer {} · @{} locked {:.2} {} at {:.2}% APR (max {:.1}x)",
+            hex::encode(&onchain_offer_id[..6]),
             offer.lender_label,
             offer.available_micro as f64 / 1_000_000.0,
             offer.lend_asset,
@@ -4313,6 +4491,27 @@ async fn handle_margin_cancel_offer(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if let Some(onchain_id) = g.margin_offer_links.get(&req.offer_id).copied() {
+        if !g.pool.cancelled_loan_offers.contains(&onchain_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "On-chain loan offer {} must be cancelled via LoanOfferCancel PqTransaction in Zafu first.",
+                    hex::encode(&onchain_id[..8])
+                ),
+            ));
+        }
+    } else if let Some(ref h) = req.offer_id_hex {
+        if !h.trim().is_empty() {
+            let parsed = decode_hex_32(h).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            if !g.pool.cancelled_loan_offers.contains(&parsed) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Provided on-chain offer_id_hex is not cancelled yet.".to_string(),
+                ));
+            }
+        }
+    }
     let _ = g
         .margin
         .cancel_offer(req.offer_id)
@@ -4324,10 +4523,48 @@ async fn handle_margin_open(
     State(st): State<PqHttpState>,
     Json(req): Json<MarginOpenRequest>,
 ) -> std::result::Result<Json<MarginSnapshot>, (StatusCode, String)> {
+    let pos_hex = req.position_id_hex.as_deref().map(str::trim).unwrap_or("");
+    if pos_hex.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Margin position must be backed by a real on-chain MarginPositionOpen PqTransaction via Zafu."
+                .to_string(),
+        ));
+    }
+    let onchain_pos_id = decode_hex_32(pos_hex).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
     let mut g = st
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.linked_margin_positions.contains(&onchain_pos_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "On-chain position_id_hex is already linked to a margin position.".to_string(),
+        ));
+    }
+    let onchain = g
+        .pool
+        .active_margin_positions
+        .get(&onchain_pos_id)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "On-chain margin position not found in active_margin_positions; submit MarginPositionOpen PqTransaction first."
+                    .to_string(),
+            )
+        })?;
+    if onchain.collateral_amount < req.margin_micro {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "On-chain collateral underfunded: locked {}, requested {}.",
+                onchain.collateral_amount, req.margin_micro
+            ),
+        ));
+    }
+
     let height = g.height;
     let (pos, syn_fee) = g
         .margin
@@ -4341,6 +4578,8 @@ async fn handle_margin_open(
             height,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.margin_pos_links.insert(pos.id, onchain_pos_id);
+    g.linked_margin_positions.insert(onchain_pos_id);
     if let Some((ref tid, fee_share)) = syn_fee {
         if fee_share > 0 {
             let _ = g.launchpad.credit_storefront_revenue(tid, fee_share);
@@ -4359,10 +4598,11 @@ async fn handle_margin_open(
         &pos.market_id,
         &pos.debt_asset,
         format!(
-            "Opened {:.1}x {} #{} ({:.2} collateral, {:.2}% APR, {} lender(s))",
+            "Shielded {:.1}x {} #{} [{}] ({:.2} collateral, {:.2}% APR, {} lender(s))",
             pos.leverage_x,
             label,
             pos.id,
+            hex::encode(&onchain_pos_id[..6]),
             pos.margin_micro as f64 / 1_000_000.0,
             pos.blended_apr_bps as f64 / 100.0,
             pos.matched_loans.len(),
@@ -4395,6 +4635,27 @@ async fn handle_margin_close(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if let Some(onchain_id) = g.margin_pos_links.get(&req.position_id).copied() {
+        if !g.pool.closed_margin_positions.contains(&onchain_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "On-chain margin position {} must be closed via MarginPositionClose PqTransaction in Zafu first.",
+                    hex::encode(&onchain_id[..8])
+                ),
+            ));
+        }
+    } else if let Some(ref h) = req.position_id_hex {
+        if !h.trim().is_empty() {
+            let parsed = decode_hex_32(h).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            if !g.pool.closed_margin_positions.contains(&parsed) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Provided on-chain position_id_hex is not closed yet.".to_string(),
+                ));
+            }
+        }
+    }
     let height = g.height;
     let closed = g
         .margin
@@ -4406,7 +4667,7 @@ async fn handle_margin_close(
         &closed.market_id,
         &closed.debt_asset,
         format!(
-            "Closed vault #{} PnL {:+.2} · lenders repaid principal + interest",
+            "Closed shielded vault #{} PnL {:+.2} · lenders repaid principal + interest",
             closed.id,
             closed.realized_pnl_micro as f64 / 1_000_000.0,
         ),
@@ -5877,6 +6138,11 @@ pub async fn run_simplex_node(
         marketplace,
         order_escrows: BTreeMap::new(),
         linked_escrows: std::collections::HashSet::new(),
+        margin_offer_links: BTreeMap::new(),
+        linked_loan_offers: std::collections::HashSet::new(),
+        margin_pos_links: BTreeMap::new(),
+        linked_margin_positions: std::collections::HashSet::new(),
+        syndicate_treasury_accounted: BTreeMap::new(),
         registry,
         chain_tape: initial_tape,
         next_tape_id,
@@ -6214,6 +6480,66 @@ pub async fn run_simplex_node(
                                                                 hex::encode(&escrow_id[..6]),
                                                                 party_a_payout,
                                                                 party_b_payout
+                                                            ),
+                                                            None,
+                                                        );
+                                                    }
+                                                    ExternalValueFlow::LoanOfferOpen {
+                                                        offer_id,
+                                                        amount,
+                                                        apr_bps,
+                                                        ..
+                                                    } => {
+                                                        push_tape(
+                                                            &mut g,
+                                                            "lending",
+                                                            &hex::encode(&offer_id[..6]),
+                                                            "PQ",
+                                                            format!(
+                                                                "On-chain LoanOfferOpen {} ({} locked @ {:.2}% APR)",
+                                                                hex::encode(&offer_id[..6]),
+                                                                amount,
+                                                                *apr_bps as f64 / 100.0
+                                                            ),
+                                                            None,
+                                                        );
+                                                    }
+                                                    ExternalValueFlow::MarginPositionOpen {
+                                                        position_id,
+                                                        collateral_amount,
+                                                        borrow_amount,
+                                                        ..
+                                                    } => {
+                                                        push_tape(
+                                                            &mut g,
+                                                            "margin",
+                                                            &hex::encode(&position_id[..6]),
+                                                            "PQ",
+                                                            format!(
+                                                                "On-chain MarginPositionOpen {} (col={}, borrow={})",
+                                                                hex::encode(&position_id[..6]),
+                                                                collateral_amount,
+                                                                borrow_amount
+                                                            ),
+                                                            None,
+                                                        );
+                                                    }
+                                                    ExternalValueFlow::SyndicateSubscribe {
+                                                        token_id_hash,
+                                                        quote_amount,
+                                                        share_amount,
+                                                        ..
+                                                    } => {
+                                                        push_tape(
+                                                            &mut g,
+                                                            "syndicate",
+                                                            &hex::encode(&token_id_hash[..6]),
+                                                            "PQ",
+                                                            format!(
+                                                                "On-chain SyndicateSubscribe {} (quote={}, shares={})",
+                                                                hex::encode(&token_id_hash[..6]),
+                                                                quote_amount,
+                                                                share_amount
                                                             ),
                                                             None,
                                                         );
@@ -6620,6 +6946,7 @@ pub async fn run_simplex_node(
         .route("/market/guild/register", post(handle_market_guild_register))
         .route("/market/governance/config", post(handle_market_gov_config))
         .route("/pq/escrows", get(handle_pq_escrows))
+        .route("/pq/solvency", get(handle_pq_solvency))
         .route("/pq/escrow/zkvm/prove-poker", post(handle_zkvm_prove_poker))
         .route("/pq/escrow/zkvm/verify-poker", post(handle_zkvm_verify_poker))
         .route("/market/juror/register", post(handle_market_juror_register))

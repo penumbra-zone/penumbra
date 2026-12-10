@@ -163,6 +163,36 @@ pub struct VerifiedZkVmVerdict {
     pub party_b_payout: u64,
 }
 
+/// Active real shielded P2P lending offer locked inside `penumbra-2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShieldedLoanOfferRecord {
+    pub offer_id: Hash32,
+    pub asset_id: AssetId,
+    pub principal_locked: u64,
+    pub principal_borrowed: u64,
+    pub apr_bps: u32,
+    pub max_leverage_bps: u32,
+    pub loan_offer_nft_id: AssetId,
+}
+
+impl ShieldedLoanOfferRecord {
+    pub fn available(&self) -> u64 {
+        self.principal_locked.saturating_sub(self.principal_borrowed)
+    }
+}
+
+/// Active real shielded isolated margin position backed by real collateral + lender reserve.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShieldedMarginPositionRecord {
+    pub position_id: Hash32,
+    pub offer_id: Hash32,
+    pub collateral_asset_id: AssetId,
+    pub collateral_amount: u64,
+    pub borrow_asset_id: AssetId,
+    pub borrow_amount: u64,
+    pub position_nft_id: AssetId,
+}
+
 /// Live `penumbra-2` post-quantum shielded pool state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqShieldedPool {
@@ -213,6 +243,22 @@ pub struct PqShieldedPool {
     /// Verified PolkaVM + Ligerito zkVM execution verdicts registered ONLY after proof verification.
     #[serde(default)]
     pub verified_zkvm_verdicts: BTreeMap<Hash32, VerifiedZkVmVerdict>,
+    /// Active & cancelled real shielded P2P lending offers (100% funded by real spent PQ notes!).
+    #[serde(default)]
+    pub active_loan_offers: BTreeMap<Hash32, ShieldedLoanOfferRecord>,
+    #[serde(default)]
+    pub cancelled_loan_offers: HashSet<Hash32>,
+    /// Active & closed real shielded isolated margin positions.
+    #[serde(default)]
+    pub active_margin_positions: BTreeMap<Hash32, ShieldedMarginPositionRecord>,
+    #[serde(default)]
+    pub closed_margin_positions: HashSet<Hash32>,
+    /// Real keyless on-chain Syndicate treasury reserves `(token_id_hash, quote_asset_id) -> balance`.
+    #[serde(default)]
+    pub syndicate_treasuries: BTreeMap<(Hash32, AssetId), u128>,
+    /// Real total shielded Syndicate shares minted per `token_id_hash`.
+    #[serde(default)]
+    pub syndicate_shares_minted: BTreeMap<Hash32, u128>,
     /// Native ICS-20 IBC v1 support directly inside the PQ shielded pool (zero v1 Groth16 needed!).
     #[serde(default)]
     pub ibcv1_received_packets: HashSet<(String, u64)>,
@@ -284,6 +330,12 @@ impl PqShieldedPool {
             active_escrows: BTreeMap::new(),
             settled_escrows: HashSet::new(),
             verified_zkvm_verdicts: BTreeMap::new(),
+            active_loan_offers: BTreeMap::new(),
+            cancelled_loan_offers: HashSet::new(),
+            active_margin_positions: BTreeMap::new(),
+            closed_margin_positions: HashSet::new(),
+            syndicate_treasuries: BTreeMap::new(),
+            syndicate_shares_minted: BTreeMap::new(),
             ibcv1_received_packets: HashSet::new(),
             ibcv1_refunded_packets: HashSet::new(),
             pending_ibcv1_packets: Vec::new(),
@@ -336,8 +388,89 @@ impl PqShieldedPool {
     /// Deserialize `PqShieldedPool` from postcard bytes, falling back seamlessly to older
     /// snapshot layouts so live testnet notes are never lost across upgrades.
     pub fn from_postcard_compat(bytes: &[u8]) -> Option<Self> {
-        if let Ok(v5) = postcard::from_bytes::<Self>(bytes) {
-            return Some(v5);
+        if let Ok(v6) = postcard::from_bytes::<Self>(bytes) {
+            return Some(v6);
+        }
+        #[derive(Deserialize)]
+        struct PqShieldedPoolV5 {
+            state_tree: PqStateTree,
+            nullifiers: TachyonNullifierAccumulator,
+            swap_outputs: BatchSwapOutputAccumulator,
+            valid_anchors: HashSet<Hash32>,
+            turnstile_caps: BTreeMap<AssetId, u64>,
+            turnstile_migrated: BTreeMap<AssetId, u64>,
+            penumbra1_spent_nfs: HashSet<Hash32>,
+            frost_received_deposits: HashSet<(String, Hash32)>,
+            pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
+            ibcv2_received_packets: HashSet<(u64, u64)>,
+            pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
+            next_ibcv2_sequence: u64,
+            claimed_swaps: HashSet<Hash32>,
+            closed_positions: HashSet<Hash32>,
+            withdrawn_positions: HashSet<Hash32>,
+            used_vote_nullifiers: HashSet<Hash32>,
+            gov_tallies: BTreeMap<u64, GovTally>,
+            delegated_by_validator: BTreeMap<Hash32, u128>,
+            active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
+            withdrawn_auctions: HashSet<Hash32>,
+            active_escrows: BTreeMap<Hash32, ShieldedEscrowRecord>,
+            settled_escrows: HashSet<Hash32>,
+            verified_zkvm_verdicts: BTreeMap<Hash32, VerifiedZkVmVerdict>,
+            ibcv1_received_packets: HashSet<(String, u64)>,
+            ibcv1_refunded_packets: HashSet<(String, u64)>,
+            pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
+            next_ibcv1_sequence: BTreeMap<String, u64>,
+            legacy_v1_frozen: bool,
+            turnstile_window_bps: u32,
+            turnstile_window_migrated: BTreeMap<AssetId, u64>,
+            turnstile_breaker_tripped: bool,
+            spent_canonical_nullifiers: HashSet<Nullifier>,
+            anchor_history: VecDeque<Hash32>,
+            min_security_profile: SecurityProfile,
+        }
+        if let Ok(v5) = postcard::from_bytes::<PqShieldedPoolV5>(bytes) {
+            return Some(Self {
+                state_tree: v5.state_tree,
+                nullifiers: v5.nullifiers,
+                swap_outputs: v5.swap_outputs,
+                valid_anchors: v5.valid_anchors,
+                turnstile_caps: v5.turnstile_caps,
+                turnstile_migrated: v5.turnstile_migrated,
+                penumbra1_spent_nfs: v5.penumbra1_spent_nfs,
+                frost_received_deposits: v5.frost_received_deposits,
+                pending_frost_withdrawals: v5.pending_frost_withdrawals,
+                ibcv2_received_packets: v5.ibcv2_received_packets,
+                pending_ibcv2_packets: v5.pending_ibcv2_packets,
+                next_ibcv2_sequence: v5.next_ibcv2_sequence,
+                claimed_swaps: v5.claimed_swaps,
+                closed_positions: v5.closed_positions,
+                withdrawn_positions: v5.withdrawn_positions,
+                used_vote_nullifiers: v5.used_vote_nullifiers,
+                gov_tallies: v5.gov_tallies,
+                delegated_by_validator: v5.delegated_by_validator,
+                active_auctions: v5.active_auctions,
+                withdrawn_auctions: v5.withdrawn_auctions,
+                active_escrows: v5.active_escrows,
+                settled_escrows: v5.settled_escrows,
+                verified_zkvm_verdicts: v5.verified_zkvm_verdicts,
+                active_loan_offers: BTreeMap::new(),
+                cancelled_loan_offers: HashSet::new(),
+                active_margin_positions: BTreeMap::new(),
+                closed_margin_positions: HashSet::new(),
+                syndicate_treasuries: BTreeMap::new(),
+                syndicate_shares_minted: BTreeMap::new(),
+                ibcv1_received_packets: v5.ibcv1_received_packets,
+                ibcv1_refunded_packets: v5.ibcv1_refunded_packets,
+                pending_ibcv1_packets: v5.pending_ibcv1_packets,
+                next_ibcv1_sequence: v5.next_ibcv1_sequence,
+                legacy_v1_frozen: v5.legacy_v1_frozen,
+                turnstile_window_bps: v5.turnstile_window_bps,
+                turnstile_window_migrated: v5.turnstile_window_migrated,
+                turnstile_breaker_tripped: v5.turnstile_breaker_tripped,
+                spent_canonical_nullifiers: v5.spent_canonical_nullifiers,
+                anchor_history: v5.anchor_history,
+                min_security_profile: v5.min_security_profile,
+            });
         }
         #[derive(Deserialize)]
         struct PqShieldedPoolV4 {
@@ -398,6 +531,12 @@ impl PqShieldedPool {
                 active_escrows: BTreeMap::new(),
                 settled_escrows: HashSet::new(),
                 verified_zkvm_verdicts: BTreeMap::new(),
+                active_loan_offers: BTreeMap::new(),
+                cancelled_loan_offers: HashSet::new(),
+                active_margin_positions: BTreeMap::new(),
+                closed_margin_positions: HashSet::new(),
+                syndicate_treasuries: BTreeMap::new(),
+                syndicate_shares_minted: BTreeMap::new(),
                 ibcv1_received_packets: v4.ibcv1_received_packets,
                 ibcv1_refunded_packets: v4.ibcv1_refunded_packets,
                 pending_ibcv1_packets: v4.pending_ibcv1_packets,
@@ -464,6 +603,12 @@ impl PqShieldedPool {
                 active_escrows: BTreeMap::new(),
                 settled_escrows: HashSet::new(),
                 verified_zkvm_verdicts: BTreeMap::new(),
+                active_loan_offers: BTreeMap::new(),
+                cancelled_loan_offers: HashSet::new(),
+                active_margin_positions: BTreeMap::new(),
+                closed_margin_positions: HashSet::new(),
+                syndicate_treasuries: BTreeMap::new(),
+                syndicate_shares_minted: BTreeMap::new(),
                 ibcv1_received_packets: v3.ibcv1_received_packets,
                 ibcv1_refunded_packets: v3.ibcv1_refunded_packets,
                 pending_ibcv1_packets: v3.pending_ibcv1_packets,
@@ -525,6 +670,12 @@ impl PqShieldedPool {
                 active_escrows: BTreeMap::new(),
                 settled_escrows: HashSet::new(),
                 verified_zkvm_verdicts: BTreeMap::new(),
+                active_loan_offers: BTreeMap::new(),
+                cancelled_loan_offers: HashSet::new(),
+                active_margin_positions: BTreeMap::new(),
+                closed_margin_positions: HashSet::new(),
+                syndicate_treasuries: BTreeMap::new(),
+                syndicate_shares_minted: BTreeMap::new(),
                 ibcv1_received_packets: HashSet::new(),
                 ibcv1_refunded_packets: HashSet::new(),
                 pending_ibcv1_packets: Vec::new(),
@@ -579,6 +730,12 @@ impl PqShieldedPool {
                 active_escrows: BTreeMap::new(),
                 settled_escrows: HashSet::new(),
                 verified_zkvm_verdicts: BTreeMap::new(),
+                active_loan_offers: BTreeMap::new(),
+                cancelled_loan_offers: HashSet::new(),
+                active_margin_positions: BTreeMap::new(),
+                closed_margin_positions: HashSet::new(),
+                syndicate_treasuries: BTreeMap::new(),
+                syndicate_shares_minted: BTreeMap::new(),
                 ibcv1_received_packets: HashSet::new(),
                 ibcv1_refunded_packets: HashSet::new(),
                 pending_ibcv1_packets: Vec::new(),
@@ -632,6 +789,13 @@ impl PqShieldedPool {
         let mut seen_withdrawn_auctions: HashSet<Hash32> = HashSet::new();
         let mut seen_opened_escrows: HashSet<Hash32> = HashSet::new();
         let mut seen_settled_escrows: HashSet<Hash32> = HashSet::new();
+        let mut seen_opened_loans: HashSet<Hash32> = HashSet::new();
+        let mut seen_cancelled_loans: HashSet<Hash32> = HashSet::new();
+        let mut seen_opened_margin: HashSet<Hash32> = HashSet::new();
+        let mut seen_closed_margin: HashSet<Hash32> = HashSet::new();
+        let mut batch_offer_borrows: BTreeMap<Hash32, u64> = BTreeMap::new();
+        let mut batch_syn_redeem_quote: BTreeMap<(Hash32, AssetId), u128> = BTreeMap::new();
+        let mut batch_syn_redeem_shares: BTreeMap<Hash32, u128> = BTreeMap::new();
         let mut batch_migrated: BTreeMap<AssetId, u128> = BTreeMap::new();
 
         for flow in &tx.body.external_flows {
@@ -857,6 +1021,125 @@ impl PqShieldedPool {
                                 .into(),
                         ));
                     }
+                }
+                ExternalValueFlow::LoanOfferOpen { offer_id, .. } => {
+                    if self.active_loan_offers.contains_key(offer_id)
+                        || self.cancelled_loan_offers.contains(offer_id)
+                        || !seen_opened_loans.insert(*offer_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::LoanOfferCancel {
+                    offer_id,
+                    loan_offer_nft_id,
+                    asset_id,
+                    refund_amount,
+                } => {
+                    if self.cancelled_loan_offers.contains(offer_id)
+                        || !seen_cancelled_loans.insert(*offer_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    let rec = self.active_loan_offers.get(offer_id).ok_or_else(|| {
+                        PqPoolError::ConstraintUnsatisfied("unknown active loan offer_id".into())
+                    })?;
+                    if rec.principal_borrowed > 0 {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "cannot cancel loan offer while principal is actively borrowed".into(),
+                        ));
+                    }
+                    if rec.asset_id != *asset_id
+                        || rec.loan_offer_nft_id != *loan_offer_nft_id
+                        || *refund_amount != rec.principal_locked
+                    {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                }
+                ExternalValueFlow::MarginPositionOpen {
+                    position_id,
+                    offer_id,
+                    borrow_asset_id,
+                    borrow_amount,
+                    ..
+                } => {
+                    if self.active_margin_positions.contains_key(position_id)
+                        || self.closed_margin_positions.contains(position_id)
+                        || !seen_opened_margin.insert(*position_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    let offer = self.active_loan_offers.get(offer_id).ok_or_else(|| {
+                        PqPoolError::ConstraintUnsatisfied("unknown active loan offer_id".into())
+                    })?;
+                    if offer.asset_id != *borrow_asset_id {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                    let acc = batch_offer_borrows.entry(*offer_id).or_default();
+                    let next = acc
+                        .checked_add(*borrow_amount)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                    if next > offer.available() {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "insufficient available lender principal for margin borrow".into(),
+                        ));
+                    }
+                    *acc = next;
+                }
+                ExternalValueFlow::MarginPositionClose {
+                    position_id,
+                    position_nft_id,
+                    payout_asset_id,
+                    payout_amount,
+                } => {
+                    if self.closed_margin_positions.contains(position_id)
+                        || !seen_closed_margin.insert(*position_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    let rec = self
+                        .active_margin_positions
+                        .get(position_id)
+                        .ok_or_else(|| {
+                            PqPoolError::ConstraintUnsatisfied(
+                                "unknown active margin position_id".into(),
+                            )
+                        })?;
+                    if rec.position_nft_id != *position_nft_id
+                        || rec.collateral_asset_id != *payout_asset_id
+                        || *payout_amount > rec.collateral_amount
+                    {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                }
+                ExternalValueFlow::SyndicateSubscribe { .. } => {}
+                ExternalValueFlow::SyndicateRedeem {
+                    token_id_hash,
+                    share_amount,
+                    quote_asset_id,
+                    quote_amount,
+                    ..
+                } => {
+                    let key = (*token_id_hash, *quote_asset_id);
+                    let cur_q = self.syndicate_treasuries.get(&key).copied().unwrap_or(0);
+                    let req_q = batch_syn_redeem_quote.entry(key).or_default();
+                    let next_q = req_q.saturating_add(*quote_amount as u128);
+                    if next_q > cur_q {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                    *req_q = next_q;
+
+                    let cur_s = self
+                        .syndicate_shares_minted
+                        .get(token_id_hash)
+                        .copied()
+                        .unwrap_or(0);
+                    let req_s = batch_syn_redeem_shares.entry(*token_id_hash).or_default();
+                    let next_s = req_s.saturating_add(*share_amount as u128);
+                    if next_s > cur_s {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                    *req_s = next_s;
                 }
                 _ => {}
             }
@@ -1106,6 +1389,101 @@ impl PqShieldedPool {
                     self.active_escrows.remove(escrow_id);
                     self.verified_zkvm_verdicts.remove(escrow_id);
                     self.settled_escrows.insert(*escrow_id);
+                }
+                ExternalValueFlow::LoanOfferOpen {
+                    offer_id,
+                    asset_id,
+                    amount,
+                    apr_bps,
+                    max_leverage_bps,
+                    loan_offer_nft_id,
+                } => {
+                    self.active_loan_offers.insert(
+                        *offer_id,
+                        ShieldedLoanOfferRecord {
+                            offer_id: *offer_id,
+                            asset_id: *asset_id,
+                            principal_locked: *amount,
+                            principal_borrowed: 0,
+                            apr_bps: *apr_bps,
+                            max_leverage_bps: *max_leverage_bps,
+                            loan_offer_nft_id: *loan_offer_nft_id,
+                        },
+                    );
+                }
+                ExternalValueFlow::LoanOfferCancel { offer_id, .. } => {
+                    self.active_loan_offers.remove(offer_id);
+                    self.cancelled_loan_offers.insert(*offer_id);
+                }
+                ExternalValueFlow::MarginPositionOpen {
+                    position_id,
+                    offer_id,
+                    collateral_asset_id,
+                    collateral_amount,
+                    borrow_asset_id,
+                    borrow_amount,
+                    position_nft_id,
+                } => {
+                    if let Some(offer) = self.active_loan_offers.get_mut(offer_id) {
+                        offer.principal_borrowed =
+                            offer.principal_borrowed.saturating_add(*borrow_amount);
+                    }
+                    self.active_margin_positions.insert(
+                        *position_id,
+                        ShieldedMarginPositionRecord {
+                            position_id: *position_id,
+                            offer_id: *offer_id,
+                            collateral_asset_id: *collateral_asset_id,
+                            collateral_amount: *collateral_amount,
+                            borrow_asset_id: *borrow_asset_id,
+                            borrow_amount: *borrow_amount,
+                            position_nft_id: *position_nft_id,
+                        },
+                    );
+                }
+                ExternalValueFlow::MarginPositionClose { position_id, .. } => {
+                    if let Some(rec) = self.active_margin_positions.remove(position_id) {
+                        if let Some(offer) = self.active_loan_offers.get_mut(&rec.offer_id) {
+                            offer.principal_borrowed =
+                                offer.principal_borrowed.saturating_sub(rec.borrow_amount);
+                        }
+                    }
+                    self.closed_margin_positions.insert(*position_id);
+                }
+                ExternalValueFlow::SyndicateSubscribe {
+                    token_id_hash,
+                    quote_asset_id,
+                    quote_amount,
+                    share_amount,
+                    ..
+                } => {
+                    let e = self
+                        .syndicate_treasuries
+                        .entry((*token_id_hash, *quote_asset_id))
+                        .or_default();
+                    *e = e.saturating_add(*quote_amount as u128);
+                    let s = self
+                        .syndicate_shares_minted
+                        .entry(*token_id_hash)
+                        .or_default();
+                    *s = s.saturating_add(*share_amount as u128);
+                }
+                ExternalValueFlow::SyndicateRedeem {
+                    token_id_hash,
+                    share_amount,
+                    quote_asset_id,
+                    quote_amount,
+                    ..
+                } => {
+                    if let Some(e) = self
+                        .syndicate_treasuries
+                        .get_mut(&(*token_id_hash, *quote_asset_id))
+                    {
+                        *e = e.saturating_sub(*quote_amount as u128);
+                    }
+                    if let Some(s) = self.syndicate_shares_minted.get_mut(token_id_hash) {
+                        *s = s.saturating_sub(*share_amount as u128);
+                    }
                 }
                 _ => {}
             }

@@ -337,6 +337,59 @@ pub enum ExternalValueFlow {
         party_a_payout: u64,
         party_b_payout: u64,
     },
+    /// Real shielded P2P lending offer: spends `amount` of `asset_id` into on-chain lending
+    /// reserves and mints a shielded `LoanOfferNFT` (`loan_offer_nft_id`) to the lender.
+    LoanOfferOpen {
+        offer_id: Hash32,
+        asset_id: AssetId,
+        amount: u64,
+        apr_bps: u32,
+        max_leverage_bps: u32,
+        loan_offer_nft_id: AssetId,
+    },
+    /// Cancel an unborrowed P2P lending offer: burns `LoanOfferNFT` and returns locked principal.
+    LoanOfferCancel {
+        offer_id: Hash32,
+        loan_offer_nft_id: AssetId,
+        asset_id: AssetId,
+        refund_amount: u64,
+    },
+    /// Open an isolated spot margin position backed by real shielded collateral + real lender
+    /// reserve (`offer_id`), minting a shielded `MarginPosNFT` (`position_nft_id`).
+    MarginPositionOpen {
+        position_id: Hash32,
+        offer_id: Hash32,
+        collateral_asset_id: AssetId,
+        collateral_amount: u64,
+        borrow_asset_id: AssetId,
+        borrow_amount: u64,
+        position_nft_id: AssetId,
+    },
+    /// Close an isolated spot margin position: burns `MarginPosNFT`, releases lender borrow
+    /// reserve, and mints verified `payout_amount` (`<= locked collateral`) back to borrower.
+    MarginPositionClose {
+        position_id: Hash32,
+        position_nft_id: AssetId,
+        payout_asset_id: AssetId,
+        payout_amount: u64,
+    },
+    /// Subscribe to a Syndicate permanent-capital treasury: spends real `quote_amount` of
+    /// `quote_asset_id` into the on-chain keyless treasury and mints real shielded `share_asset_id`.
+    SyndicateSubscribe {
+        token_id_hash: Hash32,
+        quote_asset_id: AssetId,
+        quote_amount: u64,
+        share_asset_id: AssetId,
+        share_amount: u64,
+    },
+    /// Redeem Syndicate shares against real on-chain keyless treasury reserves (`quote <= treasury`).
+    SyndicateRedeem {
+        token_id_hash: Hash32,
+        share_asset_id: AssetId,
+        share_amount: u64,
+        quote_asset_id: AssetId,
+        quote_amount: u64,
+    },
     /// Explicit transaction fee paid in public visible balance.
     Fee { asset_id: AssetId, amount: u64 },
 }
@@ -859,6 +912,132 @@ fn compute_and_check_balance(
                 let e_out = visible.entry(*asset_id).or_default();
                 *e_out = e_out
                     .checked_add(total as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::LoanOfferOpen {
+                offer_id,
+                asset_id,
+                amount,
+                loan_offer_nft_id,
+                ..
+            } => {
+                if *amount == 0
+                    || *loan_offer_nft_id != crate::keys::loan_offer_nft_asset_id(offer_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid LoanOfferOpen amount or nft id".into(),
+                    ));
+                }
+                let e_in = visible.entry(*asset_id).or_default();
+                *e_in = e_in
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = visible.entry(*loan_offer_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::LoanOfferCancel {
+                offer_id,
+                loan_offer_nft_id,
+                asset_id,
+                refund_amount,
+            } => {
+                if *refund_amount == 0
+                    || *loan_offer_nft_id != crate::keys::loan_offer_nft_asset_id(offer_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid LoanOfferCancel amount or nft id".into(),
+                    ));
+                }
+                let e_nft = visible.entry(*loan_offer_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_out = visible.entry(*asset_id).or_default();
+                *e_out = e_out
+                    .checked_add(*refund_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::MarginPositionOpen {
+                position_id,
+                collateral_asset_id,
+                collateral_amount,
+                borrow_amount,
+                position_nft_id,
+                ..
+            } => {
+                if *collateral_amount == 0
+                    || *borrow_amount == 0
+                    || *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid MarginPositionOpen amounts or nft id".into(),
+                    ));
+                }
+                let e_col = visible.entry(*collateral_asset_id).or_default();
+                *e_col = e_col
+                    .checked_sub(*collateral_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = visible.entry(*position_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::MarginPositionClose {
+                position_id,
+                position_nft_id,
+                payout_asset_id,
+                payout_amount,
+            } => {
+                if *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id) {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid MarginPositionClose nft id".into(),
+                    ));
+                }
+                let e_nft = visible.entry(*position_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                if *payout_amount > 0 {
+                    let e_out = visible.entry(*payout_asset_id).or_default();
+                    *e_out = e_out
+                        .checked_add(*payout_amount as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::SyndicateSubscribe {
+                quote_asset_id,
+                quote_amount,
+                share_asset_id,
+                share_amount,
+                ..
+            } => {
+                if *quote_amount == 0 || *share_amount == 0 || quote_asset_id == share_asset_id {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid SyndicateSubscribe amounts or assets".into(),
+                    ));
+                }
+                let e_q = visible.entry(*quote_asset_id).or_default();
+                *e_q = e_q
+                    .checked_sub(*quote_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_s = visible.entry(*share_asset_id).or_default();
+                *e_s = e_s
+                    .checked_add(*share_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::SyndicateRedeem {
+                share_asset_id,
+                share_amount,
+                quote_asset_id,
+                quote_amount,
+                ..
+            } => {
+                if *share_amount == 0 || *quote_amount == 0 || quote_asset_id == share_asset_id {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid SyndicateRedeem amounts or assets".into(),
+                    ));
+                }
+                let e_s = visible.entry(*share_asset_id).or_default();
+                *e_s = e_s
+                    .checked_sub(*share_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_q = visible.entry(*quote_asset_id).or_default();
+                *e_q = e_q
+                    .checked_add(*quote_amount as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::Fee { asset_id, amount } => {
@@ -1655,6 +1834,132 @@ pub fn verify_tx_independent_with_min_profile(
                 let e_out = expected_vis.entry(*asset_id).or_default();
                 *e_out = e_out
                     .checked_add(total as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::LoanOfferOpen {
+                offer_id,
+                asset_id,
+                amount,
+                loan_offer_nft_id,
+                ..
+            } => {
+                if *amount == 0
+                    || *loan_offer_nft_id != crate::keys::loan_offer_nft_asset_id(offer_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid LoanOfferOpen amount or nft id".into(),
+                    ));
+                }
+                let e_in = expected_vis.entry(*asset_id).or_default();
+                *e_in = e_in
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = expected_vis.entry(*loan_offer_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::LoanOfferCancel {
+                offer_id,
+                loan_offer_nft_id,
+                asset_id,
+                refund_amount,
+            } => {
+                if *refund_amount == 0
+                    || *loan_offer_nft_id != crate::keys::loan_offer_nft_asset_id(offer_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid LoanOfferCancel amount or nft id".into(),
+                    ));
+                }
+                let e_nft = expected_vis.entry(*loan_offer_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_out = expected_vis.entry(*asset_id).or_default();
+                *e_out = e_out
+                    .checked_add(*refund_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::MarginPositionOpen {
+                position_id,
+                collateral_asset_id,
+                collateral_amount,
+                borrow_amount,
+                position_nft_id,
+                ..
+            } => {
+                if *collateral_amount == 0
+                    || *borrow_amount == 0
+                    || *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid MarginPositionOpen amounts or nft id".into(),
+                    ));
+                }
+                let e_col = expected_vis.entry(*collateral_asset_id).or_default();
+                *e_col = e_col
+                    .checked_sub(*collateral_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = expected_vis.entry(*position_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::MarginPositionClose {
+                position_id,
+                position_nft_id,
+                payout_asset_id,
+                payout_amount,
+            } => {
+                if *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id) {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid MarginPositionClose nft id".into(),
+                    ));
+                }
+                let e_nft = expected_vis.entry(*position_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                if *payout_amount > 0 {
+                    let e_out = expected_vis.entry(*payout_asset_id).or_default();
+                    *e_out = e_out
+                        .checked_add(*payout_amount as i128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
+            ExternalValueFlow::SyndicateSubscribe {
+                quote_asset_id,
+                quote_amount,
+                share_asset_id,
+                share_amount,
+                ..
+            } => {
+                if *quote_amount == 0 || *share_amount == 0 || quote_asset_id == share_asset_id {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid SyndicateSubscribe amounts or assets".into(),
+                    ));
+                }
+                let e_q = expected_vis.entry(*quote_asset_id).or_default();
+                *e_q = e_q
+                    .checked_sub(*quote_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_s = expected_vis.entry(*share_asset_id).or_default();
+                *e_s = e_s
+                    .checked_add(*share_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::SyndicateRedeem {
+                share_asset_id,
+                share_amount,
+                quote_asset_id,
+                quote_amount,
+                ..
+            } => {
+                if *share_amount == 0 || *quote_amount == 0 || quote_asset_id == share_asset_id {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid SyndicateRedeem amounts or assets".into(),
+                    ));
+                }
+                let e_s = expected_vis.entry(*share_asset_id).or_default();
+                *e_s = e_s
+                    .checked_sub(*share_amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_q = expected_vis.entry(*quote_asset_id).or_default();
+                *e_q = e_q
+                    .checked_add(*quote_amount as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::Fee { asset_id, amount } => {
