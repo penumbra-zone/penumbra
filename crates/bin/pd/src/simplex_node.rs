@@ -28,9 +28,10 @@ use penumbra_consensus_simplex::{
     SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation,
     TieredSyndicateChat, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
     ZodaEncodedBlock, RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt,
-    CreateListingParams, EncryptedListing, EncryptedMarketplace, LendingMarginEngine, LqtSnapshot,
-    MarginSnapshot, MarketOrder, PerpSnapshot, PqLiquidityTournamentEngine, ShieldedPerpEngine,
-    VendorProfile, swap_asset_to_quote, SETTLEMENT_FEE_BPS,
+    CreateListingParams, EncryptedListing, EncryptedMarketplace, JurorProfile, LendingMarginEngine,
+    LqtSnapshot, MarginSnapshot, MarketOrder, PerpSnapshot, PqLiquidityTournamentEngine,
+    ShieldedPerpEngine, SubcourtInfo, VendorProfile, swap_asset_to_quote, R1_FEE_BPS, R1_JURORS,
+    R2_FEE_BPS, R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -3212,6 +3213,70 @@ struct MarketConfirmRequest {
 struct MarketDisputeRequest {
     order_id: String,
     reason: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketProposeSplitRequest {
+    order_id: String,
+    proposer: Option<String>,
+    buyer_bps: u16,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketAcceptSplitRequest {
+    order_id: String,
+    acceptor: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketOrderIdRequest {
+    order_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketEvidenceRequest {
+    order_id: String,
+    submitter: Option<String>,
+    summary: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketJurorRegisterRequest {
+    handle: String,
+    #[serde(default)]
+    subcourts: Vec<String>,
+    stake_um_micro: u64,
+    #[serde(default)]
+    is_validator_desk: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketJurorCommitRequest {
+    order_id: String,
+    juror_id: String,
+    commit_hash: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketJurorRevealRequest {
+    order_id: String,
+    juror_id: String,
+    ruling_code: u8,
+    salt: String,
+    #[serde(default)]
+    justification: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarketAppealFundRequest {
+    order_id: String,
+    side: String,
+    funder: Option<String>,
+    amount_um_micro: u64,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3227,6 +3292,8 @@ struct MarketListResponse {
     listings: Vec<EncryptedListing>,
     orders: Vec<MarketOrder>,
     vendors: Vec<VendorProfile>,
+    subcourts: Vec<SubcourtInfo>,
+    jurors: Vec<JurorProfile>,
     zoda_vss_k: usize,
     zoda_vss_n: usize,
 }
@@ -3243,9 +3310,291 @@ async fn handle_market_listings(
         listings: g.marketplace.list_public(),
         orders: g.marketplace.list_orders(),
         vendors: g.marketplace.list_vendors(),
+        subcourts: g.marketplace.list_subcourts(),
+        jurors: g.marketplace.list_jurors(),
         zoda_vss_k: vcfg.k,
         zoda_vss_n: vcfg.n,
     }))
+}
+
+async fn handle_market_court(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let active_disputes: Vec<MarketOrder> = g
+        .marketplace
+        .list_orders()
+        .into_iter()
+        .filter(|o| o.dispute.is_some())
+        .collect();
+    Ok(Json(serde_json::json!({
+        "subcourts": g.marketplace.list_subcourts(),
+        "jurors": g.marketplace.list_jurors(),
+        "active_disputes": active_disputes,
+        "fee_schedule": {
+            "p2p_cooperative_bps": SETTLEMENT_FEE_BPS,
+            "deterministic_auto_bps": 0,
+            "rounds": [
+                { "round": 1, "name": "Fast Panel", "jurors": R1_JURORS, "fee_bps": R1_FEE_BPS, "min_um": 5 },
+                { "round": 2, "name": "Appeals Panel", "jurors": R2_JURORS, "fee_bps": R2_FEE_BPS, "min_um": 25 },
+                { "round": 3, "name": "Grand Jury (Final)", "jurors": R3_JURORS, "fee_bps": R3_FEE_BPS, "min_um": 100 }
+            ],
+            "juror_share_bps": 7000,
+            "burn_share_bps": 3000,
+            "appeal_multipliers": { "winner": 1, "loser": 2 }
+        }
+    })))
+}
+
+async fn handle_market_juror_register(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketJurorRegisterRequest>,
+) -> std::result::Result<Json<JurorProfile>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let jp = g
+        .marketplace
+        .register_juror(
+            req.handle,
+            req.subcourts,
+            req.stake_um_micro,
+            req.is_validator_desk,
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(jp))
+}
+
+async fn handle_market_propose_split(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketProposeSplitRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .propose_p2p_split(
+            &req.order_id,
+            req.proposer.unwrap_or_else(|| "buyer".to_string()),
+            req.buyer_bps,
+            req.note.unwrap_or_default(),
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(ord))
+}
+
+async fn handle_market_accept_split(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketAcceptSplitRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .accept_p2p_split(
+            &req.order_id,
+            req.acceptor.unwrap_or_else(|| "seller".to_string()),
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    push_tape(
+        &mut g,
+        "market",
+        &ord.nft_asset_id,
+        &ord.quote_asset,
+        format!(
+            "P2P mutual split {} ({}% buyer / {}% seller · 0% fee)",
+            ord.order_id,
+            ord.buyer_payout_bps.unwrap_or(0) / 100,
+            (10_000 - ord.buyer_payout_bps.unwrap_or(0)) / 100
+        ),
+        ord.syndicate_token_id.clone(),
+    );
+    Ok(Json(ord))
+}
+
+async fn handle_market_auto_settle(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketOrderIdRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .auto_settle_expired(&req.order_id, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(ord))
+}
+
+async fn handle_market_evidence(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketEvidenceRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .submit_evidence(
+            &req.order_id,
+            req.submitter.unwrap_or_else(|| "party".to_string()),
+            req.summary,
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(ord))
+}
+
+async fn handle_market_escalate(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketOrderIdRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .escalate_to_court(&req.order_id, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    push_tape(
+        &mut g,
+        "court",
+        &ord.nft_asset_id,
+        "UM",
+        format!(
+            "Escalated {} -> R1 Fast Panel ({} subcourt · 3% fee)",
+            ord.order_id, ord.subcourt_id
+        ),
+        None,
+    );
+    Ok(Json(ord))
+}
+
+async fn handle_market_juror_commit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketJurorCommitRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .juror_commit_vote(&req.order_id, &req.juror_id, req.commit_hash)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(ord))
+}
+
+async fn handle_market_juror_reveal(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketJurorRevealRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .juror_reveal_vote(
+            &req.order_id,
+            &req.juror_id,
+            req.ruling_code,
+            req.salt,
+            req.justification.unwrap_or_default(),
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(ord))
+}
+
+async fn handle_market_court_tally(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketOrderIdRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .tally_court_round(&req.order_id, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(ord))
+}
+
+async fn handle_market_appeal_fund(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketAppealFundRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .fund_appeal(
+            &req.order_id,
+            &req.side,
+            req.funder.unwrap_or_else(|| "crowdfunder".to_string()),
+            req.amount_um_micro,
+            now_unix_ms(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(ord))
+}
+
+async fn handle_market_court_finalize(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarketOrderIdRequest>,
+) -> std::result::Result<Json<MarketOrder>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ord = g
+        .marketplace
+        .finalize_verdict(&req.order_id, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    push_tape(
+        &mut g,
+        "court",
+        &ord.nft_asset_id,
+        "UM",
+        format!(
+            "Court finalized {} -> {} ({:.2} UM fee, {:.2} UM burned)",
+            ord.order_id,
+            ord.status.as_str(),
+            ord.court_fee_um_micro as f64 / 1_000_000.0,
+            ord.fee_burned_um_micro as f64 / 1_000_000.0
+        ),
+        None,
+    );
+    Ok(Json(ord))
 }
 
 async fn handle_market_vendors(
@@ -3896,9 +4245,10 @@ async fn handle_market_dispute(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let order = g
         .marketplace
-        .dispute_refund(
+        .open_dispute(
             &req.order_id,
             req.reason.unwrap_or_default(),
+            req.evidence.unwrap_or_default(),
             now_unix_ms(),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -3909,9 +4259,8 @@ async fn handle_market_dispute(
         &order.nft_asset_id,
         "UM",
         format!(
-            "Dispute refunded {} ({:.2} UM bond slashed)",
+            "Dispute opened {} (24h P2P negotiation @ 0% fee before R1 court)",
             order.order_id,
-            order.bond_slashed_um_micro as f64 / 1_000_000.0,
         ),
         None,
     );
@@ -4920,6 +5269,9 @@ pub async fn run_simplex_node(
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 600_000_000, // auto-swapped to 1,200 UM slashable bond!
                     bond_asset: Some("USDC".to_string()),
+                    buyer_bond_micro: 0,
+                    inspection_hours: Some(72),
+                    expected_payload_hash: None,
                     syndicate_token_id: None,
                     quantity_total: 100,
                     secret_payload: "DE-AGENT=Wilmington DAO Agents LLC (1209 Orange St, Wilmington, DE 19801) | INTAKE_TOKEN=DE-181101-8842 | SIGNAL=https://intake.wilmingtondao.example/de8842 | FILE_EST=24h".to_string(),
@@ -4936,6 +5288,9 @@ pub async fn run_simplex_node(
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 500_000_000,
                     bond_asset: Some("USDC".to_string()),
+                    buyer_bond_micro: 0,
+                    inspection_hours: Some(72),
+                    expected_payload_hash: None,
                     syndicate_token_id: None,
                     quantity_total: 50,
                     secret_payload: "COUNSEL=Brandywine Corporate Counsel (DE Bar #64102) | ENGAGEMENT_KEY=DE-OA-3921 | MATRIX=@counsel:brandywine.example".to_string(),
@@ -4952,6 +5307,9 @@ pub async fn run_simplex_node(
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 500_000_000,
                     bond_asset: Some("USDC".to_string()),
+                    buyer_bond_micro: 0,
+                    inspection_hours: Some(72),
+                    expected_payload_hash: None,
                     syndicate_token_id: None,
                     quantity_total: 75,
                     secret_payload: "WY-AGENT=Cheyenne DUNA Desk (1712 Pioneer Ave, Cheyenne, WY) | DUNA_INTAKE=WY-1732-5519 | CONTACT=https://desk.wyoduna.example/5519".to_string(),
@@ -4968,6 +5326,9 @@ pub async fn run_simplex_node(
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 750_000_000,
                     bond_asset: Some("USDC".to_string()),
+                    buyer_bond_micro: 0,
+                    inspection_hours: Some(72),
+                    expected_payload_hash: None,
                     syndicate_token_id: None,
                     quantity_total: 40,
                     secret_payload: "MH-AGENT=Majuro MIDAO Filing Desk | REF=MIDAO-2026-4410 | PORTAL=https://midao-intake.example/4410".to_string(),
@@ -4977,13 +5338,16 @@ pub async fn run_simplex_node(
             let _ = m.create_listing(
                 CreateListingParams {
                     title: "GPU Prover Cluster · 30-Day API Pass".to_string(),
-                    description: "Dedicated high-speed proving endpoint and API credentials delivered instantly upon purchase. 99% net revenue flows to $COMPUTE syndicate treasury.".to_string(),
+                    description: "Dedicated high-speed proving endpoint and API credentials delivered instantly upon purchase. 100% P2P net revenue flows to $COMPUTE syndicate treasury (0% escrow fee).".to_string(),
                     category: "Software / Keys".to_string(),
                     seller_label: "open-prover-coop".to_string(),
                     price_micro: 45_000_000,
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 100_000_000,
                     bond_asset: Some("USDC".to_string()),
+                    buyer_bond_micro: 0,
+                    inspection_hours: Some(24),
+                    expected_payload_hash: None,
                     syndicate_token_id: compute_tid,
                     quantity_total: 25,
                     secret_payload: "DEMO-API-KEY=pk_demo_9f8a44c1d2e7 | QUOTA=50000_proofs (sample encrypted payload)".to_string(),
@@ -4993,13 +5357,16 @@ pub async fn run_simplex_node(
             let _ = m.create_listing(
                 CreateListingParams {
                     title: "East Indies Trade Route & Liquidity Intelligence · Q1".to_string(),
-                    description: "Encrypted maritime & cross-chain arbitrage intelligence report published by $VOC. 99% net proceeds flow straight into $VOC permanent treasury.".to_string(),
+                    description: "Encrypted maritime & cross-chain arbitrage intelligence report published by $VOC. 100% P2P net proceeds flow straight into $VOC permanent treasury.".to_string(),
                     category: "Research / Data".to_string(),
                     seller_label: "voc-research-chamber".to_string(),
                     price_micro: 35_000_000,
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 120_000_000,
                     bond_asset: Some("USDC".to_string()),
+                    buyer_bond_micro: 0,
+                    inspection_hours: Some(24),
+                    expected_payload_hash: None,
                     syndicate_token_id: voc_tid.clone(),
                     quantity_total: 40,
                     secret_payload: "VOC-Q1-DISPATCH=https://archive.syndicate.org/q1-alpha | KEY=batavia-1602-spice-991a".to_string(),
@@ -5009,13 +5376,16 @@ pub async fn run_simplex_node(
             let _ = m.create_listing(
                 CreateListingParams {
                     title: "Batavia Sovereign Hardware Key Voucher".to_string(),
-                    description: "Redeemable encrypted shipping voucher for air-gapped signing hardware. Proceeds compound inside $VOC permanent treasury.".to_string(),
+                    description: "Redeemable encrypted shipping voucher for air-gapped signing hardware. Bisq-style double bond returned 100% on P2P confirmation; proceeds compound inside $VOC treasury.".to_string(),
                     category: "Hardware / Vouchers".to_string(),
                     seller_label: "voc-logistics".to_string(),
                     price_micro: 85_000_000,
                     quote_asset: "USDC".to_string(),
                     seller_bond_micro: 150_000_000,
                     bond_asset: Some("USDC".to_string()),
+                    buyer_bond_micro: 15_000_000,
+                    inspection_hours: Some(336),
+                    expected_payload_hash: None,
                     syndicate_token_id: voc_tid,
                     quantity_total: 15,
                     secret_payload: "VOUCHER=VOC-HW-7741-BKK | FULFILLMENT_TOKEN=sh_9c841f02a3b8".to_string(),
@@ -5032,6 +5402,9 @@ pub async fn run_simplex_node(
                     quote_asset: "opZEC".to_string(),
                     seller_bond_micro: 5_000_000,
                     bond_asset: Some("opZEC".to_string()),
+                    buyer_bond_micro: 0,
+                    inspection_hours: Some(24),
+                    expected_payload_hash: None,
                     syndicate_token_id: zpoker_tid,
                     quantity_total: 12,
                     secret_payload: "ROOM=zkpoker-sunday-042 | SEAT_TICKET=ZKP-9921-ALPHA | RELAY=wss://relay.zafu.pro/room/zkp042".to_string(),
@@ -5048,6 +5421,9 @@ pub async fn run_simplex_node(
                     quote_asset: "UM".to_string(),
                     seller_bond_micro: 250_000_000,
                     bond_asset: Some("UM".to_string()),
+                    buyer_bond_micro: 0,
+                    inspection_hours: Some(24),
+                    expected_payload_hash: None,
                     syndicate_token_id: None,
                     quantity_total: 50,
                     secret_payload: "REPORT_URI=ipfs://bafybeigpenumbra2quant2026 | DECRYPT_PASS=alpha-7741 | CHECKSUM=sha256:8c3f91a".to_string(),
@@ -5888,10 +6264,23 @@ pub async fn run_simplex_node(
         .route("/chat/verify", post(handle_chat_verify))
         .route("/market/listings", get(handle_market_listings))
         .route("/market/vendors", get(handle_market_vendors))
+        .route("/market/court", get(handle_market_court))
+        .route("/market/juror/register", post(handle_market_juror_register))
         .route("/market/create", post(handle_market_create))
         .route("/market/buy", post(handle_market_buy))
         .route("/market/confirm", post(handle_market_confirm))
+        .route("/market/propose-split", post(handle_market_propose_split))
+        .route("/market/accept-split", post(handle_market_accept_split))
+        .route("/market/auto-settle", post(handle_market_auto_settle))
         .route("/market/dispute", post(handle_market_dispute))
+        .route("/market/open-dispute", post(handle_market_dispute))
+        .route("/market/evidence", post(handle_market_evidence))
+        .route("/market/escalate", post(handle_market_escalate))
+        .route("/market/juror/commit", post(handle_market_juror_commit))
+        .route("/market/juror/reveal", post(handle_market_juror_reveal))
+        .route("/market/court/tally", post(handle_market_court_tally))
+        .route("/market/appeal/fund", post(handle_market_appeal_fund))
+        .route("/market/court/finalize", post(handle_market_court_finalize))
         .route("/market/review", post(handle_market_review))
         .route("/chain/tape", get(handle_chain_tape))
         .route("/gov/tallies", get(handle_gov_tallies))
