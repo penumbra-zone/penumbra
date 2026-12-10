@@ -36,6 +36,10 @@ pub enum ZkVmEscrowError {
     DuplicateCard(u8),
     #[error("invalid poker action code {0} (expected 0..=5)")]
     InvalidActionCode(u8),
+    #[error("invalid or forged Ed25519 player signature at step {0} for seat {1}")]
+    InvalidActionSignature(usize, u8),
+    #[error("invalid seat Ed25519 public key hex for seat {0}")]
+    InvalidSeatPubkey(u8),
     #[error("poker-pvm execution error at step {0}: {1}")]
     PokerExecution(usize, String),
     #[error("hand did not reach terminal settlement (ended in phase {0:?})")]
@@ -58,6 +62,10 @@ pub struct PokerActionStep {
     /// `0=Fold, 1=Check, 2=Call, 3=Bet, 4=Raise, 5=AllIn`
     pub action_code: u8,
     pub amount: u32,
+    /// Optional 64-byte hex Ed25519 signature over `poker_action_signing_message`.
+    /// Required whenever `PokerHandSpec::seat_pubkeys_hex` is pinned in `initial_state_hash`!
+    #[serde(default)]
+    pub sig_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,11 +81,33 @@ pub struct PokerHandSpec {
     pub board: [u8; 5],
     /// Ordered signed actions played in the hand.
     pub actions: Vec<PokerActionStep>,
+    /// Optional 32-byte hex Ed25519 session pubkeys `[seat0_pk, seat1_pk]`.
+    /// When set, pinned into `initial_state_hash` and EVERY action signature is verified!
+    #[serde(default)]
+    pub seat_pubkeys_hex: Option<[String; 2]>,
 }
 
-/// Public commitment to the initial poker hand deal & rules, pinned in `ExternalValueFlow::EscrowOpen`.
+/// Canonical domain-separated message signed by a seat's Ed25519 session key for each action.
+pub fn poker_action_signing_message(
+    escrow_id: &Hash32,
+    seq: u32,
+    seat: u8,
+    action_code: u8,
+    amount: u32,
+) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    out[..22].copy_from_slice(b"penumbra2-poker-act-v1");
+    out[22..54].copy_from_slice(escrow_id);
+    out[54..58].copy_from_slice(&seq.to_le_bytes());
+    out[58] = seat;
+    out[59] = action_code;
+    out[60..64].copy_from_slice(&amount.to_le_bytes());
+    out
+}
+
+/// Public commitment to the initial poker hand deal, rules & pinned seat pubkeys.
 pub fn commit_poker_initial_state(spec: &PokerHandSpec) -> Hash32 {
-    let mut buf = Vec::with_capacity(64);
+    let mut buf = Vec::with_capacity(128);
     buf.extend_from_slice(&spec.buyin.to_le_bytes());
     buf.extend_from_slice(&spec.small_blind.to_le_bytes());
     buf.extend_from_slice(&spec.big_blind.to_le_bytes());
@@ -85,6 +115,10 @@ pub fn commit_poker_initial_state(spec: &PokerHandSpec) -> Hash32 {
     buf.extend_from_slice(&spec.hole_cards[0]);
     buf.extend_from_slice(&spec.hole_cards[1]);
     buf.extend_from_slice(&spec.board);
+    if let Some(ref pks) = spec.seat_pubkeys_hex {
+        buf.extend_from_slice(pks[0].trim().as_bytes());
+        buf.extend_from_slice(pks[1].trim().as_bytes());
+    }
     blake3_hash(b"penumbra2-poker-pvm-init-v1", &buf)
 }
 
@@ -206,18 +240,67 @@ pub fn prove_poker_pvm_escrow(
     let mut state = GameState::new(rules, 2);
     state.deal(&spec.hole_cards, spec.board);
 
+    let pinned_pubkeys: Option<[[u8; 32]; 2]> = match &spec.seat_pubkeys_hex {
+        Some([h0, h1]) => {
+            let b0 = hex::decode(h0.trim()).map_err(|_| ZkVmEscrowError::InvalidSeatPubkey(0))?;
+            let b1 = hex::decode(h1.trim()).map_err(|_| ZkVmEscrowError::InvalidSeatPubkey(1))?;
+            if b0.len() != 32 {
+                return Err(ZkVmEscrowError::InvalidSeatPubkey(0));
+            }
+            if b1.len() != 32 {
+                return Err(ZkVmEscrowError::InvalidSeatPubkey(1));
+            }
+            let mut k0 = [0u8; 32];
+            let mut k1 = [0u8; 32];
+            k0.copy_from_slice(&b0);
+            k1.copy_from_slice(&b1);
+            Some([k0, k1])
+        }
+        None => None,
+    };
+
     let mut trace_steps: Vec<ZkVmTraceStep> = Vec::with_capacity(spec.actions.len());
     let mut winner_seat: u8 = 255;
 
     for (idx, step) in spec.actions.iter().enumerate() {
         let action = Action::from_u8(step.action_code)
             .ok_or(ZkVmEscrowError::InvalidActionCode(step.action_code))?;
+        let seq = (idx + 1) as u32;
+        let mut sig_arr = [0u8; 64];
+        if let Some(ref pks) = pinned_pubkeys {
+            if step.seat > 1 {
+                return Err(ZkVmEscrowError::InvalidActionSignature(idx, step.seat));
+            }
+            let sig_hex = step
+                .sig_hex
+                .as_deref()
+                .ok_or(ZkVmEscrowError::InvalidActionSignature(idx, step.seat))?;
+            let sig_bytes = hex::decode(sig_hex.trim())
+                .map_err(|_| ZkVmEscrowError::InvalidActionSignature(idx, step.seat))?;
+            if sig_bytes.len() != 64 {
+                return Err(ZkVmEscrowError::InvalidActionSignature(idx, step.seat));
+            }
+            sig_arr.copy_from_slice(&sig_bytes);
+            let msg = poker_action_signing_message(
+                &escrow_id,
+                seq,
+                step.seat,
+                step.action_code,
+                step.amount,
+            );
+            let pk = aws_lc_rs::signature::UnparsedPublicKey::new(
+                &aws_lc_rs::signature::ED25519,
+                &pks[step.seat as usize],
+            );
+            pk.verify(&msg, &sig_arr)
+                .map_err(|_| ZkVmEscrowError::InvalidActionSignature(idx, step.seat))?;
+        }
         let signed = SignedAction {
             seat: step.seat,
             action,
             amount: step.amount,
-            seq: (idx + 1) as u32,
-            sig: [0u8; 64],
+            seq,
+            sig: sig_arr,
         };
         let res = state
             .apply(&signed)
@@ -472,9 +555,10 @@ mod tests {
             hole_cards: [[12, 25], [0, 13]],
             board: [3, 18, 34, 41, 49],
             actions: vec![
-                PokerActionStep { seat: 0, action_code: 5, amount: 0 }, // Seat 0 (Alice) All-In
-                PokerActionStep { seat: 1, action_code: 2, amount: 0 }, // Seat 1 (Bob) Calls All-In
+                PokerActionStep { seat: 0, action_code: 5, amount: 0, sig_hex: None }, // Seat 0 (Alice) All-In
+                PokerActionStep { seat: 1, action_code: 2, amount: 0, sig_hex: None }, // Seat 1 (Bob) Calls All-In
             ],
+            seat_pubkeys_hex: None,
         };
         let escrow_id = blake3_hash(b"test-poker-escrow", b"hand-001");
         let escrow_nft_id = escrow_nft_asset_id(&escrow_id);
@@ -570,9 +654,10 @@ mod tests {
             hole_cards: [[12, 25], [11, 24]], // A♠ A♥ vs K♠ K♥ (SECRET!)
             board: [3, 18, 34, 41, 49],
             actions: vec![
-                PokerActionStep { seat: 0, action_code: 5, amount: 0 },
-                PokerActionStep { seat: 1, action_code: 2, amount: 0 },
+                PokerActionStep { seat: 0, action_code: 5, amount: 0, sig_hex: None },
+                PokerActionStep { seat: 1, action_code: 2, amount: 0, sig_hex: None },
             ],
+            seat_pubkeys_hex: None,
         };
         let escrow_id = blake3_hash(b"hvzk-sim-poker", b"hand-hvzk");
         let p1 = prove_poker_pvm_escrow(escrow_id, &hand_spec).expect("prove 1");
@@ -625,5 +710,73 @@ mod tests {
         let bad_ok = verify_zk_with_evaluations(&vcfg, &layout, &sim_proof, &bad_claims, bfs)
             .unwrap_or(false);
         assert!(!bad_ok, "tampered payout claim MUST fail verification");
+    }
+
+    #[test]
+    fn test_signed_poker_actions_reject_forged_opponent_fold() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+        let kp0 = Ed25519KeyPair::from_seed_unchecked(&[0x41u8; 32]).unwrap();
+        let kp1 = Ed25519KeyPair::from_seed_unchecked(&[0x42u8; 32]).unwrap();
+        let pks = [
+            hex::encode(kp0.public_key().as_ref()),
+            hex::encode(kp1.public_key().as_ref()),
+        ];
+        let escrow_id = blake3_hash(b"signed-poker-test", b"table-1");
+        let msg1 = poker_action_signing_message(&escrow_id, 1, 0, 5, 0);
+        let msg2 = poker_action_signing_message(&escrow_id, 2, 1, 2, 0);
+        let sig1 = hex::encode(kp0.sign(&msg1).as_ref());
+        let sig2 = hex::encode(kp1.sign(&msg2).as_ref());
+
+        let valid_spec = PokerHandSpec {
+            buyin: 1000,
+            small_blind: 5,
+            big_blind: 10,
+            unit_scale: 100_000,
+            hole_cards: [[12, 25], [11, 24]],
+            board: [3, 18, 34, 41, 49],
+            actions: vec![
+                PokerActionStep {
+                    seat: 0,
+                    action_code: 5,
+                    amount: 0,
+                    sig_hex: Some(sig1.clone()),
+                },
+                PokerActionStep {
+                    seat: 1,
+                    action_code: 2,
+                    amount: 0,
+                    sig_hex: Some(sig2),
+                },
+            ],
+            seat_pubkeys_hex: Some(pks.clone()),
+        };
+        let proof = prove_poker_pvm_escrow(escrow_id, &valid_spec).expect("valid signed hand");
+        verify_poker_pvm_escrow(&proof).expect("valid signed proof verifies");
+
+        // Seat 0 tries to forge Seat 1 folding using Seat 0's own key -> MUST BE REJECTED!
+        let forged_msg = poker_action_signing_message(&escrow_id, 2, 1, 0, 0);
+        let forged_sig = hex::encode(kp0.sign(&forged_msg).as_ref());
+        let forged_spec = PokerHandSpec {
+            actions: vec![
+                PokerActionStep {
+                    seat: 0,
+                    action_code: 5,
+                    amount: 0,
+                    sig_hex: Some(sig1),
+                },
+                PokerActionStep {
+                    seat: 1,
+                    action_code: 0, // Fold!
+                    amount: 0,
+                    sig_hex: Some(forged_sig),
+                },
+            ],
+            ..valid_spec
+        };
+        assert!(matches!(
+            prove_poker_pvm_escrow(escrow_id, &forged_spec),
+            Err(ZkVmEscrowError::InvalidActionSignature(1, 1))
+        ));
     }
 }
