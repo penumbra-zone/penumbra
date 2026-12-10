@@ -761,6 +761,73 @@ pub fn pq_prove_gov_vote(
     .map_err(err_js)
 }
 
+/// Prove a zero-knowledge non-spending `ExternalValueFlow::LqtVote` in browser WASM!
+/// Proves ownership of a real shielded UM / delUM note at `anchor_hex` with an epoch-scoped
+/// nullifier (zero spending, zero unbonding, zero fake power!).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_lqt_vote(
+    seed_hex: &str,
+    note_json: &str,
+    witness_hex: &str,
+    validator_label: &str,
+    epoch_index: u64,
+    incentivized_asset_symbol: &str,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, del_note) = decode_note_dto(note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
+    let lqt_scope_id = 0x4C51_5400_0000_0000u64 ^ epoch_index;
+    let vote_nullifier = sk.derive_gov_vote_nullifier(lqt_scope_id, &del_note.commitment());
+    let voting_power = del_note.amount;
+    let incentivized_asset = asset_id_from_denom(incentivized_asset_symbol.trim());
+
+    let gv = GovVoteWitness {
+        proposal_id: lqt_scope_id,
+        vote_choice: 1,
+        validator_id,
+        delegation_note: del_note,
+        path,
+    };
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![],
+        outputs: vec![],
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::LqtVote {
+            epoch_index,
+            incentivized_asset,
+            validator_id,
+            voting_power,
+            vote_nullifier,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_votes(&plan, anchor, &[], &[gv], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "voting_power": voting_power,
+        "vote_nullifier": hex::encode(vote_nullifier),
+    }))
+    .map_err(err_js)
+}
+
 /// Prove `StakeUndelegate` (`udelegation_<val>` -> `unbonding_<val>_<epoch>`) in browser WASM.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
