@@ -736,6 +736,10 @@ struct PqBridgeState {
     chat: TieredSyndicateChat,
     market_state_path: PathBuf,
     marketplace: EncryptedMarketplace,
+    /// Maps marketplace `order_id` -> on-chain shielded `escrow_id` verified in `pool.active_escrows`.
+    order_escrows: BTreeMap<String, [u8; 32]>,
+    /// Prevents reusing the same on-chain `escrow_id` across two marketplace orders.
+    linked_escrows: std::collections::HashSet<[u8; 32]>,
     registry: OnChainRegistry,
     chain_tape: Vec<ChainTapeEvent>,
     next_tape_id: u64,
@@ -3204,12 +3208,19 @@ async fn handle_launch_execute(
 #[derive(Debug, serde::Deserialize)]
 struct MarketBuyRequest {
     listing_id: String,
+    #[serde(default)]
     buyer_label: Option<String>,
+    #[serde(default)]
+    buyer_pq_addr: Option<String>,
+    #[serde(default)]
+    escrow_id_hex: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
 struct MarketConfirmRequest {
     order_id: String,
+    #[serde(default)]
+    escrow_id_hex: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3855,22 +3866,97 @@ async fn handle_market_create(
     Ok(Json(listing))
 }
 
+fn canonical_market_denom(symbol: &str) -> &str {
+    match symbol.trim() {
+        "UM" | "um" | "upenumbra" => "upenumbra",
+        other => other,
+    }
+}
+
+fn decode_hex_32(s: &str) -> std::result::Result<[u8; 32], String> {
+    let raw = hex::decode(s.trim()).map_err(|e| format!("invalid 32-byte hex: {e}"))?;
+    if raw.len() != 32 {
+        return Err(format!("expected 32 bytes, got {}", raw.len()));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
 async fn handle_market_buy(
     State(st): State<PqHttpState>,
     Json(req): Json<MarketBuyRequest>,
 ) -> std::result::Result<Json<BuyListingReceipt>, (StatusCode, String)> {
+    let escrow_hex = req.escrow_id_hex.as_deref().map(str::trim).unwrap_or("");
+    if escrow_hex.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Purchase must be funded by a real on-chain shielded EscrowOpen PqTransaction via Zafu."
+                .to_string(),
+        ));
+    }
+    let escrow_id = decode_hex_32(escrow_hex).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
     let mut g = st
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+
+    if g.linked_escrows.contains(&escrow_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "On-chain escrow_id is already linked to an existing marketplace order.".to_string(),
+        ));
+    }
+    let listing = g
+        .marketplace
+        .list_public()
+        .into_iter()
+        .find(|l| l.listing_id == req.listing_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Listing not found".to_string()))?;
+    let expected_asset = asset_id_from_denom(canonical_market_denom(&listing.quote_asset));
+    let onchain = g.pool.active_escrows.get(&escrow_id).cloned().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "On-chain shielded escrow not found in active_escrows; submit EscrowOpen PqTransaction first."
+                .to_string(),
+        )
+    })?;
+    if onchain.asset_id != expected_asset {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Escrow asset mismatch: listing requires {} ({}), escrow locked a different asset.",
+                listing.quote_asset,
+                canonical_market_denom(&listing.quote_asset)
+            ),
+        ));
+    }
+    if onchain.amount < listing.price_micro {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Escrow underfunded: locked {} base units, listing requires {}.",
+                onchain.amount, listing.price_micro
+            ),
+        ));
+    }
+
+    let buyer_label = req
+        .buyer_label
+        .or_else(|| {
+            req.buyer_pq_addr
+                .as_deref()
+                .map(|a| a.chars().take(18).collect::<String>())
+        })
+        .unwrap_or_else(|| "shielded-buyer".to_string());
     let receipt = g
         .marketplace
-        .buy_listing(
-            &req.listing_id,
-            req.buyer_label.unwrap_or_else(|| "shielded-buyer".to_string()),
-            now_unix_ms(),
-        )
+        .buy_listing(&req.listing_id, buyer_label, now_unix_ms())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.order_escrows
+        .insert(receipt.order.order_id.clone(), escrow_id);
+    g.linked_escrows.insert(escrow_id);
     persist_marketplace(&g);
     let total_n = g.marketplace.vss_config().n;
     push_tape(
@@ -3879,7 +3965,8 @@ async fn handle_market_buy(
         &receipt.order.nft_asset_id,
         &receipt.order.quote_asset,
         format!(
-            "Escrow funded {} · {}/{} shares released -> '{}'",
+            "Shielded escrow {} locked on-chain -> order {} ({}/{} shares) '{}'",
+            hex::encode(&escrow_id[..6]),
             receipt.order.order_id,
             receipt.order.vss_shards_released,
             total_n,
@@ -3898,6 +3985,27 @@ async fn handle_market_confirm(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if let Some(escrow_id) = g.order_escrows.get(&req.order_id).copied() {
+        if !g.pool.settled_escrows.contains(&escrow_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "On-chain escrow {} is not settled yet; submit EscrowRelease PqTransaction via Zafu first.",
+                    hex::encode(&escrow_id[..8])
+                ),
+            ));
+        }
+    } else if let Some(ref hex_str) = req.escrow_id_hex {
+        if !hex_str.trim().is_empty() {
+            let escrow_id = decode_hex_32(hex_str).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            if !g.pool.settled_escrows.contains(&escrow_id) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Provided on-chain escrow_id is not settled yet.".to_string(),
+                ));
+            }
+        }
+    }
     let order = g
         .marketplace
         .confirm_delivery(&req.order_id, now_unix_ms())
@@ -4318,34 +4426,14 @@ async fn handle_tournament_status(
 }
 
 async fn handle_tournament_vote(
-    State(st): State<PqHttpState>,
-    Json(req): Json<TournamentVoteRequest>,
+    State(_st): State<PqHttpState>,
+    Json(_req): Json<TournamentVoteRequest>,
 ) -> std::result::Result<Json<LqtSnapshot>, (StatusCode, String)> {
-    let mut g = st
-        .bridge
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-    let tag = if req.note_commitment_tag.trim().is_empty() {
-        format!("{}_{}", req.voter_label, now_unix_ms())
-    } else {
-        req.note_commitment_tag
-    };
-    let entry = g
-        .tournament
-        .cast_vote(req.voter_label, &req.asset_symbol, req.voting_power, &tag)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    push_tape(
-        &mut g,
-        "tournament",
-        &entry.voted_asset,
-        "UM",
-        format!(
-            "LQT v2 epoch #{} vote: {} power -> {}",
-            entry.epoch, entry.voting_power, entry.voted_asset
-        ),
-        None,
-    );
-    Ok(Json(g.tournament.snapshot(&g.margin)))
+    Err((
+        StatusCode::BAD_REQUEST,
+        "LQT votes must be proved in zero-knowledge and submitted on-chain via Zafu (ExternalValueFlow::LqtVote PqTransaction)."
+            .to_string(),
+    ))
 }
 
 async fn handle_tournament_record_lp(
@@ -5642,8 +5730,8 @@ pub async fn run_simplex_node(
         }
     }
 
-    // Seed 100% Solvent Lending Orderbook + Isolated Spot Margin + Per-Validator Loop-Staking
-    // (Lender offers ONLY — ZERO phantom borrower positions on boot!)
+    // Register 100% Solvent Lending Orderbook + Spot Margin markets & Validator Loop-Staking gauges.
+    // ZERO hardcoded fake lender offers or phantom LP depth — liquidity comes ONLY from real users!
     let mut margin = LendingMarginEngine::new();
     for tok in launchpad.tokens.values() {
         if tok.charter_mode == CharterMode::PermanentCapital {
@@ -5656,52 +5744,20 @@ pub async fn run_simplex_node(
                 3.0,
                 Some(tok.token_id.clone()),
             );
-            // Syndicate treasury lends idle USDC & shares into its own Lending Orderbook for yield
-            let _ = margin.post_offer(
-                &mid,
-                format!("{}_treasury", tok.symbol.to_lowercase()),
-                tok.quote_asset.clone(),
-                150_000_000, // 150 USDC
-                650,         // 6.50% APR
-                3.0,
-                0,
-                1,
-            );
         }
     }
-    // Competing Lender Offers on core Spot Margin pairs (varied APRs, max leverages & terms)
-    let _ = margin.post_offer("UM-USDC", "conservative_vault".into(), "USDC".into(), 50_000_000_000, 480, 2.0, 0, 1);
-    let _ = margin.post_offer("UM-USDC", "zurich_desk".into(), "USDC".into(), 120_000_000_000, 720, 4.0, 7, 1);
-    let _ = margin.post_offer("UM-USDC", "rotko_mm".into(), "UM".into(), 200_000_000_000, 650, 4.0, 0, 1);
-    let _ = margin.post_offer("pBTC-USDC", "btc_yield_coop".into(), "USDC".into(), 500_000_000_000, 520, 3.0, 0, 1);
-    let _ = margin.post_offer("pBTC-USDC", "alpha_credit".into(), "USDC".into(), 800_000_000_000, 850, 5.0, 14, 1);
-    let _ = margin.post_offer("pBTC-USDC", "hard_syndicate".into(), "pBTC".into(), 10_000_000, 590, 5.0, 0, 1);
-    let _ = margin.post_offer("opZEC-USDC", "zec_treasury".into(), "USDC".into(), 90_000_000_000, 680, 3.0, 0, 1);
-    let _ = margin.post_offer("opZEC-USDC", "zec_treasury".into(), "opZEC".into(), 2_000_000_000, 740, 3.0, 0, 1);
 
-    // Register 5 Active Competing Validators for Per-Validator Loop-Staking (`delUM_v / UM`)
-    // Each validator competes via commission cap, DEX instant-exit LP depth, and UM loop-lending offers!
-    let validator_specs: &[(&str, &str, u64, u32, u32, u32, u64, u64, u32)] = &[
-        ("rotko", "Rotko Networks", 1_064_000, 300, 800, 9_995, 180_000_000_000, 250_000_000_000, 390),
-        ("radiant", "Radiant Commons", 1_058_000, 400, 1_000, 9_990, 125_000_000_000, 180_000_000_000, 420),
-        ("zurich", "Zurich Relay", 1_052_000, 500, 1_000, 9_980, 95_000_000_000, 140_000_000_000, 450),
-        ("nordic", "Nordic Provers", 1_049_000, 450, 900, 9_985, 70_000_000_000, 110_000_000_000, 440),
-        ("tokyo", "Tokyo Liquidity", 1_044_000, 600, 1_000, 9_970, 55_000_000_000, 85_000_000_000, 490),
+    // Register 5 Active Validators for Per-Validator Loop-Staking (`delUM_v / UM`) with 0 fake exit LP.
+    let validator_specs: &[(&str, &str, u64, u32, u32, u32)] = &[
+        ("rotko", "Rotko Networks", 1_064_000, 300, 800, 9_995),
+        ("radiant", "Radiant Commons", 1_058_000, 400, 1_000, 9_990),
+        ("zurich", "Zurich Relay", 1_052_000, 500, 1_000, 9_980),
+        ("nordic", "Nordic Provers", 1_049_000, 450, 900, 9_985),
+        ("tokyo", "Tokyo Liquidity", 1_044_000, 600, 1_000, 9_970),
     ];
     let mut tournament = PqLiquidityTournamentEngine::new();
-    for &(slug, vname, rate, comm, cap, uptime, exit_lp, lend_um, borrow_apr) in validator_specs {
-        margin.register_validator_loop_market(slug, vname, rate, 1_120, comm, cap, uptime, exit_lp);
-        let mid = format!("delUM_{slug}-UM");
-        let _ = margin.post_offer(
-            &mid,
-            format!("{slug}_validator_desk"),
-            "UM".to_string(),
-            lend_um,
-            borrow_apr,
-            6.0,
-            0,
-            1,
-        );
+    for &(slug, vname, rate, comm, cap, uptime) in validator_specs {
+        margin.register_validator_loop_market(slug, vname, rate, 1_120, comm, cap, uptime, 0);
         let del_sym = format!("delUM_{slug}");
         tournament.register_gauge(&del_sym, &format!("{vname} ({del_sym}/UM)"), true, Some(slug.to_string()));
     }
@@ -5819,6 +5875,8 @@ pub async fn run_simplex_node(
         chat,
         market_state_path,
         marketplace,
+        order_escrows: BTreeMap::new(),
+        linked_escrows: std::collections::HashSet::new(),
         registry,
         chain_tape: initial_tape,
         next_tape_id,
@@ -6044,11 +6102,21 @@ pub async fn run_simplex_node(
                                                                 dex_positions_to_open.push((
                                                                     a1, a2, *r1, *r2, *p, *q, *fee_bps,
                                                                 ));
+                                                                let gauge_sym = g
+                                                                    .tournament
+                                                                    .gauges
+                                                                    .keys()
+                                                                    .find(|sym| {
+                                                                        let aid = asset_id_from_denom(sym);
+                                                                        aid == *asset_1 || aid == *asset_2
+                                                                    })
+                                                                    .cloned()
+                                                                    .unwrap_or_else(|| "USDC".to_string());
                                                                 let lp_tag = format!("lp_{}", hex::encode(&nonce[..4]));
                                                                 let depth = r1.saturating_add(*r2);
                                                                 g.tournament.record_lp_execution(
                                                                     &lp_tag,
-                                                                    "USDC",
+                                                                    &gauge_sym,
                                                                     false,
                                                                     depth,
                                                                     depth.saturating_mul(*fee_bps as u64) / 10_000,
@@ -6058,16 +6126,96 @@ pub async fn run_simplex_node(
                                                         }
                                                     }
                                                     ExternalValueFlow::LqtVote {
+                                                        incentivized_asset,
                                                         voting_power,
                                                         vote_nullifier,
                                                         ..
                                                     } => {
+                                                        let gauge_sym = g
+                                                            .tournament
+                                                            .gauges
+                                                            .keys()
+                                                            .find(|sym| {
+                                                                asset_id_from_denom(sym) == *incentivized_asset
+                                                            })
+                                                            .cloned()
+                                                            .unwrap_or_else(|| "USDC".to_string());
                                                         let nf_hex = hex::encode(&vote_nullifier[..8]);
-                                                        let _ = g.tournament.cast_vote(
+                                                        if let Ok(entry) = g.tournament.cast_vote(
                                                             format!("pq_{nf_hex}"),
-                                                            "USDC",
+                                                            &gauge_sym,
                                                             *voting_power,
                                                             &nf_hex,
+                                                        ) {
+                                                            push_tape(
+                                                                &mut g,
+                                                                "tournament",
+                                                                &entry.voted_asset,
+                                                                "UM",
+                                                                format!(
+                                                                    "ZK LQT epoch #{} vote: {} power -> {}",
+                                                                    entry.epoch, entry.voting_power, entry.voted_asset
+                                                                ),
+                                                                None,
+                                                            );
+                                                        }
+                                                    }
+                                                    ExternalValueFlow::EscrowOpen {
+                                                        escrow_id,
+                                                        amount,
+                                                        ..
+                                                    } => {
+                                                        push_tape(
+                                                            &mut g,
+                                                            "escrow",
+                                                            &hex::encode(&escrow_id[..6]),
+                                                            "PQ",
+                                                            format!(
+                                                                "Shielded EscrowOpen {} ({} base units locked on-chain)",
+                                                                hex::encode(&escrow_id[..6]),
+                                                                amount
+                                                            ),
+                                                            None,
+                                                        );
+                                                    }
+                                                    ExternalValueFlow::EscrowRelease {
+                                                        escrow_id,
+                                                        party_a_payout,
+                                                        party_b_payout,
+                                                        ..
+                                                    } => {
+                                                        push_tape(
+                                                            &mut g,
+                                                            "escrow",
+                                                            &hex::encode(&escrow_id[..6]),
+                                                            "PQ",
+                                                            format!(
+                                                                "Shielded EscrowRelease {} (0% P2P: A={}, B={})",
+                                                                hex::encode(&escrow_id[..6]),
+                                                                party_a_payout,
+                                                                party_b_payout
+                                                            ),
+                                                            None,
+                                                        );
+                                                    }
+                                                    ExternalValueFlow::EscrowZkSettle {
+                                                        escrow_id,
+                                                        party_a_payout,
+                                                        party_b_payout,
+                                                        ..
+                                                    } => {
+                                                        push_tape(
+                                                            &mut g,
+                                                            "escrow",
+                                                            &hex::encode(&escrow_id[..6]),
+                                                            "zkVM",
+                                                            format!(
+                                                                "PolkaVM+Ligerito EscrowZkSettle {} (A={}, B={})",
+                                                                hex::encode(&escrow_id[..6]),
+                                                                party_a_payout,
+                                                                party_b_payout
+                                                            ),
+                                                            None,
                                                         );
                                                     }
                                                     _ => {}
