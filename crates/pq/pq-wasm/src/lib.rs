@@ -3,10 +3,11 @@
 use std::collections::HashSet;
 
 use penumbra_pq_pool::{
-    asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id, hex_decode_32,
-    lpnft_closed_asset_id, lpnft_opened_asset_id, lpnft_withdrawn_asset_id, unbonding_asset_id,
-    verify_tx_independent, ExternalValueFlow, GovVoteWitness, MerklePath, PqAddress, PqNote,
-    PqSpendKey, PqSwapBody, PqTransaction, PqTransactionPlan, PqTxProver, SecurityProfile,
+    asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
+    escrow_nft_asset_id, hex_decode_32, lpnft_closed_asset_id, lpnft_opened_asset_id,
+    lpnft_withdrawn_asset_id, unbonding_asset_id, verify_tx_independent, ExternalValueFlow,
+    GovVoteWitness, MerklePath, PqAddress, PqNote, PqSpendKey, PqSwapBody, PqTransaction,
+    PqTransactionPlan, PqTxProver, SecurityProfile,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -1159,6 +1160,270 @@ pub fn pq_prove_ibc_withdraw(
         "proof_bytes": metrics.proof_bytes,
         "profile": profile,
         "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `ExternalValueFlow::EscrowOpen` in browser WASM: spends a real shielded note
+/// and mints a shielded `EscrowNFT` optionally pinned to a PolkaVM/zkVM `program_id`.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_escrow_open(
+    seed_hex: &str,
+    note_json: &str,
+    witness_hex: &str,
+    amount: u64,
+    party_b_pk_hex: &str,
+    program_id_hex: &str,
+    initial_state_hash_hex: &str,
+    deadline_height: u64,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let party_b_pk = hex_decode_32(party_b_pk_hex.trim()).map_err(err_js)?;
+    let program_id = if program_id_hex.trim().is_empty() {
+        [0u8; 32]
+    } else {
+        hex_decode_32(program_id_hex.trim()).map_err(err_js)?
+    };
+    let initial_state_hash = if initial_state_hash_hex.trim().is_empty() {
+        [0u8; 32]
+    } else {
+        hex_decode_32(initial_state_hash_hex.trim()).map_err(err_js)?
+    };
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, spend_note) = decode_note_dto(note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
+    if spend_note.amount < total_needed {
+        return Err(err_js("insufficient shielded balance to fund escrow"));
+    }
+
+    let escrow_id = random_32();
+    let nft_id = escrow_nft_asset_id(&escrow_id);
+    let nft_note = PqNote::new(nft_id, 1, sk.address(0), random_32());
+    let change = spend_note.amount - total_needed;
+    let mut outputs = vec![nft_note.clone()];
+    let change_note = if change > 0 {
+        let cn = PqNote::new(spend_note.asset_id, change, sk.address(0), random_32());
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let mut external_flows = vec![ExternalValueFlow::EscrowOpen {
+        escrow_id,
+        asset_id: spend_note.asset_id,
+        amount,
+        party_a_pk: blake3_hash(b"party-pk", &sk.spend_tag()),
+        party_b_pk,
+        program_id,
+        initial_state_hash,
+        deadline_height,
+        escrow_nft_id: nft_id,
+    }];
+    if fee > 0 {
+        external_flows.push(ExternalValueFlow::Fee {
+            asset_id: spend_note.asset_id,
+            amount: fee,
+        });
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: spend_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let nft_dto = encode_note_dto(&format!("escrownft_{}", hex::encode(&escrow_id[..8])), &nft_note, 0)?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&dto.denom, cn, 0)?),
+        None => None,
+    };
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "escrow_id": hex::encode(escrow_id),
+        "escrow_nft_note": nft_dto,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `ExternalValueFlow::EscrowRelease` (0% P2P cooperative release or mutual split) in WASM.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_escrow_release(
+    seed_hex: &str,
+    escrow_nft_note_json: &str,
+    witness_hex: &str,
+    escrow_id_hex: &str,
+    asset_denom: &str,
+    party_a_addr: &str,
+    party_a_payout: u64,
+    party_b_addr: &str,
+    party_b_payout: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let escrow_id = hex_decode_32(escrow_id_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (dto, nft_note) = decode_note_dto(escrow_nft_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let asset_id = asset_id_from_denom(asset_denom);
+
+    let mut outputs = Vec::new();
+    let mut party_a_dto = None;
+    let mut party_b_dto = None;
+    if party_a_payout > 0 {
+        let addr_a = PqAddress::from_penumbra2_string(party_a_addr.trim())
+            .ok_or_else(|| err_js("invalid party_a penumbra2 address"))?;
+        let n = PqNote::new(asset_id, party_a_payout, addr_a, random_32());
+        party_a_dto = Some(encode_note_dto(asset_denom, &n, 0)?);
+        outputs.push(n);
+    }
+    if party_b_payout > 0 {
+        let addr_b = PqAddress::from_penumbra2_string(party_b_addr.trim())
+            .ok_or_else(|| err_js("invalid party_b penumbra2 address"))?;
+        let n = PqNote::new(asset_id, party_b_payout, addr_b, random_32());
+        party_b_dto = Some(encode_note_dto(asset_denom, &n, 0)?);
+        outputs.push(n);
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: nft_note,
+            position: dto.position,
+        }],
+        outputs,
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::EscrowRelease {
+            escrow_id,
+            escrow_nft_id: escrow_nft_asset_id(&escrow_id),
+            asset_id,
+            party_a_payout,
+            party_b_payout,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[path], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "party_a_note": party_a_dto,
+        "party_b_note": party_b_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Prove `ExternalValueFlow::EscrowZkSettle` in WASM (zero counterparty cooperation; settles
+/// strictly against an on-chain verified PolkaVM + Ligerito HVZK proof!).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_escrow_zk_settle(
+    seed_hex: &str,
+    escrow_id_hex: &str,
+    asset_denom: &str,
+    program_id_hex: &str,
+    initial_state_hash_hex: &str,
+    execution_trace_hash_hex: &str,
+    verdict_proof_hash_hex: &str,
+    party_a_addr: &str,
+    party_a_payout: u64,
+    party_b_addr: &str,
+    party_b_payout: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let escrow_id = hex_decode_32(escrow_id_hex.trim()).map_err(err_js)?;
+    let program_id = hex_decode_32(program_id_hex.trim()).map_err(err_js)?;
+    let initial_state_hash = hex_decode_32(initial_state_hash_hex.trim()).map_err(err_js)?;
+    let execution_trace_hash = hex_decode_32(execution_trace_hash_hex.trim()).map_err(err_js)?;
+    let verdict_proof_hash = hex_decode_32(verdict_proof_hash_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let asset_id = asset_id_from_denom(asset_denom);
+
+    let mut outputs = Vec::new();
+    let mut party_a_dto = None;
+    let mut party_b_dto = None;
+    if party_a_payout > 0 {
+        let addr_a = PqAddress::from_penumbra2_string(party_a_addr.trim())
+            .ok_or_else(|| err_js("invalid party_a penumbra2 address"))?;
+        let n = PqNote::new(asset_id, party_a_payout, addr_a, random_32());
+        party_a_dto = Some(encode_note_dto(asset_denom, &n, 0)?);
+        outputs.push(n);
+    }
+    if party_b_payout > 0 {
+        let addr_b = PqAddress::from_penumbra2_string(party_b_addr.trim())
+            .ok_or_else(|| err_js("invalid party_b penumbra2 address"))?;
+        let n = PqNote::new(asset_id, party_b_payout, addr_b, random_32());
+        party_b_dto = Some(encode_note_dto(asset_denom, &n, 0)?);
+        outputs.push(n);
+    }
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![],
+        outputs,
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::EscrowZkSettle {
+            escrow_id,
+            asset_id,
+            program_id,
+            initial_state_hash,
+            execution_trace_hash,
+            verdict_proof_hash,
+            party_a_payout,
+            party_b_payout,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "party_a_note": party_a_dto,
+        "party_b_note": party_b_dto,
     }))
     .map_err(err_js)
 }
