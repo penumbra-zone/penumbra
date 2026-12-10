@@ -33,6 +33,8 @@ use penumbra_consensus_simplex::{
     MarketOrder, PerpSnapshot, PqLiquidityTournamentEngine, RegisterGuildParams,
     ShieldedPerpEngine, SubcourtInfo, SyndicateGuild, VendorProfile, swap_asset_to_quote,
     R1_FEE_BPS, R1_JURORS, R2_FEE_BPS, R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS,
+    PokerHandSpec, ZkVmPokerProof, commit_poker_initial_state, poker_pvm_program_id,
+    prove_poker_pvm_escrow, verify_poker_pvm_escrow,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -3376,6 +3378,115 @@ async fn handle_market_guild_register(
     Ok(Json(guild))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ProvePokerEscrowRequest {
+    escrow_id_hex: String,
+    spec: PokerHandSpec,
+}
+
+async fn handle_pq_escrows(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let active: Vec<serde_json::Value> = g
+        .pool
+        .active_escrows
+        .values()
+        .map(|e| {
+            serde_json::json!({
+                "escrow_id": hex::encode(e.escrow_id),
+                "asset_id": hex::encode(e.asset_id),
+                "amount": e.amount,
+                "party_a_pk": hex::encode(e.party_a_pk),
+                "party_b_pk": hex::encode(e.party_b_pk),
+                "program_id": hex::encode(e.program_id),
+                "initial_state_hash": hex::encode(e.initial_state_hash),
+                "deadline_height": e.deadline_height,
+                "escrow_nft_id": hex::encode(e.escrow_nft_id),
+                "zkvm_verdict_verified": g.pool.verified_zkvm_verdicts.contains_key(&e.escrow_id),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "poker_pvm_program_id": hex::encode(poker_pvm_program_id()),
+        "active_escrows": active,
+        "settled_escrow_count": g.pool.settled_escrows.len(),
+        "verified_zkvm_verdicts": g.pool.verified_zkvm_verdicts.len(),
+    })))
+}
+
+async fn handle_zkvm_prove_poker(
+    Json(req): Json<ProvePokerEscrowRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let id_bytes = hex::decode(req.escrow_id_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid escrow_id_hex: {e}")))?;
+    if id_bytes.len() != 32 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "escrow_id_hex must be 32 bytes (64 hex chars)".to_string(),
+        ));
+    }
+    let mut escrow_id = [0u8; 32];
+    escrow_id.copy_from_slice(&id_bytes);
+    let initial_state_hash = commit_poker_initial_state(&req.spec);
+    let proof = prove_poker_pvm_escrow(escrow_id, &req.spec)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "initial_state_hash": hex::encode(initial_state_hash),
+        "program_id": hex::encode(proof.program_id),
+        "winner_seat": proof.winner_seat,
+        "party_a_payout": proof.party_a_payout,
+        "party_b_payout": proof.party_b_payout,
+        "steps_executed": proof.steps_executed,
+        "prove_ms": proof.prove_ms,
+        "proof_bytes_len": proof.ligerito_proof_bytes.len(),
+        "verdict_proof_hash": hex::encode(proof.verdict_proof_hash),
+        "proof": proof,
+    })))
+}
+
+async fn handle_zkvm_verify_poker(
+    State(st): State<PqHttpState>,
+    Json(proof): Json<ZkVmPokerProof>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let t0 = std::time::Instant::now();
+    let verdict = verify_poker_pvm_escrow(&proof)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let registered_for_active_escrow = if let Some(rec) = g.pool.active_escrows.get(&verdict.escrow_id) {
+        if rec.program_id != verdict.program_id || rec.initial_state_hash != verdict.initial_state_hash {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "zkVM proof program_id or initial_state_hash does not match on-chain EscrowOpen".to_string(),
+            ));
+        }
+        g.pool.register_verified_zkvm_verdict(verdict.clone());
+        true
+    } else {
+        false
+    };
+
+    Ok(Json(serde_json::json!({
+        "verified": true,
+        "verify_ms": verify_ms,
+        "registered_for_active_escrow": registered_for_active_escrow,
+        "escrow_id": hex::encode(verdict.escrow_id),
+        "program_id": hex::encode(verdict.program_id),
+        "execution_trace_hash": hex::encode(verdict.execution_trace_hash),
+        "verdict_proof_hash": hex::encode(verdict.verdict_proof_hash),
+        "party_a_payout": verdict.party_a_payout,
+        "party_b_payout": verdict.party_b_payout,
+    })))
+}
+
 async fn handle_market_gov_config(
     State(st): State<PqHttpState>,
     Json(req): Json<EscrowGovernanceConfig>,
@@ -5593,24 +5704,9 @@ pub async fn run_simplex_node(
         );
         let del_sym = format!("delUM_{slug}");
         tournament.register_gauge(&del_sym, &format!("{vname} ({del_sym}/UM)"), true, Some(slug.to_string()));
-        tournament.record_lp_execution(
-            &format!("{slug}_validator_lp"),
-            &del_sym,
-            true,
-            exit_lp / 2,
-            exit_lp / 400,
-            exit_lp,
-        );
     }
-    // Seed live PQ Liquidity Tournament v2 epoch votes & core DEX LP execution entries
-    let _ = tournament.cast_vote("rotko_stakers".into(), "USDC", 620_000, "seed_v1");
-    let _ = tournament.cast_vote("btc_desk".into(), "pBTC", 410_000, "seed_v2");
-    let _ = tournament.cast_vote("rotko_delegators".into(), "delUM_rotko", 380_000, "seed_v3");
-    let _ = tournament.cast_vote("radiant_delegators".into(), "delUM_radiant", 240_000, "seed_v4");
-    let _ = tournament.cast_vote("hard_coop".into(), "HARD", 190_000, "seed_v5");
-    tournament.record_lp_execution("rotko_mm", "USDC", true, 320_000_000_000, 480_000_000, 150_000_000_000);
-    tournament.record_lp_execution("radiant_lp", "pBTC", true, 210_000_000_000, 315_000_000, 120_000_000_000);
-    tournament.record_lp_execution("hard_syndicate", "HARD", false, 85_000_000_000, 127_500_000, 40_000_000_000);
+    // Zero fake seeded LQT votes or fake LP providers — tournament tallies ONLY real on-chain
+    // PqTransaction LqtVote proofs and real DexPositionOpen fills!
 
     // Seed tiered ownership-encrypted channels for flagship Syndicates ($VOC & $COMPUTE)
     let mut chat = TieredSyndicateChat::new();
@@ -5928,27 +6024,53 @@ pub async fn run_simplex_node(
                                                 }
                                             }
                                             for flow in &pq_tx.body.external_flows {
-                                                if let ExternalValueFlow::DexPositionOpen {
-                                                    asset_1,
-                                                    asset_2,
-                                                    r1,
-                                                    r2,
-                                                    p,
-                                                    q,
-                                                    fee_bps,
-                                                    ..
-                                                } = flow
-                                                {
-                                                    if let (Some(a1), Some(a2)) = (
-                                                        map_pq_asset_to_sdk_id(asset_1),
-                                                        map_pq_asset_to_sdk_id(asset_2),
-                                                    ) {
-                                                        if a1 != a2 {
-                                                            dex_positions_to_open.push((
-                                                                a1, a2, *r1, *r2, *p, *q, *fee_bps,
-                                                            ));
+                                                match flow {
+                                                    ExternalValueFlow::DexPositionOpen {
+                                                        asset_1,
+                                                        asset_2,
+                                                        r1,
+                                                        r2,
+                                                        p,
+                                                        q,
+                                                        fee_bps,
+                                                        nonce,
+                                                        ..
+                                                    } => {
+                                                        if let (Some(a1), Some(a2)) = (
+                                                            map_pq_asset_to_sdk_id(asset_1),
+                                                            map_pq_asset_to_sdk_id(asset_2),
+                                                        ) {
+                                                            if a1 != a2 {
+                                                                dex_positions_to_open.push((
+                                                                    a1, a2, *r1, *r2, *p, *q, *fee_bps,
+                                                                ));
+                                                                let lp_tag = format!("lp_{}", hex::encode(&nonce[..4]));
+                                                                let depth = r1.saturating_add(*r2);
+                                                                g.tournament.record_lp_execution(
+                                                                    &lp_tag,
+                                                                    "USDC",
+                                                                    false,
+                                                                    depth,
+                                                                    depth.saturating_mul(*fee_bps as u64) / 10_000,
+                                                                    depth,
+                                                                );
+                                                            }
                                                         }
                                                     }
+                                                    ExternalValueFlow::LqtVote {
+                                                        voting_power,
+                                                        vote_nullifier,
+                                                        ..
+                                                    } => {
+                                                        let nf_hex = hex::encode(&vote_nullifier[..8]);
+                                                        let _ = g.tournament.cast_vote(
+                                                            format!("pq_{nf_hex}"),
+                                                            "USDC",
+                                                            *voting_power,
+                                                            &nf_hex,
+                                                        );
+                                                    }
+                                                    _ => {}
                                                 }
                                             }
                                             included_tx_blobs.push(item.tx_bytes);
@@ -6349,6 +6471,9 @@ pub async fn run_simplex_node(
         .route("/market/guilds", get(handle_market_guilds))
         .route("/market/guild/register", post(handle_market_guild_register))
         .route("/market/governance/config", post(handle_market_gov_config))
+        .route("/pq/escrows", get(handle_pq_escrows))
+        .route("/pq/escrow/zkvm/prove-poker", post(handle_zkvm_prove_poker))
+        .route("/pq/escrow/zkvm/verify-poker", post(handle_zkvm_verify_poker))
         .route("/market/juror/register", post(handle_market_juror_register))
         .route("/market/create", post(handle_market_create))
         .route("/market/buy", post(handle_market_buy))

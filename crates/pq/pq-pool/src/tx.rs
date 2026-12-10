@@ -301,6 +301,42 @@ pub enum ExternalValueFlow {
         refunded_input_asset: AssetId,
         refunded_input_amount: u64,
     },
+    /// Real shielded escrow lock: spends `amount` of `asset_id` from real PQ notes and mints
+    /// a shielded `EscrowNFT` (`escrow_nft_id`). Optionally pins a deterministic PolkaVM/zkVM
+    /// `program_id` + `initial_state_hash` (e.g. `poker-pvm`) for zero-human ZK settlement!
+    EscrowOpen {
+        escrow_id: Hash32,
+        asset_id: AssetId,
+        amount: u64,
+        party_a_pk: Hash32,
+        party_b_pk: Hash32,
+        program_id: Hash32,
+        initial_state_hash: Hash32,
+        deadline_height: u64,
+        escrow_nft_id: AssetId,
+    },
+    /// Real Tier-0 P2P cooperative release or mutual split (0% fee): burns `EscrowNFT` and
+    /// mints real shielded notes (`party_a_payout + party_b_payout == escrow.amount`).
+    EscrowRelease {
+        escrow_id: Hash32,
+        escrow_nft_id: AssetId,
+        asset_id: AssetId,
+        party_a_payout: u64,
+        party_b_payout: u64,
+    },
+    /// Real Tier-1 PolkaVM + Ligerito zkVM deterministic settlement (0% fee, zero counterparty
+    /// cooperation required): settles `escrow_id` strictly against a cryptographically verified
+    /// Ligerito execution proof (`verdict_proof_hash`) and mints real shielded payout notes!
+    EscrowZkSettle {
+        escrow_id: Hash32,
+        asset_id: AssetId,
+        program_id: Hash32,
+        initial_state_hash: Hash32,
+        execution_trace_hash: Hash32,
+        verdict_proof_hash: Hash32,
+        party_a_payout: u64,
+        party_b_payout: u64,
+    },
     /// Explicit transaction fee paid in public visible balance.
     Fee { asset_id: AssetId, amount: u64 },
 }
@@ -763,6 +799,67 @@ fn compute_and_check_balance(
                         .checked_add(*refunded_input_amount as i128)
                         .ok_or(PqPoolError::BalanceMismatch)?;
                 }
+            }
+            ExternalValueFlow::EscrowOpen {
+                escrow_id,
+                asset_id,
+                amount,
+                escrow_nft_id,
+                ..
+            } => {
+                if *amount == 0 || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id) {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid EscrowOpen amount or nft id".into(),
+                    ));
+                }
+                let e_in = visible.entry(*asset_id).or_default();
+                *e_in = e_in
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = visible.entry(*escrow_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::EscrowRelease {
+                escrow_id,
+                escrow_nft_id,
+                asset_id,
+                party_a_payout,
+                party_b_payout,
+            } => {
+                let total = party_a_payout
+                    .checked_add(*party_b_payout)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                if total == 0 || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id) {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid EscrowRelease payout or nft id".into(),
+                    ));
+                }
+                let e_nft = visible.entry(*escrow_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_out = visible.entry(*asset_id).or_default();
+                *e_out = e_out
+                    .checked_add(total as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::EscrowZkSettle {
+                asset_id,
+                program_id,
+                party_a_payout,
+                party_b_payout,
+                ..
+            } => {
+                let total = party_a_payout
+                    .checked_add(*party_b_payout)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                if total == 0 || *program_id == [0u8; 32] {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid EscrowZkSettle program_id or zero payout".into(),
+                    ));
+                }
+                let e_out = visible.entry(*asset_id).or_default();
+                *e_out = e_out
+                    .checked_add(total as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::Fee { asset_id, amount } => {
                 let entry = visible.entry(*asset_id).or_default();
@@ -1498,6 +1595,67 @@ pub fn verify_tx_independent_with_min_profile(
                         .checked_add(*refunded_input_amount as i128)
                         .ok_or(PqPoolError::BalanceMismatch)?;
                 }
+            }
+            ExternalValueFlow::EscrowOpen {
+                escrow_id,
+                asset_id,
+                amount,
+                escrow_nft_id,
+                ..
+            } => {
+                if *amount == 0 || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id) {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid EscrowOpen amount or nft id".into(),
+                    ));
+                }
+                let e_in = expected_vis.entry(*asset_id).or_default();
+                *e_in = e_in
+                    .checked_sub(*amount as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = expected_vis.entry(*escrow_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::EscrowRelease {
+                escrow_id,
+                escrow_nft_id,
+                asset_id,
+                party_a_payout,
+                party_b_payout,
+            } => {
+                let total = party_a_payout
+                    .checked_add(*party_b_payout)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                if total == 0 || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id) {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid EscrowRelease payout or nft id".into(),
+                    ));
+                }
+                let e_nft = expected_vis.entry(*escrow_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_out = expected_vis.entry(*asset_id).or_default();
+                *e_out = e_out
+                    .checked_add(total as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::EscrowZkSettle {
+                asset_id,
+                program_id,
+                party_a_payout,
+                party_b_payout,
+                ..
+            } => {
+                let total = party_a_payout
+                    .checked_add(*party_b_payout)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                if total == 0 || *program_id == [0u8; 32] {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid EscrowZkSettle program_id or zero payout".into(),
+                    ));
+                }
+                let e_out = expected_vis.entry(*asset_id).or_default();
+                *e_out = e_out
+                    .checked_add(total as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::Fee { asset_id, amount } => {
                 let entry = expected_vis.entry(*asset_id).or_default();

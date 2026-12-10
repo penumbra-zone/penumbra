@@ -202,6 +202,11 @@ pub fn auction_nft_asset_id(auction_id: &Hash32) -> AssetId {
     blake3_hash(b"penumbra2-auction-nft", auction_id)
 }
 
+/// Deterministic `AssetId` for a shielded `EscrowNFT` backing a real PQ escrow.
+pub fn escrow_nft_asset_id(escrow_id: &Hash32) -> AssetId {
+    blake3_hash(b"penumbra2-escrow-nft-v1", escrow_id)
+}
+
 /// Deterministic Tachyon-style epoch-scoped nullifier `BLAKE3("penumbra2-nf", nk || epoch || note_cm)`.
 pub fn derive_epoch_nullifier(nk: &[u8; 32], epoch: u64, note_cm: &NoteCommitment) -> Nullifier {
     let mut buf = [0u8; 72];

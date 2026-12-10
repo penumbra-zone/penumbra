@@ -17,6 +17,7 @@ ligerito = { workspace = true }
 ligerito-binary-fields = { workspace = true }
 ligerito-wots = { workspace = true }
 penumbra-pq-pool = { path = "../pq-pool" }
+poker-pvm = { path = "/steam/rotko/zk.poker/crates/poker-pvm" }
 postcard = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }

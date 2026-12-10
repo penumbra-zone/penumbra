@@ -127,14 +127,7 @@ impl PqLiquidityTournamentEngine {
             lp_entries: BTreeMap::new(),
             delegators: Vec::new(),
             spent_vote_nullifiers: HashSet::new(),
-            previous_epochs: vec![LqtEpochSummary {
-                epoch: 0,
-                total_votes: 1_840_000,
-                total_lp_rewards_um_micro: 20_000_000_000,
-                total_delegator_rewards_um_micro: 5_000_000_000,
-                winning_asset: "USDC".to_string(),
-                active_lps: 11,
-            }],
+            previous_epochs: Vec::new(),
         };
         eng.register_gauge("USDC", "USDC / UM", false, None);
         eng.register_gauge("pBTC", "pBTC / UM", false, None);

@@ -18,6 +18,7 @@ pub mod registry;
 pub mod simplex;
 pub mod tournament;
 pub mod watcher;
+pub mod zkvm_escrow;
 pub mod zoda;
 
 pub use chat::{
@@ -95,6 +96,11 @@ pub use simplex::{
     detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
     ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,
     SimplexValidatorNode, ValidatorIdentity,
+};
+pub use zkvm_escrow::{
+    commit_poker_initial_state, poker_pvm_program_id, prove_poker_pvm_escrow,
+    verify_poker_pvm_escrow, PokerActionStep, PokerHandSpec, ZkVmEscrowError, ZkVmPokerProof,
+    ZkVmTraceStep,
 };
 pub use zoda::{
     encode_block_da, encode_vss, encode_vss_with_seed, reconstruct_and_verify, reconstruct_vss,

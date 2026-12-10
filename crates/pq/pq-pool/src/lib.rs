@@ -13,7 +13,7 @@ pub use circuit::{PqR1csBuilder, R1csZeroCheckProof};
 pub use keys::{
     asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
     derive_canonical_nullifier, derive_epoch_nullifier, derive_gov_vote_nullifier,
-    lpnft_closed_asset_id, lpnft_opened_asset_id, lpnft_withdrawn_asset_id,
+    escrow_nft_asset_id, lpnft_closed_asset_id, lpnft_opened_asset_id, lpnft_withdrawn_asset_id,
     position_id_from_nonce, unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth,
     Nullifier, PqAddress, PqNote, PqSpendKey,
 };
@@ -22,7 +22,7 @@ pub use memo::{
 };
 pub use pool::{
     DutchAuctionRecord, GovTally, PendingFrostWithdrawal, PendingIbcV1Packet, PendingIbcV2Packet,
-    PqShieldedPool,
+    PqShieldedPool, ShieldedEscrowRecord, VerifiedZkVmVerdict,
 };
 pub use tree::{
     merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,

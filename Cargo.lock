@@ -5247,6 +5247,7 @@ dependencies = [
  "ligerito-binary-fields",
  "ligerito-wots",
  "penumbra-pq-pool",
+ "poker-pvm",
  "postcard",
  "rand 0.8.8",
  "reqwest 0.12.9",
@@ -5278,6 +5279,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.10.8",
  "thiserror 1.0.69",
 ]
 
@@ -5285,6 +5287,7 @@ dependencies = [
 name = "penumbra-pq-wasm"
 version = "2.1.1"
 dependencies = [
+ "blake3",
  "getrandom",
  "hex",
  "js-sys",
@@ -5325,6 +5328,7 @@ dependencies = [
  "metrics",
  "once_cell",
  "parking_lot",
+ "pbjson-types",
  "penumbra-sdk-asset",
  "penumbra-sdk-auction",
  "penumbra-sdk-community-pool",
@@ -6844,6 +6848,10 @@ checksum = "51bae2ac328883f7acdfea3d66a7c35751187f870bc81f94563733a154d7a670"
 dependencies = [
  "plotters-backend",
 ]
+
+[[package]]
+name = "poker-pvm"
+version = "0.1.0"
 
 [[package]]
 name = "polling"

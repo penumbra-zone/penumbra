@@ -792,6 +792,44 @@ impl PqR1csBuilder {
                             .push(*refunded_input_amount);
                     }
                 }
+                ExternalValueFlow::EscrowOpen {
+                    asset_id,
+                    amount,
+                    escrow_nft_id,
+                    ..
+                } => {
+                    assets.insert(*asset_id);
+                    outflows.entry(*asset_id).or_default().push(*amount);
+                    assets.insert(*escrow_nft_id);
+                    inflows.entry(*escrow_nft_id).or_default().push(1);
+                }
+                ExternalValueFlow::EscrowRelease {
+                    escrow_nft_id,
+                    asset_id,
+                    party_a_payout,
+                    party_b_payout,
+                    ..
+                } => {
+                    assets.insert(*escrow_nft_id);
+                    outflows.entry(*escrow_nft_id).or_default().push(1);
+                    let total = party_a_payout.saturating_add(*party_b_payout);
+                    if total > 0 {
+                        assets.insert(*asset_id);
+                        inflows.entry(*asset_id).or_default().push(total);
+                    }
+                }
+                ExternalValueFlow::EscrowZkSettle {
+                    asset_id,
+                    party_a_payout,
+                    party_b_payout,
+                    ..
+                } => {
+                    let total = party_a_payout.saturating_add(*party_b_payout);
+                    if total > 0 {
+                        assets.insert(*asset_id);
+                        inflows.entry(*asset_id).or_default().push(total);
+                    }
+                }
                 ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
                 | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
                 | ExternalValueFlow::IbcV1Withdrawal { asset_id, amount, .. }

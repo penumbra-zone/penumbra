@@ -136,6 +136,33 @@ pub struct DutchAuctionRecord {
     pub end_height: u64,
 }
 
+/// Active real shielded escrow locked inside `penumbra-2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShieldedEscrowRecord {
+    pub escrow_id: Hash32,
+    pub asset_id: AssetId,
+    pub amount: u64,
+    pub party_a_pk: Hash32,
+    pub party_b_pk: Hash32,
+    pub program_id: Hash32,
+    pub initial_state_hash: Hash32,
+    pub deadline_height: u64,
+    pub escrow_nft_id: AssetId,
+}
+
+/// Cryptographically verified PolkaVM + Ligerito zkVM execution verdict authorizing
+/// deterministic `EscrowZkSettle` payout with zero counterparty cooperation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedZkVmVerdict {
+    pub escrow_id: Hash32,
+    pub program_id: Hash32,
+    pub initial_state_hash: Hash32,
+    pub execution_trace_hash: Hash32,
+    pub verdict_proof_hash: Hash32,
+    pub party_a_payout: u64,
+    pub party_b_payout: u64,
+}
+
 /// Live `penumbra-2` post-quantum shielded pool state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqShieldedPool {
@@ -178,6 +205,14 @@ pub struct PqShieldedPool {
     pub active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
     #[serde(default)]
     pub withdrawn_auctions: HashSet<Hash32>,
+    /// Active & settled real shielded escrows (backed by real spent PQ notes!).
+    #[serde(default)]
+    pub active_escrows: BTreeMap<Hash32, ShieldedEscrowRecord>,
+    #[serde(default)]
+    pub settled_escrows: HashSet<Hash32>,
+    /// Verified PolkaVM + Ligerito zkVM execution verdicts registered ONLY after proof verification.
+    #[serde(default)]
+    pub verified_zkvm_verdicts: BTreeMap<Hash32, VerifiedZkVmVerdict>,
     /// Native ICS-20 IBC v1 support directly inside the PQ shielded pool (zero v1 Groth16 needed!).
     #[serde(default)]
     pub ibcv1_received_packets: HashSet<(String, u64)>,
@@ -246,6 +281,9 @@ impl PqShieldedPool {
             delegated_by_validator: BTreeMap::new(),
             active_auctions: BTreeMap::new(),
             withdrawn_auctions: HashSet::new(),
+            active_escrows: BTreeMap::new(),
+            settled_escrows: HashSet::new(),
+            verified_zkvm_verdicts: BTreeMap::new(),
             ibcv1_received_packets: HashSet::new(),
             ibcv1_refunded_packets: HashSet::new(),
             pending_ibcv1_packets: Vec::new(),
@@ -298,8 +336,80 @@ impl PqShieldedPool {
     /// Deserialize `PqShieldedPool` from postcard bytes, falling back seamlessly to older
     /// snapshot layouts so live testnet notes are never lost across upgrades.
     pub fn from_postcard_compat(bytes: &[u8]) -> Option<Self> {
-        if let Ok(v4) = postcard::from_bytes::<Self>(bytes) {
-            return Some(v4);
+        if let Ok(v5) = postcard::from_bytes::<Self>(bytes) {
+            return Some(v5);
+        }
+        #[derive(Deserialize)]
+        struct PqShieldedPoolV4 {
+            state_tree: PqStateTree,
+            nullifiers: TachyonNullifierAccumulator,
+            swap_outputs: BatchSwapOutputAccumulator,
+            valid_anchors: HashSet<Hash32>,
+            turnstile_caps: BTreeMap<AssetId, u64>,
+            turnstile_migrated: BTreeMap<AssetId, u64>,
+            penumbra1_spent_nfs: HashSet<Hash32>,
+            frost_received_deposits: HashSet<(String, Hash32)>,
+            pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
+            ibcv2_received_packets: HashSet<(u64, u64)>,
+            pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
+            next_ibcv2_sequence: u64,
+            claimed_swaps: HashSet<Hash32>,
+            closed_positions: HashSet<Hash32>,
+            withdrawn_positions: HashSet<Hash32>,
+            used_vote_nullifiers: HashSet<Hash32>,
+            gov_tallies: BTreeMap<u64, GovTally>,
+            delegated_by_validator: BTreeMap<Hash32, u128>,
+            active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
+            withdrawn_auctions: HashSet<Hash32>,
+            ibcv1_received_packets: HashSet<(String, u64)>,
+            ibcv1_refunded_packets: HashSet<(String, u64)>,
+            pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
+            next_ibcv1_sequence: BTreeMap<String, u64>,
+            legacy_v1_frozen: bool,
+            turnstile_window_bps: u32,
+            turnstile_window_migrated: BTreeMap<AssetId, u64>,
+            turnstile_breaker_tripped: bool,
+            spent_canonical_nullifiers: HashSet<Nullifier>,
+            anchor_history: VecDeque<Hash32>,
+            min_security_profile: SecurityProfile,
+        }
+        if let Ok(v4) = postcard::from_bytes::<PqShieldedPoolV4>(bytes) {
+            return Some(Self {
+                state_tree: v4.state_tree,
+                nullifiers: v4.nullifiers,
+                swap_outputs: v4.swap_outputs,
+                valid_anchors: v4.valid_anchors,
+                turnstile_caps: v4.turnstile_caps,
+                turnstile_migrated: v4.turnstile_migrated,
+                penumbra1_spent_nfs: v4.penumbra1_spent_nfs,
+                frost_received_deposits: v4.frost_received_deposits,
+                pending_frost_withdrawals: v4.pending_frost_withdrawals,
+                ibcv2_received_packets: v4.ibcv2_received_packets,
+                pending_ibcv2_packets: v4.pending_ibcv2_packets,
+                next_ibcv2_sequence: v4.next_ibcv2_sequence,
+                claimed_swaps: v4.claimed_swaps,
+                closed_positions: v4.closed_positions,
+                withdrawn_positions: v4.withdrawn_positions,
+                used_vote_nullifiers: v4.used_vote_nullifiers,
+                gov_tallies: v4.gov_tallies,
+                delegated_by_validator: v4.delegated_by_validator,
+                active_auctions: v4.active_auctions,
+                withdrawn_auctions: v4.withdrawn_auctions,
+                active_escrows: BTreeMap::new(),
+                settled_escrows: HashSet::new(),
+                verified_zkvm_verdicts: BTreeMap::new(),
+                ibcv1_received_packets: v4.ibcv1_received_packets,
+                ibcv1_refunded_packets: v4.ibcv1_refunded_packets,
+                pending_ibcv1_packets: v4.pending_ibcv1_packets,
+                next_ibcv1_sequence: v4.next_ibcv1_sequence,
+                legacy_v1_frozen: v4.legacy_v1_frozen,
+                turnstile_window_bps: v4.turnstile_window_bps,
+                turnstile_window_migrated: v4.turnstile_window_migrated,
+                turnstile_breaker_tripped: v4.turnstile_breaker_tripped,
+                spent_canonical_nullifiers: v4.spent_canonical_nullifiers,
+                anchor_history: v4.anchor_history,
+                min_security_profile: v4.min_security_profile,
+            });
         }
         #[derive(Deserialize)]
         struct PqShieldedPoolV3 {
@@ -351,6 +461,9 @@ impl PqShieldedPool {
                 delegated_by_validator: v3.delegated_by_validator,
                 active_auctions: v3.active_auctions,
                 withdrawn_auctions: v3.withdrawn_auctions,
+                active_escrows: BTreeMap::new(),
+                settled_escrows: HashSet::new(),
+                verified_zkvm_verdicts: BTreeMap::new(),
                 ibcv1_received_packets: v3.ibcv1_received_packets,
                 ibcv1_refunded_packets: v3.ibcv1_refunded_packets,
                 pending_ibcv1_packets: v3.pending_ibcv1_packets,
@@ -409,6 +522,9 @@ impl PqShieldedPool {
                 delegated_by_validator: v2.delegated_by_validator,
                 active_auctions: v2.active_auctions,
                 withdrawn_auctions: v2.withdrawn_auctions,
+                active_escrows: BTreeMap::new(),
+                settled_escrows: HashSet::new(),
+                verified_zkvm_verdicts: BTreeMap::new(),
                 ibcv1_received_packets: HashSet::new(),
                 ibcv1_refunded_packets: HashSet::new(),
                 pending_ibcv1_packets: Vec::new(),
@@ -460,6 +576,9 @@ impl PqShieldedPool {
                 delegated_by_validator: BTreeMap::new(),
                 active_auctions: BTreeMap::new(),
                 withdrawn_auctions: HashSet::new(),
+                active_escrows: BTreeMap::new(),
+                settled_escrows: HashSet::new(),
+                verified_zkvm_verdicts: BTreeMap::new(),
                 ibcv1_received_packets: HashSet::new(),
                 ibcv1_refunded_packets: HashSet::new(),
                 pending_ibcv1_packets: Vec::new(),
@@ -511,6 +630,8 @@ impl PqShieldedPool {
         let mut seen_withdrawn_pos: HashSet<Hash32> = HashSet::new();
         let mut seen_vote_nfs: HashSet<Hash32> = HashSet::new();
         let mut seen_withdrawn_auctions: HashSet<Hash32> = HashSet::new();
+        let mut seen_opened_escrows: HashSet<Hash32> = HashSet::new();
+        let mut seen_settled_escrows: HashSet<Hash32> = HashSet::new();
         let mut batch_migrated: BTreeMap<AssetId, u128> = BTreeMap::new();
 
         for flow in &tx.body.external_flows {
@@ -656,6 +777,85 @@ impl PqShieldedPool {
                         || !seen_withdrawn_auctions.insert(*auction_id)
                     {
                         return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::EscrowOpen { escrow_id, .. } => {
+                    if self.active_escrows.contains_key(escrow_id)
+                        || self.settled_escrows.contains(escrow_id)
+                        || !seen_opened_escrows.insert(*escrow_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::EscrowRelease {
+                    escrow_id,
+                    escrow_nft_id,
+                    asset_id,
+                    party_a_payout,
+                    party_b_payout,
+                } => {
+                    if self.settled_escrows.contains(escrow_id)
+                        || !seen_settled_escrows.insert(*escrow_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    let rec = self.active_escrows.get(escrow_id).ok_or_else(|| {
+                        PqPoolError::ConstraintUnsatisfied("unknown active escrow_id".into())
+                    })?;
+                    let total = party_a_payout
+                        .checked_add(*party_b_payout)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                    if rec.asset_id != *asset_id
+                        || rec.escrow_nft_id != *escrow_nft_id
+                        || total != rec.amount
+                    {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                }
+                ExternalValueFlow::EscrowZkSettle {
+                    escrow_id,
+                    asset_id,
+                    program_id,
+                    initial_state_hash,
+                    execution_trace_hash,
+                    verdict_proof_hash,
+                    party_a_payout,
+                    party_b_payout,
+                } => {
+                    if self.settled_escrows.contains(escrow_id)
+                        || !seen_settled_escrows.insert(*escrow_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    let rec = self.active_escrows.get(escrow_id).ok_or_else(|| {
+                        PqPoolError::ConstraintUnsatisfied("unknown active escrow_id".into())
+                    })?;
+                    let total = party_a_payout
+                        .checked_add(*party_b_payout)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                    if rec.asset_id != *asset_id
+                        || rec.program_id != *program_id
+                        || rec.initial_state_hash != *initial_state_hash
+                        || total != rec.amount
+                    {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                    let verdict = self.verified_zkvm_verdicts.get(escrow_id).ok_or_else(|| {
+                        PqPoolError::ConstraintUnsatisfied(
+                            "missing verified PolkaVM + Ligerito zkVM proof for escrow".into(),
+                        )
+                    })?;
+                    if verdict.program_id != *program_id
+                        || verdict.initial_state_hash != *initial_state_hash
+                        || verdict.execution_trace_hash != *execution_trace_hash
+                        || verdict.verdict_proof_hash != *verdict_proof_hash
+                        || verdict.party_a_payout != *party_a_payout
+                        || verdict.party_b_payout != *party_b_payout
+                    {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "EscrowZkSettle payout or hashes do not match verified zkVM proof"
+                                .into(),
+                        ));
                     }
                 }
                 _ => {}
@@ -872,11 +1072,53 @@ impl PqShieldedPool {
                     self.active_auctions.remove(auction_id);
                     self.withdrawn_auctions.insert(*auction_id);
                 }
+                ExternalValueFlow::EscrowOpen {
+                    escrow_id,
+                    asset_id,
+                    amount,
+                    party_a_pk,
+                    party_b_pk,
+                    program_id,
+                    initial_state_hash,
+                    deadline_height,
+                    escrow_nft_id,
+                } => {
+                    self.active_escrows.insert(
+                        *escrow_id,
+                        ShieldedEscrowRecord {
+                            escrow_id: *escrow_id,
+                            asset_id: *asset_id,
+                            amount: *amount,
+                            party_a_pk: *party_a_pk,
+                            party_b_pk: *party_b_pk,
+                            program_id: *program_id,
+                            initial_state_hash: *initial_state_hash,
+                            deadline_height: *deadline_height,
+                            escrow_nft_id: *escrow_nft_id,
+                        },
+                    );
+                }
+                ExternalValueFlow::EscrowRelease { escrow_id, .. } => {
+                    self.active_escrows.remove(escrow_id);
+                    self.settled_escrows.insert(*escrow_id);
+                }
+                ExternalValueFlow::EscrowZkSettle { escrow_id, .. } => {
+                    self.active_escrows.remove(escrow_id);
+                    self.verified_zkvm_verdicts.remove(escrow_id);
+                    self.settled_escrows.insert(*escrow_id);
+                }
                 _ => {}
             }
         }
         self.record_anchor(self.state_tree.root());
         Ok(metrics)
+    }
+
+    /// Register a cryptographically verified PolkaVM + Ligerito zkVM verdict for an active escrow.
+    /// Must ONLY be called after `verify_zkvm_escrow_proof` succeeds!
+    pub fn register_verified_zkvm_verdict(&mut self, verdict: VerifiedZkVmVerdict) {
+        self.verified_zkvm_verdicts
+            .insert(verdict.escrow_id, verdict);
     }
 
     /// Direct consensus-authorized mint of an inbound IBC v1 note drained from Cnidarium
