@@ -136,6 +136,8 @@ pub struct PqWithdrawalDto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqSubmitTxRequest {
     pub tx_hex: String,
+    #[serde(default)]
+    pub encrypted_memos: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

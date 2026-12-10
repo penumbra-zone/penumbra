@@ -260,6 +260,14 @@ impl BatchSwapOutputAccumulator {
     pub fn witness(&self, pos: u64) -> Option<MerklePath> {
         self.tree.witness(pos)
     }
+
+    pub fn len(&self) -> u64 {
+        self.tree.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tree.len() == 0
+    }
 }
 
 /// Compute a second-preimage-resistant Merkle root over `items`.

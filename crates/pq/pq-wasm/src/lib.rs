@@ -6,9 +6,9 @@ use penumbra_pq_pool::{
     asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
     escrow_nft_asset_id, hex_decode_32, loan_offer_nft_asset_id, lpnft_closed_asset_id,
     lpnft_opened_asset_id, lpnft_withdrawn_asset_id, margin_position_nft_asset_id,
-    syndicate_token_hash, unbonding_asset_id, verify_tx_independent, ExternalValueFlow,
-    GovVoteWitness, MerklePath, PqAddress, PqNote, PqSpendKey, PqSwapBody, PqTransaction,
-    PqTransactionPlan, PqTxProver, SecurityProfile,
+    syndicate_token_hash, unbonding_asset_id, verify_tx_independent, DaMemoTier, ExternalValueFlow,
+    GovVoteWitness, MerklePath, PqAddress, PqEncryptedMemo, PqNote, PqSpendKey, PqSwapBody,
+    PqTransaction, PqTransactionPlan, PqTxProver, SecurityProfile, SpendPlan,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,9 @@ fn encode_address(a: &PqAddress) -> String {
 }
 
 fn decode_address(s: &str) -> Result<PqAddress, JsValue> {
+    if let Some(addr) = PqAddress::from_penumbra2_string(s) {
+        return Ok(addr);
+    }
     let raw = s.trim().strip_prefix("penumbra2_").unwrap_or(s.trim());
     let b = hex_decode_32(raw).map_err(err_js)?;
     let mut diversifier = [0u8; 16];
@@ -55,6 +58,37 @@ fn decode_address(s: &str) -> Result<PqAddress, JsValue> {
         diversifier,
         spend_tag,
     })
+}
+
+fn address_memo_key(addr: &PqAddress) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    buf[..16].copy_from_slice(&addr.diversifier);
+    buf[16..32].copy_from_slice(&addr.spend_tag);
+    blake3_hash(b"penumbra2-p2p-note-memo-v1", &buf)
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncryptedNotePayload {
+    denom: String,
+    note_hex: String,
+}
+
+fn encrypt_note_for_inbox(
+    key: &[u8; 32],
+    denom: &str,
+    note: &PqNote,
+) -> Result<String, JsValue> {
+    let note_raw = postcard::to_allocvec(note).map_err(|e| err_js(format!("{e:?}")))?;
+    let payload = serde_json::to_vec(&EncryptedNotePayload {
+        denom: denom.to_string(),
+        note_hex: hex::encode(note_raw),
+    })
+    .map_err(err_js)?;
+    let cm = note.commitment();
+    let memo = PqEncryptedMemo::encrypt(key, DaMemoTier::Standard512, &payload, &cm)
+        .map_err(err_js)?;
+    let bytes = postcard::to_allocvec(&memo).map_err(|e| err_js(format!("{e:?}")))?;
+    Ok(hex::encode(bytes))
 }
 
 fn random_32() -> [u8; 32] {
@@ -103,10 +137,13 @@ pub fn pq_init_wallet(seed_hex: &str) -> Result<String, JsValue> {
         hex_decode_32(seed_hex.trim()).map_err(err_js)?
     };
     let sk = PqSpendKey::from_seed(seed);
-    let addr = encode_address(&sk.address(0));
+    let a0 = sk.address(0);
+    let addr = encode_address(&a0);
     serde_json::to_string(&serde_json::json!({
         "seed_hex": hex::encode(seed),
         "address": addr,
+        "bech32m_address": a0.to_bech32m_string(),
+        "ivk_hex": hex::encode(sk.ivk()),
     }))
     .map_err(err_js)
 }
@@ -124,10 +161,13 @@ pub fn pq_derive_wallet(secret_material: &str, account_index: u32) -> Result<Str
     h.update(clean.as_bytes());
     let seed: [u8; 32] = *h.finalize().as_bytes();
     let sk = PqSpendKey::from_seed(seed);
-    let addr = encode_address(&sk.address(0));
+    let a0 = sk.address(0);
+    let addr = encode_address(&a0);
     serde_json::to_string(&serde_json::json!({
         "seed_hex": hex::encode(seed),
         "address": addr,
+        "bech32m_address": a0.to_bech32m_string(),
+        "ivk_hex": hex::encode(sk.ivk()),
     }))
     .map_err(err_js)
 }
@@ -1885,6 +1925,199 @@ pub fn pq_prove_syndicate_subscribe(
         "profile": profile,
         "token_id_hash": hex::encode(token_id_hash),
         "share_note": share_dto,
+        "change_note": change_dto,
+    }))
+    .map_err(err_js)
+}
+
+/// Encrypt a `WasmNoteDto` into a 512-byte padded `PqEncryptedMemo` hex blob for `POST /submit_tx`.
+/// Set `self_note = true` to encrypt under the wallet's private `ivk` (for cross-device change/swap
+/// recovery) or `false` to encrypt for a peer's `PqAddress`.
+#[wasm_bindgen]
+pub fn pq_encrypt_note_memo(
+    seed_hex: &str,
+    denom: &str,
+    note_json: &str,
+    self_note: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, note) = decode_note_dto(note_json)?;
+    let key = if self_note {
+        *sk.ivk()
+    } else {
+        address_memo_key(&note.address)
+    };
+    encrypt_note_for_inbox(&key, denom, &note)
+}
+
+/// Trial-decrypt an encrypted PQ memo from `GET /pq/notes?since=<pos>` using the wallet's `ivk`
+/// and diversified addresses `0..8`. Verifies `note.commitment() == expected_commitment` AND
+/// `sk.owns_address(&note.address)` before accepting!
+#[wasm_bindgen]
+pub fn pq_try_decrypt_note_memo(
+    seed_hex: &str,
+    memo_hex: &str,
+    expected_commitment_hex: &str,
+    position: u64,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let expected_cm = hex_decode_32(expected_commitment_hex.trim()).map_err(err_js)?;
+    let memo_bytes = hex::decode(memo_hex.trim()).map_err(err_js)?;
+    let memo: PqEncryptedMemo =
+        postcard::from_bytes(&memo_bytes).map_err(|e| err_js(format!("memo decode: {e:?}")))?;
+
+    let mut candidate_keys: Vec<[u8; 32]> = Vec::with_capacity(9);
+    candidate_keys.push(*sk.ivk());
+    for idx in 0..8u32 {
+        candidate_keys.push(address_memo_key(&sk.address(idx)));
+    }
+
+    for key in candidate_keys {
+        if let Ok(plain) = memo.decrypt(&key, &expected_cm) {
+            if let Ok(payload) = serde_json::from_slice::<EncryptedNotePayload>(&plain) {
+                if let Ok(note_raw) = hex::decode(&payload.note_hex) {
+                    if let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) {
+                        if note.commitment() == expected_cm && sk.owns_address(&note.address) {
+                            let dto = encode_note_dto(&payload.denom, &note, position)?;
+                            return serde_json::to_string(&serde_json::json!({
+                                "matched": true,
+                                "note": dto,
+                            }))
+                            .map_err(err_js);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    serde_json::to_string(&serde_json::json!({ "matched": false })).map_err(err_js)
+}
+
+/// Multi-input shielded send & auto-consolidation (`1..=8` notes spent in ONE Ligerito HVZK proof!).
+/// Also returns 512-byte padded `encrypted_memos` for both recipient & change outputs so
+/// Zafu's background viewing-key scanner discovers them automatically on any device!
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_multi_send(
+    seed_hex: &str,
+    notes_json_array: &str,
+    witnesses_hex_array: &str,
+    recipient_addr: &str,
+    amount: u64,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    if amount == 0 {
+        return Err(err_js("send amount must be > 0"));
+    }
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let recipient = decode_address(recipient_addr)?;
+
+    let dtos: Vec<WasmNoteDto> = serde_json::from_str(notes_json_array).map_err(err_js)?;
+    let witness_hexes: Vec<String> = serde_json::from_str(witnesses_hex_array).map_err(err_js)?;
+    if dtos.is_empty() || dtos.len() > 8 || dtos.len() != witness_hexes.len() {
+        return Err(err_js("multi-send requires 1..=8 notes with matching witnesses"));
+    }
+
+    let denom = dtos[0].denom.clone();
+    let mut spends = Vec::with_capacity(dtos.len());
+    let mut paths = Vec::with_capacity(dtos.len());
+    let mut total_in: u64 = 0;
+    let mut asset_id_opt = None;
+
+    for (dto, w_hex) in dtos.iter().zip(witness_hexes.iter()) {
+        let raw = hex::decode(&dto.note_hex).map_err(err_js)?;
+        let note: PqNote = postcard::from_bytes(&raw).map_err(|e| err_js(format!("{e:?}")))?;
+        if let Some(aid) = asset_id_opt {
+            if aid != note.asset_id {
+                return Err(err_js("all multi-send inputs must share the same asset_id"));
+            }
+        } else {
+            asset_id_opt = Some(note.asset_id);
+        }
+        total_in = total_in
+            .checked_add(note.amount)
+            .ok_or_else(|| err_js("input sum overflow"))?;
+        let w_bytes = hex::decode(w_hex.trim()).map_err(err_js)?;
+        let path: MerklePath =
+            postcard::from_bytes(&w_bytes).map_err(|e| err_js(format!("witness: {e:?}")))?;
+        spends.push(SpendPlan {
+            note,
+            position: dto.position,
+        });
+        paths.push(path);
+    }
+
+    let asset_id = asset_id_opt.ok_or_else(|| err_js("no input notes"))?;
+    let total_needed = amount
+        .checked_add(fee)
+        .ok_or_else(|| err_js("amount + fee overflow"))?;
+    if total_in < total_needed {
+        return Err(err_js(format!(
+            "insufficient combined balance: have {total_in}, need {total_needed}"
+        )));
+    }
+    let change_amt = total_in - total_needed;
+    let out_note = PqNote::new(asset_id, amount, recipient, random_32());
+    let mut outputs = vec![out_note.clone()];
+    let mut encrypted_memos = vec![encrypt_note_for_inbox(
+        &address_memo_key(&recipient),
+        &denom,
+        &out_note,
+    )?];
+
+    let change_note = if change_amt > 0 {
+        let cn = PqNote::new(asset_id, change_amt, sk.address(0), random_32());
+        encrypted_memos.push(encrypt_note_for_inbox(sk.ivk(), &denom, &cn)?);
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+
+    let external_flows = if fee > 0 {
+        vec![ExternalValueFlow::Fee {
+            asset_id,
+            amount: fee,
+        }]
+    } else {
+        vec![]
+    };
+
+    let plan = PqTransactionPlan {
+        epoch,
+        spends,
+        outputs,
+        swaps: vec![],
+        external_flows,
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &paths, &sk)
+        .map_err(|e| err_js(format!("multi-send prove failed: {e}")))?;
+    let prove_ms = now_ms() - t0;
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+    let out_dto = encode_note_dto(&denom, &out_note, 0)?;
+    let change_dto = match change_note {
+        Some(ref cn) => Some(encode_note_dto(&denom, cn, 0)?),
+        None => None,
+    };
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "encrypted_memos": encrypted_memos,
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "inputs_spent": dtos.len(),
+        "recipient_note": out_dto,
         "change_note": change_dto,
     }))
     .map_err(err_js)

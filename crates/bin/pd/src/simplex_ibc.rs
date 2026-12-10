@@ -86,7 +86,113 @@ pub struct SimplexSignedHeaderDto {
     pub validator_set: ValidatorSet,
 }
 
+/// Persistent checkpoint of `07-tendermint` IBC light-client continuity state across restarts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SimplexTendermintCheckpoint {
+    pub chain_id: String,
+    pub last_block_id: Option<BlockId>,
+    pub last_commit_hash: Option<Hash>,
+    pub last_committed_app_hash: [u8; 32],
+    pub latest_height: u64,
+}
+
 impl SimplexTendermintBridge {
+    /// Construct a `07-tendermint` bridge from explicit operator Ed25519 validator keys
+    /// `(ed25519_seed_32, voting_power, name)` — used for mainnet / HSM / multi-validator deployments.
+    pub fn from_validator_keys(
+        chain_id_str: &str,
+        key_specs: Vec<([u8; 32], u64, String)>,
+    ) -> Result<Self> {
+        if key_specs.is_empty() {
+            return Err(anyhow!("at least one consensus validator key is required"));
+        }
+        let chain_id: ChainId = chain_id_str
+            .parse()
+            .map_err(|e| anyhow!("invalid chain_id for tendermint bridge: {e}"))?;
+
+        let mut validators = Vec::with_capacity(key_specs.len());
+        let mut infos = Vec::with_capacity(key_specs.len());
+        for (seed, vp, name) in key_specs {
+            let signing_key = SigningKey::from(seed);
+            let vk_bytes = signing_key.verification_key().to_bytes();
+            let pub_key = PublicKey::from_raw_ed25519(&vk_bytes)
+                .ok_or_else(|| anyhow!("failed to build tendermint ed25519 public key"))?;
+            let address = account::Id::from(pub_key);
+            let power = Power::try_from(vp.max(1))
+                .map_err(|e| anyhow!("invalid validator voting power: {e}"))?;
+            let info = ValidatorInfo {
+                address,
+                pub_key,
+                power,
+                name: Some(name),
+                proposer_priority: 0.into(),
+            };
+            infos.push(info.clone());
+            validators.push(SimplexConsensusValidator { signing_key, info });
+        }
+        let proposer_info = infos[0].clone();
+        let proposer_address = proposer_info.address;
+        let validator_set = ValidatorSet::new(infos, Some(proposer_info.clone()));
+        let validators_hash = validator_set.hash();
+        let genesis_time = Time::from_unix_timestamp(1_735_689_600, 0)
+            .map_err(|e| anyhow!("genesis time: {e}"))?;
+
+        Ok(Self {
+            chain_id,
+            genesis_time,
+            validators,
+            validator_set,
+            validators_hash,
+            proposer_address,
+            proposer_info,
+            last_block_id: None,
+            last_commit_hash: None,
+            last_committed_app_hash: [0u8; 32],
+            signed_headers: BTreeMap::new(),
+            block_events: BTreeMap::new(),
+            tx_events: BTreeMap::new(),
+        })
+    }
+
+    /// Persist IBC light-client continuity checkpoint (`last_block_id`, `last_commit_hash`,
+    /// `last_committed_app_hash`) atomically to disk so `07-tendermint` clients survive restarts.
+    pub fn save_checkpoint(&self, path: &std::path::Path) -> Result<()> {
+        let latest_height = self
+            .signed_headers
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0);
+        let cp = SimplexTendermintCheckpoint {
+            chain_id: self.chain_id.as_str().to_string(),
+            last_block_id: self.last_block_id,
+            last_commit_hash: self.last_commit_hash,
+            last_committed_app_hash: self.last_committed_app_hash,
+            latest_height,
+        };
+        let bytes = serde_json::to_vec(&cp)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Restore IBC light-client continuity checkpoint from disk after a node restart.
+    pub fn load_checkpoint(&mut self, path: &std::path::Path) -> Result<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(path)?;
+        let cp: SimplexTendermintCheckpoint = serde_json::from_slice(&bytes)?;
+        if cp.chain_id != self.chain_id.as_str() {
+            return Ok(false);
+        }
+        self.last_block_id = cp.last_block_id;
+        self.last_commit_hash = cp.last_commit_hash;
+        self.last_committed_app_hash = cp.last_committed_app_hash;
+        Ok(true)
+    }
+
     /// Construct a deterministic `N`-validator `07-tendermint` bridge for `chain_id`.
     pub fn new(chain_id_str: &str, validator_count: usize) -> Result<Self> {
         let count = validator_count.max(1);
@@ -717,6 +823,25 @@ mod tests {
         assert_eq!(hdr_v["header"]["height"].as_str(), Some("5"));
         // Pruned/future height must error instead of returning silent empty events
         assert!(bridge.dispatch_tm_rpc("block_results", &serde_json::json!({ "height": "999" })).is_err());
+
+        // 4. Gate 3 checkpoint persistence across node restart preserves 07-tendermint continuity!
+        let dir = tempfile::tempdir()?;
+        let cp_path = dir.path().join("simplex_ibc_checkpoint.json");
+        bridge.save_checkpoint(&cp_path)?;
+        let mut restarted = SimplexTendermintBridge::new("penumbra2-testnet", 7)?;
+        assert!(restarted.load_checkpoint(&cp_path)?);
+        let sh6 = restarted.sign_finalized_block(6, base_ms + 10_000, [0x55u8; 32], [0x66u8; 32])?;
+        assert_eq!(sh6.header.app_hash.as_bytes(), &[0x55u8; 32]);
+        assert_eq!(sh6.header.last_block_id, Some(sh5.commit.block_id));
+        let untrusted_6 = UntrustedBlockState {
+            signed_header: &sh6,
+            validators: restarted.validator_set(),
+            next_validators: Some(restarted.validator_set()),
+        };
+        assert_eq!(
+            verifier.verify_update_header(untrusted_6, make_trusted(), &options, now),
+            Verdict::Success
+        );
         Ok(())
     }
 }

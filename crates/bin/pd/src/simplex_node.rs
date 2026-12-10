@@ -780,10 +780,40 @@ struct PqBridgeState {
     tm_bridge: SimplexTendermintBridge,
     pq_state_path: PathBuf,
     ibc_relayed_msgs: u64,
+    encrypted_notes: Vec<PqEncryptedNoteEntry>,
+}
+
+/// Detect whether `pd` is running in strict Penumbra Mainnet lockdown mode.
+fn is_mainnet_mode(chain_id: &str) -> bool {
+    if std::env::var("PENUMBRA_MAINNET_MODE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    chain_id.eq_ignore_ascii_case("penumbra-1")
+}
+
+/// Encrypted note inbox entry exposed via `GET /pq/notes?since=<pos>` for Zafu's background scanner.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PqEncryptedNoteEntry {
+    position: u64,
+    height: u64,
+    commitment_hex: String,
+    memo_hex: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PqNotesQuery {
+    #[serde(default)]
+    since: u64,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 struct PendingPqTx {
     tx_bytes: Vec<u8>,
+    encrypted_memos: Vec<String>,
     reply: oneshot::Sender<PqSubmitTxResponse>,
 }
 
@@ -1037,6 +1067,30 @@ fn map_pq_asset_to_sdk_id(pq_asset: &Hash32) -> Option<penumbra_sdk_asset::asset
     }
 }
 
+async fn handle_pq_notes(
+    State(st): State<PqHttpState>,
+    axum::extract::Query(q): axum::extract::Query<PqNotesQuery>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let lim = q.limit.unwrap_or(200).min(1000);
+    let notes: Vec<PqEncryptedNoteEntry> = g
+        .encrypted_notes
+        .iter()
+        .filter(|e| e.position >= q.since)
+        .take(lim)
+        .cloned()
+        .collect();
+    Ok(Json(serde_json::json!({
+        "height": g.height,
+        "note_count": g.pool.state_tree.len(),
+        "pq_pool_state_root": hex::encode(g.pool.state_commitment()),
+        "notes": notes,
+    })))
+}
+
 async fn handle_pq_status(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<PqStatusResponse>, StatusCode> {
@@ -1130,6 +1184,7 @@ async fn handle_pq_submit_tx(
         .pq_submit
         .send(PendingPqTx {
             tx_bytes,
+            encrypted_memos: req.encrypted_memos,
             reply: reply_tx,
         })
         .is_err()
@@ -2523,6 +2578,7 @@ async fn handle_migrate_pool(
         st.pq_submit
             .send(PendingPqTx {
                 tx_bytes,
+                encrypted_memos: Vec::new(),
                 reply: reply_tx,
             })
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver stopped".to_string()))?;
@@ -5006,6 +5062,7 @@ async fn handle_ibc_v1_relay(
         st.pq_submit
             .send(PendingPqTx {
                 tx_bytes,
+                encrypted_memos: Vec::new(),
                 reply: tx_reply,
             })
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver offline".to_string()))?;
@@ -5389,6 +5446,7 @@ pub async fn run_simplex_node(
     .map_err(|e| anyhow!("bitcoin QR frost DKG: {e}"))?;
 
     let pq_state_path = data_dir.join("pq_pool_state.postcard");
+    let mainnet_mode = is_mainnet_mode(&chain_id);
     let mut pq_pool = match std::fs::read(&pq_state_path)
         .ok()
         .and_then(|bytes| PqShieldedPool::from_postcard_compat(&bytes))
@@ -5404,6 +5462,16 @@ pub async fn run_simplex_node(
         }
         None => PqShieldedPool::new(),
     };
+    if mainnet_mode {
+        pq_pool.min_security_profile = penumbra_pq_pool::SecurityProfile::Qrom128;
+        if pq_pool.turnstile_window_bps == 0 {
+            pq_pool.turnstile_window_bps = 1000; // 10% rolling window circuit breaker
+        }
+        tracing::warn!(
+            chain_id = %chain_id,
+            "PENUMBRA MAINNET LOCKDOWN ACTIVE: Qrom128 mandatory, public privileged mints blocked, devnet routes disabled, 10% turnstile breaker enabled"
+        );
+    }
     for &(_, denom, cap) in TURNSTILE_ASSETS {
         pq_pool.set_turnstile_cap(asset_id_from_denom(denom), cap);
     }
@@ -6242,7 +6310,40 @@ pub async fn run_simplex_node(
         );
     }
 
-    let tm_bridge = SimplexTendermintBridge::new(&chain_id, validators)?;
+    let tm_checkpoint_path = data_dir.join("simplex_ibc_checkpoint.json");
+    let mut tm_bridge = if let Ok(key_file) = std::env::var("PENUMBRA_VALIDATOR_KEYS_FILE") {
+        let raw = std::fs::read_to_string(&key_file)
+            .with_context(|| format!("read PENUMBRA_VALIDATOR_KEYS_FILE {key_file}"))?;
+        #[derive(serde::Deserialize)]
+        struct ValKeySpec {
+            seed_hex: String,
+            voting_power: u64,
+            name: String,
+        }
+        let specs: Vec<ValKeySpec> = serde_json::from_str(&raw)
+            .with_context(|| format!("parse PENUMBRA_VALIDATOR_KEYS_FILE {key_file}"))?;
+        let mut keys = Vec::with_capacity(specs.len());
+        for s in specs {
+            let b = hex::decode(s.seed_hex.trim())
+                .with_context(|| format!("decode seed_hex for {}", s.name))?;
+            let arr: [u8; 32] = b
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("validator seed_hex must be 32 bytes for {}", s.name))?;
+            keys.push((arr, s.voting_power, s.name));
+        }
+        SimplexTendermintBridge::from_validator_keys(&chain_id, keys)?
+    } else {
+        SimplexTendermintBridge::new(&chain_id, validators)?
+    };
+    if let Ok(true) = tm_bridge.load_checkpoint(&tm_checkpoint_path) {
+        tracing::info!(path = %tm_checkpoint_path.display(), "restored 07-tendermint IBC continuity checkpoint");
+    }
+    let encrypted_notes_path = data_dir.join("pq_encrypted_notes.json");
+    let restored_encrypted_notes: Vec<PqEncryptedNoteEntry> = std::fs::read_to_string(&encrypted_notes_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
         zcash_frost,
@@ -6297,6 +6398,7 @@ pub async fn run_simplex_node(
         tm_bridge,
         pq_state_path: pq_state_path.clone(),
         ibc_relayed_msgs: 0,
+        encrypted_notes: restored_encrypted_notes,
     }));
 
     // Spawn the 3s JAM-slot Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
@@ -6450,8 +6552,51 @@ pub async fn run_simplex_node(
                             match postcard::from_bytes::<PqTransaction>(&item.tx_bytes) {
                                 Ok(pq_tx) => {
                                     let out_count = pq_tx.body.output_commitments.len();
-                                    match g.pool.apply_tx(&pq_tx) {
+                                    let apply_policy = if mainnet_mode {
+                                        penumbra_pq_pool::TxApplyPolicy::mainnet()
+                                    } else {
+                                        penumbra_pq_pool::TxApplyPolicy::devnet()
+                                    };
+                                    match g.pool.apply_tx_with_policy(&pq_tx, apply_policy) {
                                         Ok(_) => {
+                                            if !item.encrypted_memos.is_empty() {
+                                                for (idx, cm) in pq_tx
+                                                    .body
+                                                    .output_commitments
+                                                    .iter()
+                                                    .enumerate()
+                                                {
+                                                    if let Some(memo_hex) =
+                                                        item.encrypted_memos.get(idx)
+                                                    {
+                                                        if !memo_hex.trim().is_empty() {
+                                                            g.encrypted_notes.push(
+                                                                PqEncryptedNoteEntry {
+                                                                    position: first_pos
+                                                                        .saturating_add(idx as u64),
+                                                                    height: next_height,
+                                                                    commitment_hex: hex::encode(cm),
+                                                                    memo_hex: memo_hex
+                                                                        .trim()
+                                                                        .to_string(),
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                if let Ok(json) =
+                                                    serde_json::to_vec(&g.encrypted_notes)
+                                                {
+                                                    let tmp =
+                                                        encrypted_notes_path.with_extension("tmp");
+                                                    if std::fs::write(&tmp, &json).is_ok() {
+                                                        let _ = std::fs::rename(
+                                                            &tmp,
+                                                            &encrypted_notes_path,
+                                                        );
+                                                    }
+                                                }
+                                            }
                                             for pkt in &g.pool.pending_ibcv1_packets[prev_ibc_len..] {
                                                 let ics20_json =
                                                     String::from_utf8_lossy(&pkt.ics20_json_bytes())
@@ -6822,13 +6967,22 @@ pub async fn run_simplex_node(
                 }
             }
 
-            // 3. EndBlock (runs real DEX batch auction clearing + compact block construction!) & Commit!
+            // 3. EndBlock (runs real DEX batch auction clearing + compact block construction!)
+            //    + Atomically commit PqShieldedPool state root into Cnidarium JMT (`app_hash`)!
             let end_events = app
                 .end_block(&request::EndBlock {
                     height: next_height as i64,
                 })
                 .await;
             block_ibc_events.extend(end_events);
+            if let Ok(bg) = driver_bridge.lock() {
+                let pq_root = bg.pool.state_commitment();
+                let pq_notes = bg.pool.state_tree.len();
+                let pq_ep = bg.pool.nullifiers.current_epoch;
+                if let Err(e) = app.commit_pq_pool_state_root(pq_root, pq_notes, pq_ep) {
+                    tracing::warn!(?e, "failed to commit pq_pool/state_root into Cnidarium JMT");
+                }
+            }
             let jmt_root = app.commit(driver_storage.clone()).await;
             last_app_hash = jmt_root.0;
             current_height = next_height;
@@ -6949,6 +7103,9 @@ pub async fn run_simplex_node(
                 }
                 for (tx_hash, evs) in relayed_tx_records {
                     bg.tm_bridge.record_tx_events(tx_hash, current_height, evs);
+                }
+                if let Err(e) = bg.tm_bridge.save_checkpoint(&tm_checkpoint_path) {
+                    tracing::warn!(?e, "failed to save simplex_ibc_checkpoint.json");
                 }
                 bg.da_blocks.push(encoded_da);
                 if bg.da_blocks.len() > 16 {
@@ -7272,84 +7429,28 @@ pub async fn run_simplex_node(
         ibc_relay_submit: ibc_relay_sender,
     };
     let tm_http_state = pq_http_state.clone();
-    let pq_router = Router::new()
+    let mut pq_router = Router::new()
         .route("/status", get(handle_pq_status))
-        .route("/faucet", post(handle_testnet_faucet))
         .route("/witness/:pos", get(handle_pq_witness))
         .route("/submit_tx", post(handle_pq_submit_tx))
-        .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))
         .route("/zoda_verify_latest", get(handle_pq_zoda_verify_latest))
         .route("/escrow/info", get(handle_escrow_info))
         .route("/escrow/zcash-address", get(handle_escrow_zcash_address))
-        .route("/escrow/deposit", post(handle_escrow_deposit))
-        .route("/escrow/withdraw", post(handle_escrow_withdraw))
-        .route("/escrow/room/open", post(handle_escrow_room_open))
-        .route("/escrow/room/settle", post(handle_escrow_room_settle))
-        .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
-        .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
-        .route("/escrow/quantum-recovery", post(handle_escrow_quantum_recovery))
         .route("/evm/info", get(handle_evm_info))
-        .route("/evm/deposit", post(handle_evm_deposit))
-        .route("/evm/withdraw", post(handle_evm_withdraw))
         .route("/migrate/info", get(handle_migrate_info))
-        .route("/migrate/pool", post(handle_migrate_pool))
         .route("/launch/tokens", get(handle_launch_tokens))
-        .route("/launch/create", post(handle_launch_create))
-        .route("/launch/trade", post(handle_launch_trade))
-        .route("/launch/propose", post(handle_launch_propose))
-        .route("/launch/vote", post(handle_launch_vote))
-        .route("/launch/execute", post(handle_launch_execute))
-        .route("/launch/lp", post(handle_launch_add_lp))
-        .route("/launch/subscribe", post(handle_launch_subscribe))
-        .route("/launch/finalize", post(handle_launch_finalize))
-        .route("/launch/derivative/open", post(handle_launch_derivative_open))
-        .route("/launch/derivative/settle", post(handle_launch_derivative_settle))
-        .route("/launch/legal", post(handle_launch_attach_legal))
-        .route("/launch/treasury/allocate", post(handle_launch_treasury_allocate))
-        .route("/perps/markets", get(handle_perps_markets))
-        .route("/perps/open", post(handle_perps_open))
-        .route("/perps/margin", post(handle_perps_margin))
-        .route("/perps/close", post(handle_perps_close))
-        .route("/perps/mark", post(handle_perps_mark))
         .route("/margin/markets", get(handle_margin_markets))
-        .route("/margin/offer", post(handle_margin_post_offer))
-        .route("/margin/offer/cancel", post(handle_margin_cancel_offer))
-        .route("/margin/open", post(handle_margin_open))
-        .route("/margin/collateral", post(handle_margin_add_collateral))
-        .route("/margin/close", post(handle_margin_close))
         .route("/tournament/status", get(handle_tournament_status))
-        .route("/tournament/vote", post(handle_tournament_vote))
-        .route("/tournament/record-lp", post(handle_tournament_record_lp))
         .route("/chat/messages", get(handle_chat_messages))
-        .route("/chat/send", post(handle_chat_send))
         .route("/chat/verify", post(handle_chat_verify))
         .route("/market/listings", get(handle_market_listings))
         .route("/market/vendors", get(handle_market_vendors))
         .route("/market/court", get(handle_market_court))
         .route("/market/guilds", get(handle_market_guilds))
-        .route("/market/guild/register", post(handle_market_guild_register))
-        .route("/market/governance/config", post(handle_market_gov_config))
         .route("/pq/escrows", get(handle_pq_escrows))
         .route("/pq/solvency", get(handle_pq_solvency))
-        .route("/pq/escrow/zkvm/prove-poker", post(handle_zkvm_prove_poker))
+        .route("/pq/notes", get(handle_pq_notes))
         .route("/pq/escrow/zkvm/verify-poker", post(handle_zkvm_verify_poker))
-        .route("/market/juror/register", post(handle_market_juror_register))
-        .route("/market/create", post(handle_market_create))
-        .route("/market/buy", post(handle_market_buy))
-        .route("/market/confirm", post(handle_market_confirm))
-        .route("/market/propose-split", post(handle_market_propose_split))
-        .route("/market/accept-split", post(handle_market_accept_split))
-        .route("/market/auto-settle", post(handle_market_auto_settle))
-        .route("/market/dispute", post(handle_market_dispute))
-        .route("/market/open-dispute", post(handle_market_dispute))
-        .route("/market/evidence", post(handle_market_evidence))
-        .route("/market/escalate", post(handle_market_escalate))
-        .route("/market/juror/commit", post(handle_market_juror_commit))
-        .route("/market/juror/reveal", post(handle_market_juror_reveal))
-        .route("/market/court/tally", post(handle_market_court_tally))
-        .route("/market/appeal/fund", post(handle_market_appeal_fund))
-        .route("/market/court/finalize", post(handle_market_court_finalize))
-        .route("/market/review", post(handle_market_review))
         .route("/chain/tape", get(handle_chain_tape))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/stake/delegations", get(handle_stake_delegations))
@@ -7357,11 +7458,75 @@ pub async fn run_simplex_node(
         .route("/ibc/v1/status", get(handle_ibc_v1_status))
         .route("/ibc/v1/signed_header", get(handle_ibc_v1_signed_header))
         .route("/ibc/v1/packets", get(handle_ibc_v1_packets))
-        .route("/ibc/v1/freeze_legacy", post(handle_ibc_v1_freeze_legacy))
-        .route("/ibc/v1/reset_breaker", post(handle_ibc_v1_reset_breaker))
         .route("/ibc/v1/relay", post(handle_ibc_v1_relay))
         .route("/registry.json", get(handle_registry_json))
-        .route("/icon/:hash", get(handle_icon_blob))
+        .route("/icon/:hash", get(handle_icon_blob));
+
+    // Gate 3 Production Lockdown: devnet/admin mutation routes are ONLY mounted off mainnet!
+    if !mainnet_mode {
+        pq_router = pq_router
+            .route("/faucet", post(handle_testnet_faucet))
+            .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))
+            .route("/escrow/deposit", post(handle_escrow_deposit))
+            .route("/escrow/withdraw", post(handle_escrow_withdraw))
+            .route("/escrow/room/open", post(handle_escrow_room_open))
+            .route("/escrow/room/settle", post(handle_escrow_room_settle))
+            .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
+            .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
+            .route("/escrow/quantum-recovery", post(handle_escrow_quantum_recovery))
+            .route("/evm/deposit", post(handle_evm_deposit))
+            .route("/evm/withdraw", post(handle_evm_withdraw))
+            .route("/migrate/pool", post(handle_migrate_pool))
+            .route("/launch/create", post(handle_launch_create))
+            .route("/launch/trade", post(handle_launch_trade))
+            .route("/launch/propose", post(handle_launch_propose))
+            .route("/launch/vote", post(handle_launch_vote))
+            .route("/launch/execute", post(handle_launch_execute))
+            .route("/launch/lp", post(handle_launch_add_lp))
+            .route("/launch/subscribe", post(handle_launch_subscribe))
+            .route("/launch/finalize", post(handle_launch_finalize))
+            .route("/launch/derivative/open", post(handle_launch_derivative_open))
+            .route("/launch/derivative/settle", post(handle_launch_derivative_settle))
+            .route("/launch/legal", post(handle_launch_attach_legal))
+            .route("/launch/treasury/allocate", post(handle_launch_treasury_allocate))
+            .route("/perps/markets", get(handle_perps_markets))
+            .route("/perps/open", post(handle_perps_open))
+            .route("/perps/margin", post(handle_perps_margin))
+            .route("/perps/close", post(handle_perps_close))
+            .route("/perps/mark", post(handle_perps_mark))
+            .route("/margin/offer", post(handle_margin_post_offer))
+            .route("/margin/offer/cancel", post(handle_margin_cancel_offer))
+            .route("/margin/open", post(handle_margin_open))
+            .route("/margin/collateral", post(handle_margin_add_collateral))
+            .route("/margin/close", post(handle_margin_close))
+            .route("/tournament/vote", post(handle_tournament_vote))
+            .route("/tournament/record-lp", post(handle_tournament_record_lp))
+            .route("/chat/send", post(handle_chat_send))
+            .route("/market/guild/register", post(handle_market_guild_register))
+            .route("/market/governance/config", post(handle_market_gov_config))
+            .route("/pq/escrow/zkvm/prove-poker", post(handle_zkvm_prove_poker))
+            .route("/market/juror/register", post(handle_market_juror_register))
+            .route("/market/create", post(handle_market_create))
+            .route("/market/buy", post(handle_market_buy))
+            .route("/market/confirm", post(handle_market_confirm))
+            .route("/market/propose-split", post(handle_market_propose_split))
+            .route("/market/accept-split", post(handle_market_accept_split))
+            .route("/market/auto-settle", post(handle_market_auto_settle))
+            .route("/market/dispute", post(handle_market_dispute))
+            .route("/market/open-dispute", post(handle_market_dispute))
+            .route("/market/evidence", post(handle_market_evidence))
+            .route("/market/escalate", post(handle_market_escalate))
+            .route("/market/juror/commit", post(handle_market_juror_commit))
+            .route("/market/juror/reveal", post(handle_market_juror_reveal))
+            .route("/market/court/tally", post(handle_market_court_tally))
+            .route("/market/appeal/fund", post(handle_market_appeal_fund))
+            .route("/market/court/finalize", post(handle_market_court_finalize))
+            .route("/market/review", post(handle_market_review))
+            .route("/ibc/v1/freeze_legacy", post(handle_ibc_v1_freeze_legacy))
+            .route("/ibc/v1/reset_breaker", post(handle_ibc_v1_reset_breaker));
+    }
+
+    let pq_router = pq_router
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(pq_http_state);

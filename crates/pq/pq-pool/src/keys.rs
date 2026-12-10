@@ -33,8 +33,39 @@ pub fn asset_id_from_denom(denom: &str) -> AssetId {
 pub struct PqSpendKey {
     seed: [u8; 32],
     spend_auth_seed: [u8; 32],
+    ivk: [u8; 32],
     nk: [u8; 32],
     spend_tag: [u8; 16],
+}
+
+/// Full viewing key for `penumbra-2`: can detect incoming notes to ANY diversified address
+/// of this wallet and compute their nullifiers, WITHOUT being able to spend!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqFullViewingKey {
+    pub ivk: [u8; 32],
+    pub nk: [u8; 32],
+}
+
+/// Derive an unlinkable diversified 16-byte transmission key `pk_d = BLAKE3("penumbra2-pkd-v1", ivk || diversifier)[..16]`.
+pub fn derive_diversified_pk_d(ivk: &[u8; 32], diversifier: &[u8; 16]) -> [u8; 16] {
+    let mut buf = [0u8; 48];
+    buf[..32].copy_from_slice(ivk);
+    buf[32..48].copy_from_slice(diversifier);
+    let full = blake3_hash(b"penumbra2-pkd-v1", &buf);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+impl PqFullViewingKey {
+    /// Returns `true` iff `addr` was derived from this viewing key's `ivk`.
+    pub fn owns_address(&self, addr: &PqAddress) -> bool {
+        addr.spend_tag != [0u8; 16] && derive_diversified_pk_d(&self.ivk, &addr.diversifier) == addr.spend_tag
+    }
+
+    pub fn derive_nullifier(&self, note_cm: &NoteCommitment) -> Nullifier {
+        derive_canonical_nullifier(&self.nk, note_cm)
+    }
 }
 
 impl std::fmt::Debug for PqSpendKey {
@@ -54,7 +85,15 @@ pub struct PqAddress {
 }
 
 impl PqAddress {
-    /// Canonical `penumbra2_<64-hex>` wire representation (used in ICS-20 IBC v1/v2 receivers, Zafu, & CLI).
+    /// Canonical BIP-350 Bech32m wire representation (`penumbra21...`, checksum-protected).
+    pub fn to_bech32m_string(&self) -> String {
+        let mut raw = [0u8; 32];
+        raw[..16].copy_from_slice(&self.diversifier);
+        raw[16..].copy_from_slice(&self.spend_tag);
+        bech32m_encode("penumbra2", &raw)
+    }
+
+    /// Canonical `penumbra2_<64-hex>` wire representation (backward-compatible with Zafu / IBC).
     pub fn to_penumbra2_string(&self) -> String {
         let mut raw = [0u8; 32];
         raw[..16].copy_from_slice(&self.diversifier);
@@ -68,9 +107,25 @@ impl PqAddress {
         out
     }
 
-    /// Parse a `penumbra2_<64-hex>` string into a `PqAddress`.
+    /// Parse either a checksummed Bech32m `penumbra21...` address OR legacy `penumbra2_<64-hex>`.
     pub fn from_penumbra2_string(s: &str) -> Option<Self> {
-        let hex_part = s.trim().strip_prefix("penumbra2_")?;
+        let trimmed = s.trim();
+        if let Some(raw) = bech32m_decode("penumbra2", trimmed) {
+            if raw.len() == 32 {
+                let mut diversifier = [0u8; 16];
+                let mut spend_tag = [0u8; 16];
+                diversifier.copy_from_slice(&raw[..16]);
+                spend_tag.copy_from_slice(&raw[16..]);
+                if spend_tag == [0u8; 16] {
+                    return None;
+                }
+                return Some(Self {
+                    diversifier,
+                    spend_tag,
+                });
+            }
+        }
+        let hex_part = trimmed.strip_prefix("penumbra2_")?;
         if hex_part.len() != 64 {
             return None;
         }
@@ -92,10 +147,109 @@ impl PqAddress {
     }
 }
 
+// ── Minimal, zero-dependency BIP-350 Bech32m encoder/decoder for `penumbra21...` addresses ──
+
+const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32M_CONST: u32 = 0x2bc830a3;
+
+fn bech32_polymod(values: &[u8]) -> u32 {
+    const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+    let mut chk: u32 = 1;
+    for &v in values {
+        let top = chk >> 25;
+        chk = ((chk & 0x1ffffff) << 5) ^ (v as u32);
+        for (i, &g) in GEN.iter().enumerate() {
+            if (top >> i) & 1 != 0 {
+                chk ^= g;
+            }
+        }
+    }
+    chk
+}
+
+fn bech32_hrp_expand(hrp: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hrp.len() * 2 + 1);
+    for b in hrp.bytes() {
+        out.push(b >> 5);
+    }
+    out.push(0);
+    for b in hrp.bytes() {
+        out.push(b & 31);
+    }
+    out
+}
+
+fn convert_bits(data: &[u8], from: u32, to: u32, pad: bool) -> Option<Vec<u8>> {
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let maxv: u32 = (1 << to) - 1;
+    let mut out = Vec::with_capacity((data.len() * from as usize).div_ceil(to as usize));
+    for &v in data {
+        if (v as u32) >> from != 0 {
+            return None;
+        }
+        acc = (acc << from) | (v as u32);
+        bits += from;
+        while bits >= to {
+            bits -= to;
+            out.push(((acc >> bits) & maxv) as u8);
+        }
+    }
+    if pad {
+        if bits > 0 {
+            out.push(((acc << (to - bits)) & maxv) as u8);
+        }
+    } else if bits >= from || ((acc << (to - bits)) & maxv) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn bech32m_encode(hrp: &str, payload: &[u8]) -> String {
+    let data5 = convert_bits(payload, 8, 5, true).unwrap_or_default();
+    let mut chk_in = bech32_hrp_expand(hrp);
+    chk_in.extend_from_slice(&data5);
+    chk_in.extend_from_slice(&[0u8; 6]);
+    let polymod = bech32_polymod(&chk_in) ^ BECH32M_CONST;
+    let mut out = String::with_capacity(hrp.len() + 1 + data5.len() + 6);
+    out.push_str(hrp);
+    out.push('1');
+    for d in data5 {
+        out.push(BECH32_CHARSET[d as usize] as char);
+    }
+    for i in 0..6 {
+        let c = ((polymod >> (5 * (5 - i))) & 31) as usize;
+        out.push(BECH32_CHARSET[c] as char);
+    }
+    out
+}
+
+fn bech32m_decode(expected_hrp: &str, s: &str) -> Option<Vec<u8>> {
+    let lower = s.to_ascii_lowercase();
+    let pos = lower.rfind('1')?;
+    let hrp = &lower[..pos];
+    if hrp != expected_hrp || lower.len() < pos + 7 {
+        return None;
+    }
+    let data_part = &lower[pos + 1..];
+    let mut vals = Vec::with_capacity(data_part.len());
+    for b in data_part.bytes() {
+        let idx = BECH32_CHARSET.iter().position(|&c| c == b)?;
+        vals.push(idx as u8);
+    }
+    let mut chk_in = bech32_hrp_expand(hrp);
+    chk_in.extend_from_slice(&vals);
+    if bech32_polymod(&chk_in) != BECH32M_CONST {
+        return None;
+    }
+    convert_bits(&vals[..vals.len() - 6], 5, 8, false)
+}
+
 impl PqSpendKey {
-    /// Derive `spend_auth_seed`, nullifier key `nk`, and `spend_tag` from a 32-byte seed.
+    /// Derive `spend_auth_seed`, incoming viewing key `ivk`, nullifier key `nk`, and `spend_tag`.
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let spend_auth_seed = blake3_hash(b"penumbra2-wots-spend-seed", &seed);
+        let ivk = blake3_hash(b"penumbra2-ivk-v1", &spend_auth_seed);
         let nk = blake3_hash(b"penumbra2-nullifier-key", &seed);
         let tag_full = blake3_hash(b"penumbra2-spend-tag", &spend_auth_seed);
         let mut spend_tag = [0u8; 16];
@@ -103,11 +257,14 @@ impl PqSpendKey {
         Self {
             seed,
             spend_auth_seed,
+            ivk,
             nk,
             spend_tag,
         }
     }
 
+    /// Derive the unlinkable diversified `PqAddress` at `index`:
+    /// `pk_d = BLAKE3("penumbra2-pkd-v1", ivk || diversifier)[0..16]`.
     pub fn address(&self, index: u32) -> PqAddress {
         let mut buf = [0u8; 36];
         buf[..32].copy_from_slice(&self.seed);
@@ -115,10 +272,23 @@ impl PqSpendKey {
         let d = blake3_hash(b"penumbra2-diversifier", &buf);
         let mut diversifier = [0u8; 16];
         diversifier.copy_from_slice(&d[..16]);
+        let pk_d = derive_diversified_pk_d(&self.ivk, &diversifier);
         PqAddress {
             diversifier,
-            spend_tag: self.spend_tag,
+            spend_tag: pk_d,
         }
+    }
+
+    /// Export read-only `PqFullViewingKey` (for background note scanning without spend authority).
+    pub fn full_viewing_key(&self) -> PqFullViewingKey {
+        PqFullViewingKey {
+            ivk: self.ivk,
+            nk: self.nk,
+        }
+    }
+
+    pub fn ivk(&self) -> &[u8; 32] {
+        &self.ivk
     }
 
     pub fn nk(&self) -> &[u8; 32] {
@@ -129,14 +299,46 @@ impl PqSpendKey {
         self.spend_tag
     }
 
-    /// Derive the unique single-use WOTS+C keypair strictly bound to `(note_cm, epoch)`.
+    /// Returns `true` iff `addr` belongs to this spend key (diversified `pk_d` OR legacy static tag).
+    pub fn owns_address(&self, addr: &PqAddress) -> bool {
+        if addr.spend_tag == [0u8; 16] {
+            return false;
+        }
+        derive_diversified_pk_d(&self.ivk, &addr.diversifier) == addr.spend_tag
+            || addr.spend_tag == self.spend_tag
+    }
+
+    /// Expected `spend_tag` (`pk_d`) for a given `diversifier` under this spend key.
+    pub fn expected_address_tag(&self, addr: &PqAddress) -> [u8; 16] {
+        if derive_diversified_pk_d(&self.ivk, &addr.diversifier) == addr.spend_tag {
+            derive_diversified_pk_d(&self.ivk, &addr.diversifier)
+        } else {
+            self.spend_tag
+        }
+    }
+
+    /// Derive a strictly single-use WOTS+C keypair bound to `(note_cm, auth_nonce, epoch)`.
     ///
-    /// Because `entity_id = note_cm[0..16]`, two different notes NEVER share a one-time keypair,
-    /// eliminating the cross-note stateful reuse hazard of account-level XMSS/WOTS.
-    pub fn derive_note_wots(&self, note_cm: &NoteCommitment, epoch: u64) -> WotsKeyPair {
+    /// Mixing a fresh CSPRNG `auth_nonce` per signing attempt eliminates same-epoch WOTS+C
+    /// key reuse even if a user retries a rejected transaction with a different `effect_hash`!
+    pub fn derive_note_wots_with_nonce(
+        &self,
+        note_cm: &NoteCommitment,
+        epoch: u64,
+        auth_nonce: &[u8; 16],
+    ) -> WotsKeyPair {
+        let mut buf = [0u8; 48];
+        buf[..32].copy_from_slice(note_cm);
+        buf[32..48].copy_from_slice(auth_nonce);
+        let h = blake3_hash(b"penumbra2-wots-entity-v2", &buf);
         let mut entity_id = [0u8; 16];
-        entity_id.copy_from_slice(&note_cm[..16]);
+        entity_id.copy_from_slice(&h[..16]);
         WotsKeyPair::derive(&self.spend_auth_seed, Domain::new(entity_id, epoch))
+    }
+
+    /// Legacy deterministic per-note WOTS+C helper (delegates with zero nonce).
+    pub fn derive_note_wots(&self, note_cm: &NoteCommitment, epoch: u64) -> WotsKeyPair {
+        self.derive_note_wots_with_nonce(note_cm, epoch, &[0u8; 16])
     }
 
     /// Canonical epoch-independent spend nullifier: `BLAKE3("penumbra2-canonical-nf", nk || note_cm)`.

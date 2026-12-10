@@ -849,6 +849,29 @@ impl App {
         Ok(drained)
     }
 
+    /// Atomically commit the `PqShieldedPool` cryptographic state root into Cnidarium's JMT
+    /// (`pq_pool/state_root`, `pq_pool/note_count`, `pq_pool/epoch`) inside the block's `StateDelta`
+    /// so every block's `Header.app_hash` authenticates the PQ shielded pool!
+    pub fn commit_pq_pool_state_root(
+        &mut self,
+        state_root: [u8; 32],
+        note_count: u64,
+        epoch: u64,
+    ) -> Result<()> {
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .ok_or_else(|| anyhow::anyhow!("state Arc referenced elsewhere"))?;
+        state_tx.put_raw("pq_pool/state_root".to_string(), state_root.to_vec());
+        state_tx.put_raw(
+            "pq_pool/note_count".to_string(),
+            note_count.to_le_bytes().to_vec(),
+        );
+        state_tx.put_raw("pq_pool/epoch".to_string(), epoch.to_le_bytes().to_vec());
+        state_tx.apply();
+        Ok(())
+    }
+
     /// Execute a batch of raw `IbcRelay` protobuf `Any` messages (from `~/rotko/hermes` PQ-direct
     /// `/ibc/v1/relay`) inside Penumbra's real `IbcRelayWithHandlers<Ics20Transfer, PenumbraHost>`,
     /// returning the emitted ABCI events for CometBFT `/block_results`!

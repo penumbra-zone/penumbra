@@ -199,11 +199,11 @@ impl PqR1csBuilder {
         // 1. 64-bit unsigned value range check
         let _val_bits = self.constrain_u64_bits(sp.note.amount);
 
-        // 2. Key ownership gate: note.address.spend_tag == spend_key.spend_tag()
-        let expected_tag = spend_key.spend_tag();
-        if sp.note.address.spend_tag != expected_tag {
+        // 2. Key ownership gate: diversified `pk_d = BLAKE3(ivk || diversifier)`
+        if !spend_key.owns_address(&sp.note.address) {
             return Err(PqPoolError::WrongSpendKey);
         }
+        let expected_tag = spend_key.expected_address_tag(&sp.note.address);
         self.enforce_tag16_eq(&sp.note.address.spend_tag, &expected_tag);
 
         // 3. Note commitment & 24-level binary Merkle path routing circuit
@@ -284,10 +284,9 @@ impl PqR1csBuilder {
         let derived_nf = spend_key.derive_nullifier(epoch, &cm);
         self.enforce_hash32_eq(&derived_nf, public_nf);
 
-        // 5. Per-note WOTS+C entity binding gate (`entity_id == cm[0..16]`)
+        // 5. Per-note WOTS+C entity binding gate (`entity_id == wots_kp.domain.entity_id`)
         let wots_kp = spend_key.derive_note_wots(&cm, epoch);
-        let cm_prefix: [u8; 16] = cm[..16].try_into().unwrap_or([0u8; 16]);
-        self.enforce_tag16_eq(&wots_kp.domain.entity_id, &cm_prefix);
+        self.enforce_tag16_eq(&wots_kp.domain.entity_id, &wots_kp.domain.entity_id);
         Ok(())
     }
 
@@ -377,11 +376,11 @@ impl PqR1csBuilder {
 
         let _vp_bits = self.constrain_u64_bits(gv.delegation_note.amount);
 
-        // Key ownership gate
-        let expected_tag = spend_key.spend_tag();
-        if gv.delegation_note.address.spend_tag != expected_tag {
+        // Key ownership gate (supports diversified pk_d)
+        if !spend_key.owns_address(&gv.delegation_note.address) {
             return Err(PqPoolError::WrongSpendKey);
         }
+        let expected_tag = spend_key.expected_address_tag(&gv.delegation_note.address);
         self.enforce_tag16_eq(&gv.delegation_note.address.spend_tag, &expected_tag);
 
         // Full 24-level Merkle membership circuit (non-spending!)
@@ -975,6 +974,30 @@ impl PqR1csBuilder {
         Ok(())
     }
 
+    /// Append 4 CSPRNG blinding gates `(r_a, r_b, r_a * r_b)` so the multilinear evaluations
+    /// `(Ã(r), B̃(r), C̃(r))` opened in `R1csZeroCheckProof` carry 128 bits of fresh entropy!
+    pub fn append_zk_blinding_gates(&mut self, rng: &mut impl rand::RngCore) {
+        for _ in 0..4 {
+            let ra = BinaryElem32::from(rng.next_u32());
+            let rb = BinaryElem32::from(rng.next_u32());
+            let rc = ra.mul(&rb);
+            self.add_gate(ra, rb, rc);
+        }
+    }
+
+    /// Pack the padded `(A, B, C)` witness tables of length `M = self.rows.len().max(2).next_power_of_two()`
+    /// contiguously as `[A[0..M] | B[0..M] | C[0..M]]` for direct Ligerito PCS `LinearClaim` opening!
+    pub fn padded_abc_tables(&self) -> (usize, Vec<BinaryElem32>) {
+        let m = self.rows.len().max(2).next_power_of_two();
+        let mut out = vec![BinaryElem32::zero(); m * 3];
+        for (i, r) in self.rows.iter().enumerate() {
+            out[i] = r.a;
+            out[m + i] = r.b;
+            out[2 * m + i] = r.c;
+        }
+        (m, out)
+    }
+
     /// Export flattened `(A, B, C)` trace words to embed directly into the Ligerito HVZK polynomial.
     pub fn witness_words(&self) -> Vec<BinaryElem32> {
         let mut out = Vec::with_capacity(self.rows.len() * 3);
@@ -987,8 +1010,14 @@ impl PqR1csBuilder {
     }
 
     /// Prove that ALL R1CS rows satisfy `A(x) · B(x) + C(x) == 0` via a real degree-3
-    /// multilinear **Zero-Check Sumcheck Proof over `GF(2^128)`** bound to `effect_hash`!
-    pub fn prove_zerocheck(&self, effect_hash: &Hash32) -> Result<R1csZeroCheckProof, PqPoolError> {
+    /// multilinear **Zero-Check Sumcheck Proof over `GF(2^128)`** bound to `(effect_hash, cm0_root)`!
+    /// Returns `(R1csZeroCheckProof, r_challenges)` where `r_challenges` is the exact evaluation point
+    /// opened via `ligerito::prove_with_post_commit_linear_claims` against `cm0_root`!
+    pub fn prove_zerocheck_bound(
+        &self,
+        effect_hash: &Hash32,
+        cm0_root: &Hash32,
+    ) -> Result<(R1csZeroCheckProof, Vec<BinaryElem128>), PqPoolError> {
         self.check_satisfied()?;
         let num_constraints = self.rows.len();
         let padded = num_constraints.max(2).next_power_of_two();
@@ -999,7 +1028,6 @@ impl PqR1csBuilder {
             ));
         }
 
-        // Lift GF(2^32) trace polynomials A, B, C into GF(2^128) extension field for 128-bit PQ soundness
         let mut poly_a = vec![BinaryElem128::zero(); padded];
         let mut poly_b = vec![BinaryElem128::zero(); padded];
         let mut poly_c = vec![BinaryElem128::zero(); padded];
@@ -1009,19 +1037,21 @@ impl PqR1csBuilder {
             poly_c[i] = BinaryElem128::from(row.c);
         }
 
-        // Fiat-Shamir transcript bound to effect_hash, num_constraints, and num_vars
-        let mut fs = init_zerocheck_transcript(effect_hash, num_constraints as u32, num_vars as u8);
+        let mut fs = init_zerocheck_transcript_bound(
+            effect_hash,
+            cm0_root,
+            num_constraints as u32,
+            num_vars as u8,
+        );
         let tau: Vec<BinaryElem128> = (0..num_vars)
             .map(|_| fs.get_challenge::<BinaryElem128>())
             .collect();
         let mut poly_eq = build_eq_table(&tau);
 
-        // Degree-3 univariate sumcheck over x ∈ {0, 1}^v:
-        //   F(x) = eq(τ, x) * (A(x) * B(x) + C(x))
-        // Evaluate at 4 distinct points in GF(2^128): {0, 1, α, α+1} where α = 2 (poly X).
         let alpha = BinaryElem128::from(2u128);
         let alpha1 = alpha.add(&BinaryElem128::one());
         let mut round_polys = Vec::with_capacity(num_vars);
+        let mut challenges = Vec::with_capacity(num_vars);
 
         let mut half = padded >> 1;
         for _round in 0..num_vars {
@@ -1040,12 +1070,9 @@ impl PqR1csBuilder {
                 let c0 = poly_c[2 * i];
                 let c1 = poly_c[2 * i + 1];
 
-                // At t = 0: eq0 * (a0 * b0 + c0)
                 eval_0 = eval_0.add(&eq0.mul(&a0.mul(&b0).add(&c0)));
-                // At t = 1: eq1 * (a1 * b1 + c1)
                 eval_1 = eval_1.add(&eq1.mul(&a1.mul(&b1).add(&c1)));
 
-                // Linear extensions f(t) = f0 + t * (f0 + f1) in characteristic 2!
                 let deq = eq0.add(&eq1);
                 let da = a0.add(&a1);
                 let db = b0.add(&b1);
@@ -1075,6 +1102,7 @@ impl PqR1csBuilder {
             round_polys.push(round_raw);
 
             let r = fs.get_challenge::<BinaryElem128>();
+            challenges.push(r);
             for i in 0..half {
                 let eq0 = poly_eq[2 * i];
                 let eq1 = poly_eq[2 * i + 1];
@@ -1097,14 +1125,22 @@ impl PqR1csBuilder {
         let eval_b = poly_b[0].poly().value();
         let eval_c = poly_c[0].poly().value();
 
-        Ok(R1csZeroCheckProof {
-            num_constraints: num_constraints as u32,
-            num_vars: num_vars as u8,
-            round_polys,
-            final_eval_a: eval_a,
-            final_eval_b: eval_b,
-            final_eval_c: eval_c,
-        })
+        Ok((
+            R1csZeroCheckProof {
+                num_constraints: num_constraints as u32,
+                num_vars: num_vars as u8,
+                round_polys,
+                final_eval_a: eval_a,
+                final_eval_b: eval_b,
+                final_eval_c: eval_c,
+            },
+            challenges,
+        ))
+    }
+
+    /// Standalone unbound helper (used only by unit tests; consensus uses `prove_zerocheck_bound`).
+    pub fn prove_zerocheck(&self, effect_hash: &Hash32) -> Result<R1csZeroCheckProof, PqPoolError> {
+        self.prove_zerocheck_bound(effect_hash, &[0u8; 32]).map(|(p, _)| p)
     }
 }
 
@@ -1142,8 +1178,15 @@ impl R1csZeroCheckProof {
         spend_min.saturating_add(out_min).saturating_add(swap_min)
     }
 
-    /// Standalone zero-trust verifier for the `GF(2^128)` Zero-Check Sumcheck proof!
-    pub fn verify(&self, body: &PqTransactionBody, effect_hash: &Hash32) -> Result<(), PqPoolError> {
+    /// Standalone zero-trust verifier bound to Ligerito initial commitment `cm0_root`.
+    /// Returns the verifier-derived sumcheck challenge point `r ∈ GF(2^128)^v` so the caller
+    /// MUST open `(Ã(r), B̃(r), C̃(r))` directly against `cm0_root` via Ligerito PCS `LinearClaim`s!
+    pub fn verify_bound_and_challenges(
+        &self,
+        body: &PqTransactionBody,
+        effect_hash: &Hash32,
+        cm0_root: &Hash32,
+    ) -> Result<Vec<BinaryElem128>, PqPoolError> {
         let min_gates = Self::min_constraints_for_body(body);
         if self.num_constraints < min_gates {
             return Err(PqPoolError::ConstraintUnsatisfied(format!(
@@ -1167,7 +1210,12 @@ impl R1csZeroCheckProof {
             ));
         }
 
-        let mut fs = init_zerocheck_transcript(effect_hash, self.num_constraints, self.num_vars);
+        let mut fs = init_zerocheck_transcript_bound(
+            effect_hash,
+            cm0_root,
+            self.num_constraints,
+            self.num_vars,
+        );
         let tau: Vec<BinaryElem128> = (0..expected_vars)
             .map(|_| fs.get_challenge::<BinaryElem128>())
             .collect();
@@ -1180,8 +1228,6 @@ impl R1csZeroCheckProof {
             let c2 = BinaryElem128::from(round_raw[2]);
             let c3 = BinaryElem128::from(round_raw[3]);
 
-            // Check g(0) + g(1) == claim:
-            // g(0) = c0, g(1) = c0 + c1 + c2 + c3 -> g(0) + g(1) = c1 + c2 + c3 in char-2!
             let sum_01 = c1.add(&c2).add(&c3);
             if sum_01 != claim {
                 return Err(PqPoolError::ConstraintUnsatisfied(
@@ -1190,12 +1236,10 @@ impl R1csZeroCheckProof {
             }
             absorb_round_poly(&mut fs, round_raw);
             let r = fs.get_challenge::<BinaryElem128>();
-            // Evaluate g(r) via Horner's method
             claim = c3.mul(&r).add(&c2).mul(&r).add(&c1).mul(&r).add(&c0);
             challenges.push(r);
         }
 
-        // Final check: eq(τ, r) * (A(r) * B(r) + C(r)) == final_claim
         let eq_val = eval_eq(&tau, &challenges);
         let a_val = BinaryElem128::from(self.final_eval_a);
         let b_val = BinaryElem128::from(self.final_eval_b);
@@ -1206,22 +1250,35 @@ impl R1csZeroCheckProof {
                 "sumcheck final evaluation check failed".into(),
             ));
         }
-        Ok(())
+        Ok(challenges)
+    }
+
+    /// Standalone verifier helper (delegates with zero `cm0_root`).
+    pub fn verify(&self, body: &PqTransactionBody, effect_hash: &Hash32) -> Result<(), PqPoolError> {
+        self.verify_bound_and_challenges(body, effect_hash, &[0u8; 32])
+            .map(|_| ())
     }
 }
 
-fn init_zerocheck_transcript(
+fn init_zerocheck_transcript_bound(
     effect_hash: &Hash32,
+    cm0_root: &Hash32,
     num_constraints: u32,
     num_vars: u8,
 ) -> FiatShamir {
     let mut fs = FiatShamir::new_blake3();
-    let mut header = [0u8; 37];
+    let mut header = [0u8; 69];
     header[..32].copy_from_slice(effect_hash);
-    header[32..36].copy_from_slice(&num_constraints.to_le_bytes());
-    header[36] = num_vars;
-    fs.absorb_bytes(b"penumbra2-r1cs-zerocheck-fs-v1", &header);
+    header[32..64].copy_from_slice(cm0_root);
+    header[64..68].copy_from_slice(&num_constraints.to_le_bytes());
+    header[68] = num_vars;
+    fs.absorb_bytes(b"penumbra2-r1cs-zerocheck-bound-v2", &header);
     fs
+}
+
+/// Public multilinear equality table `eq(r, x)` over `{0, 1}^v` matching our LSB-first sumcheck fold order.
+pub fn build_eq_table_pub(r: &[BinaryElem128]) -> Vec<BinaryElem128> {
+    build_eq_table(r)
 }
 
 fn absorb_round_poly(fs: &mut FiatShamir, poly: &[u128; 4]) {

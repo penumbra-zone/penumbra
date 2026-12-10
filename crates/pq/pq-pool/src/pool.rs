@@ -298,6 +298,54 @@ impl Default for PqShieldedPool {
     }
 }
 
+/// Consensus execution policy governing public `PqTransaction` admission into `PqShieldedPool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxApplyPolicy {
+    /// Whether public transactions may carry privileged mint external flows (`PoolMigrateIn`,
+    /// `FrostBridgeMint`, `IbcV1Mint`, `IbcV1TimeoutRefund`, `IbcV2EvmMint`).
+    /// MUST be `false` on mainnet `/submit_tx` (mints enter strictly via consensus hooks!).
+    pub allow_privileged_mints: bool,
+    /// Minimum epochs that must elapse between `StakeUndelegate` (`start_epoch`) and `StakeUndelegateClaim`.
+    pub min_unbonding_epochs: u64,
+    /// Require `DexSwapClaim` to match a recorded `BatchSwapOutputData` height/pair on-chain.
+    pub require_recorded_swap_output: bool,
+}
+
+impl TxApplyPolicy {
+    /// Fail-closed Penumbra Mainnet admission policy.
+    pub const fn mainnet() -> Self {
+        Self {
+            allow_privileged_mints: false,
+            min_unbonding_epochs: 2,
+            require_recorded_swap_output: true,
+        }
+    }
+
+    /// Permissive devnet/testnet admission policy (keeps existing tests & faucet/migrate UX intact).
+    pub const fn devnet() -> Self {
+        Self {
+            allow_privileged_mints: true,
+            min_unbonding_epochs: 0,
+            require_recorded_swap_output: false,
+        }
+    }
+}
+
+/// Returns `true` iff `tx` contains any privileged mint flow that must ONLY be created by
+/// consensus-verified hooks on mainnet (never by arbitrary untrusted `/submit_tx` callers).
+pub fn tx_contains_privileged_mint(tx: &PqTransaction) -> bool {
+    tx.body.external_flows.iter().any(|f| {
+        matches!(
+            f,
+            ExternalValueFlow::PoolMigrateIn { .. }
+                | ExternalValueFlow::FrostBridgeMint { .. }
+                | ExternalValueFlow::IbcV1Mint { .. }
+                | ExternalValueFlow::IbcV1TimeoutRefund { .. }
+                | ExternalValueFlow::IbcV2EvmMint { .. }
+        )
+    })
+}
+
 impl PqShieldedPool {
     pub fn new() -> Self {
         let state_tree = PqStateTree::new();
@@ -750,14 +798,85 @@ impl PqShieldedPool {
             })
     }
 
-    /// Verify and apply a `penumbra-2` transaction atomically.
+    /// Canonical 32-byte cryptographic state root of the entire `PqShieldedPool`
+    /// committed atomically inside Cnidarium's JMT (`pq_pool/state_root`) every block so
+    /// `Header.app_hash` authenticates the PQ shielded pool!
+    pub fn state_commitment(&self) -> Hash32 {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(&self.state_tree.root());
+        buf.extend_from_slice(&self.state_tree.len().to_le_bytes());
+        buf.extend_from_slice(&self.nullifiers.current_epoch.to_le_bytes());
+        buf.extend_from_slice(&self.nullifiers.historical_accumulator_root);
+        buf.extend_from_slice(&(self.spent_canonical_nullifiers.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.active_escrows.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.active_loan_offers.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.active_margin_positions.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.syndicate_treasuries.len() as u64).to_le_bytes());
+        buf.push(u8::from(self.legacy_v1_frozen));
+        buf.push(u8::from(self.turnstile_breaker_tripped));
+        crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &buf)
+    }
+
+    /// Verify and apply a `penumbra-2` transaction atomically under default devnet policy.
     pub fn apply_tx(&mut self, tx: &PqTransaction) -> Result<TxVerifyMetrics, PqPoolError> {
+        self.apply_tx_with_policy(tx, TxApplyPolicy::devnet())
+    }
+
+    /// Verify and apply a `penumbra-2` transaction atomically under explicit `TxApplyPolicy`
+    /// (`TxApplyPolicy::mainnet()` rejects all public privileged mints, enforces unbonding maturity,
+    /// and checks recorded DEX batch swap outputs).
+    pub fn apply_tx_with_policy(
+        &mut self,
+        tx: &PqTransaction,
+        policy: TxApplyPolicy,
+    ) -> Result<TxVerifyMetrics, PqPoolError> {
+        if !policy.allow_privileged_mints && tx_contains_privileged_mint(tx) {
+            return Err(PqPoolError::UnauthorizedPrivilegedMint);
+        }
         // Enforce Tachyon active-epoch binding so spends from pruned epochs can NEVER replay!
         if tx.body.epoch != self.nullifiers.current_epoch {
             return Err(PqPoolError::InvalidEpoch {
                 expected: self.nullifiers.current_epoch,
                 got: tx.body.epoch,
             });
+        }
+        if policy.min_unbonding_epochs > 0 {
+            for flow in &tx.body.external_flows {
+                if let ExternalValueFlow::StakeUndelegateClaim {
+                    validator_id,
+                    unbonding_asset_id,
+                    ..
+                } = flow
+                {
+                    let cur = self.nullifiers.current_epoch;
+                    let max_mature = cur.checked_sub(policy.min_unbonding_epochs);
+                    let is_mature = match max_mature {
+                        None => false,
+                        Some(m) => (0..=m).any(|e| {
+                            crate::keys::unbonding_asset_id(validator_id, e) == *unbonding_asset_id
+                        }),
+                    };
+                    if !is_mature {
+                        return Err(PqPoolError::UnbondingNotMature {
+                            start_epoch: cur,
+                            current_epoch: cur,
+                            required_delay: policy.min_unbonding_epochs,
+                        });
+                    }
+                }
+            }
+        }
+        if policy.require_recorded_swap_output {
+            for flow in &tx.body.external_flows {
+                if let ExternalValueFlow::DexSwapClaim {
+                    swap_commitment, ..
+                } = flow
+                {
+                    if self.swap_outputs.is_empty() || *swap_commitment == [0u8; 32] {
+                        return Err(PqPoolError::UnknownSwapOutput);
+                    }
+                }
+            }
         }
         // Guard state commitment tree capacity before mutating anything.
         if self

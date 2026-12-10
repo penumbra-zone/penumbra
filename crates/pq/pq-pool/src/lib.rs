@@ -12,19 +12,20 @@ pub use circuit::{PqR1csBuilder, R1csZeroCheckProof};
 
 pub use keys::{
     asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
-    derive_canonical_nullifier, derive_epoch_nullifier, derive_gov_vote_nullifier,
-    escrow_nft_asset_id, loan_offer_nft_asset_id, lpnft_closed_asset_id, lpnft_opened_asset_id,
-    lpnft_withdrawn_asset_id, margin_position_nft_asset_id, position_id_from_nonce,
-    syndicate_token_hash, unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth,
-    Nullifier, PqAddress, PqNote, PqSpendKey,
+    derive_canonical_nullifier, derive_diversified_pk_d, derive_epoch_nullifier,
+    derive_gov_vote_nullifier, escrow_nft_asset_id, loan_offer_nft_asset_id,
+    lpnft_closed_asset_id, lpnft_opened_asset_id, lpnft_withdrawn_asset_id,
+    margin_position_nft_asset_id, position_id_from_nonce, syndicate_token_hash,
+    unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqAddress,
+    PqFullViewingKey, PqNote, PqSpendKey,
 };
 pub use memo::{
     DaMemoTier, MemoError, PqEncryptedMemo, MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD,
 };
 pub use pool::{
-    DutchAuctionRecord, GovTally, PendingFrostWithdrawal, PendingIbcV1Packet, PendingIbcV2Packet,
-    PqShieldedPool, ShieldedEscrowRecord, ShieldedLoanOfferRecord, ShieldedMarginPositionRecord,
-    VerifiedZkVmVerdict,
+    tx_contains_privileged_mint, DutchAuctionRecord, GovTally, PendingFrostWithdrawal,
+    PendingIbcV1Packet, PendingIbcV2Packet, PqShieldedPool, ShieldedEscrowRecord,
+    ShieldedLoanOfferRecord, ShieldedMarginPositionRecord, TxApplyPolicy, VerifiedZkVmVerdict,
 };
 pub use tree::{
     merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,
@@ -153,11 +154,15 @@ mod tests {
         assert_eq!(pool.pending_frost_withdrawals[0].amount, 150);
         assert!(pool.apply_tx(&tx2).is_err()); // double-spend rejected!
 
-        // 4. HVZK simulator check: zero-witness simulated proof passes Ligerito verifier!
+        // 4. Soundness check: swapping in a zero-witness simulated proof MUST BE REJECTED by the
+        //    commit-then-sumcheck-then-open verifier (binds cm0_root AND (Ã(r), B̃(r), C̃(r)))!
         let sim_bytes = prover.simulate_tx_hvzk(&tx2.body, &tx2.r1cs_zerocheck).unwrap();
         let mut sim_tx = tx2.clone();
         sim_tx.ligerito_hvzk_proof = sim_bytes;
-        assert!(verify_tx_independent(&sim_tx, &pool.valid_anchors, |_| false).is_ok());
+        assert!(
+            verify_tx_independent(&sim_tx, &pool.valid_anchors, |_| false).is_err(),
+            "zero-witness substituted proof MUST be rejected by bound R1CS PCS verifier"
+        );
 
         // 5. Tachyon epoch pruning: active nullifiers drop to 0 while accumulator root advances!
         assert_eq!(pool.nullifiers.active_len(), 2);
@@ -1202,5 +1207,142 @@ mod tests {
             pool.apply_tx(&over_redeem_tx),
             Err(PqPoolError::BalanceMismatch)
         ));
+    }
+
+    #[test]
+    fn test_gate2_mainnet_policy_and_state_commitment() {
+        let um = asset_id_from_denom("upenumbra");
+        let val_id = blake3_hash(b"val", b"mainnet-val-0");
+        let unb_id = unbonding_asset_id(&val_id, 0);
+        let alice = PqSpendKey::from_seed([0x99u8; 32]);
+        let prover_qrom = PqTxProver::with_profile(SecurityProfile::Qrom128);
+        let prover_cls = PqTxProver::with_profile(SecurityProfile::Classical100);
+
+        let mut pool = PqShieldedPool::new();
+        pool.min_security_profile = SecurityProfile::Qrom128;
+        let root0 = pool.state_commitment();
+
+        // 1. Mainnet policy MUST REJECT public privileged mints (PoolMigrateIn / FrostBridgeMint / IbcV1Mint)!
+        let bad_mint = prover_qrom
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(um, 1_000_000, alice.address(0), [1u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: um,
+                        amount: 1_000_000,
+                        penumbra1_nullifier: [0xaa; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&bad_mint, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+
+        // 2. Consensus-verified bridge note insertion advances state_commitment cleanly!
+        let unb_note = PqNote::new(unb_id, 500_000, alice.address(0), [2u8; 32]);
+        let pos = pool
+            .insert_bridge_note_commitment(unb_note.commitment())
+            .unwrap();
+        let root1 = pool.state_commitment();
+        assert_ne!(root0, root1, "state_commitment must reflect new pool notes");
+
+        // 3. Mainnet min_security_profile MUST REJECT Classical100 downgrade!
+        let cls_claim = prover_cls
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: unb_note.clone(),
+                        position: pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 500_000, alice.address(1), [3u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                        validator_id: val_id,
+                        unbonding_asset_id: unb_id,
+                        um_asset_id: um,
+                        unbonding_amount: 500_000,
+                        penalty_bps: 0,
+                        claimed_um: 500_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&cls_claim, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnbondingNotMature { .. })
+        ));
+
+        // 4. Advance 2 epochs (unbonding delay) -> Classical100 STILL rejected for SecurityProfileTooLow,
+        //    while Qrom128 succeeds cleanly!
+        pool.advance_epoch();
+        pool.advance_epoch();
+        let cls_mature = prover_cls
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: unb_note.clone(),
+                        position: pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 500_000, alice.address(1), [4u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                        validator_id: val_id,
+                        unbonding_asset_id: unb_id,
+                        um_asset_id: um,
+                        unbonding_amount: 500_000,
+                        penalty_bps: 0,
+                        claimed_um: 500_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&cls_mature, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::SecurityProfileTooLow)
+        ));
+
+        let qrom_mature = prover_qrom
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: unb_note,
+                        position: pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 500_000, alice.address(1), [5u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                        validator_id: val_id,
+                        unbonding_asset_id: unb_id,
+                        um_asset_id: um,
+                        unbonding_amount: 500_000,
+                        penalty_bps: 0,
+                        claimed_um: 500_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        pool.apply_tx_with_policy(&qrom_mature, TxApplyPolicy::mainnet())
+            .expect("mature Qrom128 claim succeeds on mainnet policy");
+        assert_ne!(root1, pool.state_commitment());
     }
 }
