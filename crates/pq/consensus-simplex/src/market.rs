@@ -38,8 +38,12 @@ use crate::zoda::{
 pub const MAX_SECRET_PAYLOAD_BYTES: usize = 32 * 1024;
 pub const ALLOWED_MARKET_QUOTES: &[&str] = &["UM", "USDC", "opZEC", "pBTC", "bUSD"];
 
-/// Happy-path P2P settlement & auto-release fee: 0 bps (FREE!).
+/// Happy-path P2P settlement & auto-release fee: 0 bps (FREE by default; governance-switchable <= 50 bps).
 pub const SETTLEMENT_FEE_BPS: u64 = 0;
+/// Constitutional cap on governance-enabled cooperative escrow take-rate (0.50%).
+pub const MAX_COOPERATIVE_FEE_BPS: u64 = 50;
+/// Milliseconds per 365-day year for pro-rata escrow float yield calculation.
+pub const MS_PER_YEAR: u128 = 365 * 24 * 3_600 * 1_000;
 
 /// Refundable buyer filing bond required to open a subjective dispute (10%, min 2 UM).
 pub const BUYER_FILING_BOND_BPS: u64 = 1_000;
@@ -114,8 +118,12 @@ pub enum MarketError {
     MaxRoundReached(String),
     #[error("appeal side must be 'winner' or 'loser'")]
     InvalidAppealSide,
-    #[error("appeal funding amount must be > 0")]
+    #[error("invalid appeal funding amount must be > 0")]
     InvalidAppealAmount,
+    #[error("governance cooperative_fee_bps {0} exceeds constitutional cap ({MAX_COOPERATIVE_FEE_BPS} bps)")]
+    GovernanceFeeCapExceeded(u64),
+    #[error("invalid guild name or syndicate symbol")]
+    InvalidGuild,
     #[error("invalid rating (expected 1..=5 stars)")]
     InvalidRating,
     #[error("invalid or already used review token for order '{0}'")]
@@ -236,6 +244,135 @@ fn default_subcourt_specs() -> Vec<(&'static str, &'static str, Option<&'static 
     ]
 }
 
+/// Governance-controlled escrow monetization & float-yield configuration.
+/// Launches at `0%` P2P cooperative fee; protocol earns silently via Escrow Float Yield
+/// routed through Penumbra's 100%-solvent lending orderbook (`margin.rs`) plus 30% of court fees.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscrowGovernanceConfig {
+    /// Cooperative P2P settlement fee in bps (default `0`, constitutional cap `<= 50` bps = 0.50%).
+    pub cooperative_fee_bps: u64,
+    /// Orders at or below this UM equivalent ALWAYS remain `0%` fee even if governance flips the fee switch.
+    pub free_under_um_micro: u64,
+    /// External Escrow-as-a-Service (B2B / third-party app Seat 3) fee in bps (default `25` = 0.25%).
+    pub eaas_fee_bps: u64,
+    /// Lending orderbook APR (bps) earned on locked escrow TVL (default `600` = 6.00% APR).
+    pub float_yield_apr_bps: u64,
+    /// Share of escrow float yield burned in UM (default `5000` = 50%; remainder rebated to Guild treasury).
+    pub float_protocol_burn_bps: u64,
+    /// Optional instant-payout factoring fee for bonded guilds/vendors (default `75` = 0.75%).
+    pub instant_payout_fee_bps: u64,
+}
+
+impl Default for EscrowGovernanceConfig {
+    fn default() -> Self {
+        Self {
+            cooperative_fee_bps: SETTLEMENT_FEE_BPS,
+            free_under_um_micro: 1_000_000_000, // 1,000 UM (~$500) always free
+            eaas_fee_bps: 25,
+            float_yield_apr_bps: 600,
+            float_protocol_burn_bps: 5_000,
+            instant_payout_fee_bps: 75,
+        }
+    }
+}
+
+/// Live escrow float & protocol revenue accounting.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EscrowFloatMetrics {
+    pub active_escrow_tvl_um_micro: u64,
+    pub cumulative_escrow_volume_um_micro: u64,
+    pub cumulative_float_yield_um_micro: u64,
+    pub float_burned_um_micro: u64,
+    pub float_guild_rebate_um_micro: u64,
+    pub cooperative_fees_burned_um_micro: u64,
+    pub court_fees_burned_um_micro: u64,
+}
+
+/// Collective Syndicate Guild: allows a Syndicate (`$VOC`, `$COMPUTE`, `$LEGAL`, etc.) to offer
+/// services, back deliveries with shared UM treasury bonds, operate an opt-in Juror Desk, and
+/// accumulate shared collective reputation across all authorized guild members.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SyndicateGuild {
+    pub guild_id: String,
+    pub guild_name: String,
+    pub syndicate_token_id: Option<String>,
+    pub syndicate_symbol: String,
+    pub description: String,
+    pub service_categories: Vec<String>,
+    pub subcourts: Vec<String>,
+    pub members: Vec<String>,
+    pub vendor_bond_um_micro: u64,
+    pub juror_stake_um_micro: u64,
+    pub juror_id: Option<String>,
+    pub completed_trades: u64,
+    pub disputed_trades: u64,
+    pub rating_sum: u64,
+    pub rating_count: u64,
+    pub avg_rating: Option<f64>,
+    pub storefront_revenue_um_micro: u64,
+    pub float_yield_earned_um_micro: u64,
+    pub juror_fees_earned_um_micro: u64,
+    pub juror_cases_voted: u64,
+    pub juror_cases_coherent: u64,
+    pub collective_reputation_score: u32,
+    pub created_at_ms: u64,
+}
+
+impl SyndicateGuild {
+    pub fn recompute_reputation_score(&mut self) {
+        // 0..=100 composite collective reputation score:
+        // - Bond depth (up to 25 pts: 1,000+ UM bonded = full 25)
+        // - Trade reliability (up to 35 pts: completion rate weighted by volume)
+        // - Buyer star rating (up to 25 pts: avg_rating / 5.0 * 25, or 15 baseline if new)
+        // - Juror coherence (up to 15 pts: coherence % if opted into court, else 10 baseline)
+        let total_bond = self.vendor_bond_um_micro.saturating_add(self.juror_stake_um_micro);
+        let bond_pts = ((total_bond / 40_000_000).min(25)) as u32;
+
+        let total_trades = self.completed_trades.saturating_add(self.disputed_trades);
+        let trade_pts = if total_trades == 0 {
+            20
+        } else {
+            let pct = (self.completed_trades * 100) / total_trades;
+            ((pct * 35) / 100) as u32
+        };
+
+        let rating_pts = match self.avg_rating {
+            Some(r) if self.rating_count > 0 => ((r / 5.0) * 25.0).round().clamp(0.0, 25.0) as u32,
+            _ => 18,
+        };
+
+        let juror_pts = if self.juror_cases_voted > 0 {
+            ((self.juror_cases_coherent * 15) / self.juror_cases_voted) as u32
+        } else if self.juror_stake_um_micro > 0 {
+            12
+        } else {
+            8
+        };
+
+        self.collective_reputation_score = (bond_pts + trade_pts + rating_pts + juror_pts).min(100);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterGuildParams {
+    pub guild_name: String,
+    pub syndicate_symbol: String,
+    #[serde(default)]
+    pub syndicate_token_id: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub service_categories: Vec<String>,
+    #[serde(default)]
+    pub subcourts: Vec<String>,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub vendor_bond_um_micro: u64,
+    #[serde(default)]
+    pub juror_stake_um_micro: u64,
+}
+
 /// Separate Opt-In UM Juror profile (isolated from consensus validators).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JurorProfile {
@@ -251,6 +388,9 @@ pub struct JurorProfile {
     pub slashed_um_micro: u64,
     /// True if an active validator voluntarily operates this separate opted-in juror desk.
     pub is_validator_desk: bool,
+    /// Optional Collective Guild ID if this juror desk is operated by a Syndicate Guild.
+    #[serde(default)]
+    pub guild_id: Option<String>,
     pub active: bool,
     pub registered_at_ms: u64,
 }
@@ -505,6 +645,10 @@ pub struct EncryptedListing {
     pub seller_fees_burned_um_micro: u64,
     #[serde(default)]
     pub syndicate_token_id: Option<String>,
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub guild_symbol: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,12 +711,18 @@ pub struct MarketOrder {
     pub dispute_reason: Option<String>,
     pub fee_burned_um_micro: u64,
     pub court_fee_um_micro: u64,
+    #[serde(default)]
+    pub float_yield_um_micro: u64,
     pub bond_slashed_um_micro: u64,
     pub reviewed: bool,
     pub created_at_ms: u64,
     pub settled_at_ms: Option<u64>,
     #[serde(default)]
     pub syndicate_token_id: Option<String>,
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub guild_symbol: Option<String>,
 }
 
 /// Private receipt returned ONLY to the buyer upon purchase.
@@ -606,6 +756,9 @@ pub struct EncryptedMarketplace {
     orders: BTreeMap<String, MarketOrder>,
     vendors: BTreeMap<String, VendorProfile>,
     jurors: BTreeMap<String, JurorProfile>,
+    guilds: BTreeMap<String, SyndicateGuild>,
+    gov_config: EscrowGovernanceConfig,
+    float_metrics: EscrowFloatMetrics,
     /// Expected review token hash per order_id (1-order-1-review anti-spam).
     order_review_hashes: BTreeMap<String, Hash32>,
     spent_review_nullifiers: HashSet<Hash32>,
@@ -621,6 +774,9 @@ impl EncryptedMarketplace {
             orders: BTreeMap::new(),
             vendors: BTreeMap::new(),
             jurors: BTreeMap::new(),
+            guilds: BTreeMap::new(),
+            gov_config: EscrowGovernanceConfig::default(),
+            float_metrics: EscrowFloatMetrics::default(),
             order_review_hashes: BTreeMap::new(),
             spent_review_nullifiers: HashSet::new(),
         };
@@ -643,7 +799,320 @@ impl EncryptedMarketplace {
             let sc: Vec<String> = subcourts.iter().map(|s| (*s).to_string()).collect();
             let _ = mkt.register_juror(handle.to_string(), sc, *stake, *is_val, 0);
         }
+
+        // Seed flagship Collective Syndicate Guilds so members build shared reputation & treasury yield!
+        let _ = mkt.register_guild(
+            RegisterGuildParams {
+                guild_name: "Delaware Entity & Counsel Guild".to_string(),
+                syndicate_symbol: "DE-LAW".to_string(),
+                syndicate_token_id: None,
+                description: "Collective legal & registered-agent guild forming § 18-1101 Delaware DAO LLCs, Wyoming DUNAs, and MIDAO charters with shared UM bond backing.".to_string(),
+                service_categories: vec!["Legal / Entity Formation".to_string(), "Services".to_string()],
+                subcourts: vec!["services-code".to_string(), "general".to_string()],
+                members: vec![
+                    "wilmington-dao-agents".to_string(),
+                    "brandywine-counsel-de".to_string(),
+                    "cheyenne-duna-desk".to_string(),
+                    "majuro-midao-agents".to_string(),
+                ],
+                vendor_bond_um_micro: 2_400_000_000,
+                juror_stake_um_micro: 400_000_000,
+            },
+            0,
+        );
+        let _ = mkt.register_guild(
+            RegisterGuildParams {
+                guild_name: "VOC Maritime & Hardware Guild".to_string(),
+                syndicate_symbol: "VOC".to_string(),
+                syndicate_token_id: None,
+                description: "Permanent-capital research & sovereign hardware guild. Storefront sales + 50% escrow float yield compound inside $VOC treasury.".to_string(),
+                service_categories: vec!["Research / Data".to_string(), "Hardware / Vouchers".to_string()],
+                subcourts: vec!["physical-shipping".to_string(), "digital-goods".to_string()],
+                members: vec![
+                    "voc-research-chamber".to_string(),
+                    "voc-logistics".to_string(),
+                ],
+                vendor_bond_um_micro: 540_000_000,
+                juror_stake_um_micro: 250_000_000,
+            },
+            0,
+        );
+        let _ = mkt.register_guild(
+            RegisterGuildParams {
+                guild_name: "Open Prover & Audit Guild".to_string(),
+                syndicate_symbol: "COMPUTE".to_string(),
+                syndicate_token_id: None,
+                description: "Collective GPU proving, Rust auditing, and infrastructure guild pooling member reputation behind $COMPUTE treasury.".to_string(),
+                service_categories: vec!["Software / Keys".to_string(), "Services".to_string()],
+                subcourts: vec!["digital-goods".to_string(), "services-code".to_string()],
+                members: vec![
+                    "open-prover-coop".to_string(),
+                    "rust-auditor-guild".to_string(),
+                ],
+                vendor_bond_um_micro: 400_000_000,
+                juror_stake_um_micro: 300_000_000,
+            },
+            0,
+        );
+        let _ = mkt.register_guild(
+            RegisterGuildParams {
+                guild_name: "Meridian Escrow & Arbitration Co-op".to_string(),
+                syndicate_symbol: "ESCROW".to_string(),
+                syndicate_token_id: None,
+                description: "Specialist arbitration & OTC settlement syndicate staking treasury UM across all subcourts to earn 70% juror fees.".to_string(),
+                service_categories: vec!["Services".to_string(), "Digital Goods".to_string()],
+                subcourts: vec![
+                    "general".to_string(),
+                    "digital-goods".to_string(),
+                    "services-code".to_string(),
+                    "physical-shipping".to_string(),
+                    "otc-p2p".to_string(),
+                ],
+                members: vec![
+                    "meridian-escrow-coop".to_string(),
+                    "arbitration-syndicate-alpha".to_string(),
+                ],
+                vendor_bond_um_micro: 300_000_000,
+                juror_stake_um_micro: 600_000_000,
+            },
+            0,
+        );
         mkt
+    }
+
+    pub fn governance_config(&self) -> EscrowGovernanceConfig {
+        self.gov_config.clone()
+    }
+
+    pub fn float_metrics(&self) -> EscrowFloatMetrics {
+        let mut m = self.float_metrics.clone();
+        m.active_escrow_tvl_um_micro = self
+            .orders
+            .values()
+            .filter(|o| !o.status.is_final())
+            .map(|o| swap_to_um_micro(o.price_micro, &o.quote_asset).saturating_add(o.buyer_bond_um_micro))
+            .sum();
+        m
+    }
+
+    /// Governance parameter update (enforces constitutional cap <= 50 bps = 0.50%).
+    pub fn update_governance_config(
+        &mut self,
+        cfg: EscrowGovernanceConfig,
+    ) -> Result<EscrowGovernanceConfig, MarketError> {
+        if cfg.cooperative_fee_bps > MAX_COOPERATIVE_FEE_BPS {
+            return Err(MarketError::GovernanceFeeCapExceeded(cfg.cooperative_fee_bps));
+        }
+        self.gov_config = EscrowGovernanceConfig {
+            cooperative_fee_bps: cfg.cooperative_fee_bps,
+            free_under_um_micro: cfg.free_under_um_micro,
+            eaas_fee_bps: cfg.eaas_fee_bps.min(200),
+            float_yield_apr_bps: cfg.float_yield_apr_bps.min(2_500),
+            float_protocol_burn_bps: cfg.float_protocol_burn_bps.min(10_000),
+            instant_payout_fee_bps: cfg.instant_payout_fee_bps.min(500),
+        };
+        Ok(self.gov_config.clone())
+    }
+
+    fn guild_id_for_symbol(symbol: &str) -> String {
+        let clean: String = symbol
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        format!("guild-{clean}")
+    }
+
+    /// Register or update a Collective Syndicate Guild (shared reputation + optional opt-in Juror Desk).
+    pub fn register_guild(
+        &mut self,
+        params: RegisterGuildParams,
+        now_ms: u64,
+    ) -> Result<SyndicateGuild, MarketError> {
+        let name = params.guild_name.trim().to_string();
+        let sym = params.syndicate_symbol.trim().to_uppercase();
+        if name.len() < 2 || name.len() > 80 || sym.len() < 2 || sym.len() > 16 {
+            return Err(MarketError::InvalidGuild);
+        }
+        let guild_id = Self::guild_id_for_symbol(&sym);
+        let mut members: Vec<String> = params
+            .members
+            .into_iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        members.sort();
+        members.dedup();
+
+        // If the guild stakes UM into the court, register its isolated opt-in Juror Desk too!
+        let mut linked_juror_id: Option<String> = None;
+        if params.juror_stake_um_micro >= JUROR_SEAT_LOCK_UM {
+            let desk_handle = format!("guild-{}-desk", sym.to_lowercase());
+            if let Ok(jp) = self.register_juror(
+                desk_handle,
+                params.subcourts.clone(),
+                params.juror_stake_um_micro,
+                false,
+                now_ms,
+            ) {
+                if let Some(j_mut) = self.jurors.get_mut(&jp.juror_id) {
+                    j_mut.guild_id = Some(guild_id.clone());
+                }
+                linked_juror_id = Some(jp.juror_id);
+            }
+        }
+
+        let entry = self
+            .guilds
+            .entry(guild_id.clone())
+            .or_insert_with(|| SyndicateGuild {
+                guild_id: guild_id.clone(),
+                guild_name: name.clone(),
+                syndicate_token_id: params.syndicate_token_id.clone(),
+                syndicate_symbol: sym.clone(),
+                description: params.description.trim().to_string(),
+                service_categories: params.service_categories.clone(),
+                subcourts: params.subcourts.clone(),
+                members: members.clone(),
+                vendor_bond_um_micro: 0,
+                juror_stake_um_micro: 0,
+                juror_id: linked_juror_id.clone(),
+                completed_trades: 0,
+                disputed_trades: 0,
+                rating_sum: 0,
+                rating_count: 0,
+                avg_rating: None,
+                storefront_revenue_um_micro: 0,
+                float_yield_earned_um_micro: 0,
+                juror_fees_earned_um_micro: 0,
+                juror_cases_voted: 0,
+                juror_cases_coherent: 0,
+                collective_reputation_score: 0,
+                created_at_ms: now_ms,
+            });
+        entry.guild_name = name;
+        if params.syndicate_token_id.is_some() {
+            entry.syndicate_token_id = params.syndicate_token_id;
+        }
+        if !params.description.trim().is_empty() {
+            entry.description = params.description.trim().to_string();
+        }
+        if !params.service_categories.is_empty() {
+            entry.service_categories = params.service_categories;
+        }
+        if !params.subcourts.is_empty() {
+            entry.subcourts = params.subcourts;
+        }
+        for m in members {
+            if !entry.members.iter().any(|x| x.eq_ignore_ascii_case(&m)) {
+                entry.members.push(m);
+            }
+        }
+        entry.vendor_bond_um_micro = entry.vendor_bond_um_micro.max(params.vendor_bond_um_micro);
+        entry.juror_stake_um_micro = entry
+            .juror_stake_um_micro
+            .saturating_add(params.juror_stake_um_micro);
+        if linked_juror_id.is_some() {
+            entry.juror_id = linked_juror_id;
+        }
+        entry.recompute_reputation_score();
+        Ok(entry.clone())
+    }
+
+    pub fn bind_guild_syndicate_token(&mut self, symbol: &str, token_id: String) {
+        let gid = Self::guild_id_for_symbol(symbol);
+        if let Some(g) = self.guilds.get_mut(&gid) {
+            g.syndicate_token_id = Some(token_id);
+        }
+    }
+
+    pub fn list_guilds(&self) -> Vec<SyndicateGuild> {
+        let mut out: Vec<SyndicateGuild> = self.guilds.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.collective_reputation_score
+                .cmp(&a.collective_reputation_score)
+                .then_with(|| b.vendor_bond_um_micro.cmp(&a.vendor_bond_um_micro))
+        });
+        out
+    }
+
+    fn resolve_guild_for_seller(
+        &self,
+        seller_label: &str,
+        syndicate_token_id: Option<&str>,
+    ) -> Option<(String, String)> {
+        if let Some(tid) = syndicate_token_id {
+            if let Some(g) = self
+                .guilds
+                .values()
+                .find(|g| g.syndicate_token_id.as_deref() == Some(tid))
+            {
+                return Some((g.guild_id.clone(), g.syndicate_symbol.clone()));
+            }
+        }
+        self.guilds
+            .values()
+            .find(|g| {
+                g.members
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(seller_label))
+                    || g.syndicate_symbol.eq_ignore_ascii_case(seller_label)
+            })
+            .map(|g| (g.guild_id.clone(), g.syndicate_symbol.clone()))
+    }
+
+    fn compute_cooperative_fee_um(&self, price_um: u64) -> u64 {
+        if self.gov_config.cooperative_fee_bps == 0
+            || price_um <= self.gov_config.free_under_um_micro
+        {
+            return 0;
+        }
+        price_um.saturating_mul(self.gov_config.cooperative_fee_bps) / 10_000
+    }
+
+    /// Accrues pro-rata Escrow Float Yield earned while funds sat in `margin.rs` lending pool.
+    /// Returns `(total_yield_um, guild_rebate_um)`.
+    fn accrue_escrow_float(
+        &mut self,
+        principal_um: u64,
+        created_at_ms: u64,
+        settled_at_ms: u64,
+        guild_id: Option<&str>,
+    ) -> (u64, u64) {
+        if principal_um == 0 || self.gov_config.float_yield_apr_bps == 0 {
+            return (0, 0);
+        }
+        let held_ms = settled_at_ms.saturating_sub(created_at_ms) as u128;
+        let yield_u128 = (principal_um as u128)
+            .saturating_mul(self.gov_config.float_yield_apr_bps as u128)
+            .saturating_mul(held_ms)
+            / (10_000u128 * MS_PER_YEAR);
+        let total_yield = yield_u128.min(u64::MAX as u128) as u64;
+        if total_yield == 0 {
+            return (0, 0);
+        }
+        let burned = total_yield.saturating_mul(self.gov_config.float_protocol_burn_bps) / 10_000;
+        let guild_rebate = total_yield.saturating_sub(burned);
+        self.float_metrics.cumulative_float_yield_um_micro = self
+            .float_metrics
+            .cumulative_float_yield_um_micro
+            .saturating_add(total_yield);
+        self.float_metrics.float_burned_um_micro = self
+            .float_metrics
+            .float_burned_um_micro
+            .saturating_add(burned);
+        self.float_metrics.float_guild_rebate_um_micro = self
+            .float_metrics
+            .float_guild_rebate_um_micro
+            .saturating_add(guild_rebate);
+        if let Some(gid) = guild_id {
+            if let Some(g) = self.guilds.get_mut(gid) {
+                g.float_yield_earned_um_micro =
+                    g.float_yield_earned_um_micro.saturating_add(guild_rebate);
+            }
+        }
+        (total_yield, guild_rebate)
     }
 
     pub fn vss_config(&self) -> ZodaConfig {
@@ -761,6 +1230,7 @@ impl EncryptedMarketplace {
                 fees_earned_um_micro: 0,
                 slashed_um_micro: 0,
                 is_validator_desk,
+                guild_id: None,
                 active: true,
                 registered_at_ms: now_ms,
             });
@@ -883,6 +1353,14 @@ impl EncryptedMarketplace {
         vp.bond_um_micro = vp.bond_um_micro.max(added_bond_um);
         let vp_snap = vp.clone();
 
+        let syn_tid = params
+            .syndicate_token_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let guild_match = self.resolve_guild_for_seller(&seller, syn_tid.as_deref());
+
         let public = EncryptedListing {
             listing_id: listing_id.clone(),
             nft_asset_id,
@@ -921,12 +1399,9 @@ impl EncryptedMarketplace {
             seller_avg_rating: vp_snap.avg_rating,
             seller_rating_count: vp_snap.rating_count,
             seller_fees_burned_um_micro: vp_snap.fees_burned_um_micro,
-            syndicate_token_id: params
-                .syndicate_token_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            syndicate_token_id: syn_tid,
+            guild_id: guild_match.as_ref().map(|(id, _)| id.clone()),
+            guild_symbol: guild_match.as_ref().map(|(_, sym)| sym.clone()),
         };
 
         self.listings.insert(
@@ -1033,13 +1508,20 @@ impl EncryptedMarketplace {
             dispute_reason: None,
             fee_burned_um_micro: 0,
             court_fee_um_micro: 0,
+            float_yield_um_micro: 0,
             bond_slashed_um_micro: 0,
             reviewed: false,
             created_at_ms: now_ms,
             settled_at_ms: None,
             syndicate_token_id: stored.public.syndicate_token_id.clone(),
+            guild_id: stored.public.guild_id.clone(),
+            guild_symbol: stored.public.guild_symbol.clone(),
         };
         let ct_hash = stored.public.ciphertext_hash.clone();
+        self.float_metrics.cumulative_escrow_volume_um_micro = self
+            .float_metrics
+            .cumulative_escrow_volume_um_micro
+            .saturating_add(swap_to_um_micro(price_micro, &quote_asset));
 
         // If Tier-1 deterministic payload commitment failed -> automatic instant 0% refund + vendor slash!
         if deterministic_mismatch {
@@ -1077,44 +1559,86 @@ impl EncryptedMarketplace {
         })
     }
 
-    /// Tier-0 P2P Cooperative Release: Buyer + Seller settle directly -> 0% fee (FREE!).
+    /// Tier-0 P2P Cooperative Release: Buyer + Seller settle directly -> 0% fee by default
+    /// (governance-switchable <= 50 bps on large orders) + accrues Escrow Float Yield!
     pub fn confirm_delivery(
         &mut self,
         order_id: &str,
         now_ms: u64,
     ) -> Result<MarketOrder, MarketError> {
-        let order = self
-            .orders
-            .get_mut(order_id)
-            .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
-        if !matches!(
-            order.status,
-            MarketOrderStatus::FundedKeyReleased | MarketOrderStatus::DisputedNegotiation
-        ) {
-            return Err(MarketError::InvalidOrderState(
-                order_id.to_string(),
-                order.status.as_str().to_string(),
-            ));
-        }
+        let (vendor_id, guild_id, price_um, buyer_bond_um, created_at_ms) = {
+            let order = self
+                .orders
+                .get(order_id)
+                .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
+            if !matches!(
+                order.status,
+                MarketOrderStatus::FundedKeyReleased | MarketOrderStatus::DisputedNegotiation
+            ) {
+                return Err(MarketError::InvalidOrderState(
+                    order_id.to_string(),
+                    order.status.as_str().to_string(),
+                ));
+            }
+            (
+                order.vendor_id.clone(),
+                order.guild_id.clone(),
+                swap_to_um_micro(order.price_micro, &order.quote_asset),
+                order.buyer_bond_um_micro,
+                order.created_at_ms,
+            )
+        };
 
-        order.status = MarketOrderStatus::Completed;
-        order.settlement_path = Some("Tier0-P2P-Cooperative-0%Fee".to_string());
-        order.buyer_payout_bps = Some(0);
-        order.fee_burned_um_micro = 0;
-        order.court_fee_um_micro = 0;
-        order.settled_at_ms = Some(now_ms);
-        let vendor_id = order.vendor_id.clone();
-        let out = order.clone();
+        let coop_fee_um = self.compute_cooperative_fee_um(price_um);
+        let (float_yield_um, _) = self.accrue_escrow_float(
+            price_um.saturating_add(buyer_bond_um),
+            created_at_ms,
+            now_ms,
+            guild_id.as_deref(),
+        );
+        self.float_metrics.cooperative_fees_burned_um_micro = self
+            .float_metrics
+            .cooperative_fees_burned_um_micro
+            .saturating_add(coop_fee_um);
+
+        let out = {
+            let order = self
+                .orders
+                .get_mut(order_id)
+                .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
+            order.status = MarketOrderStatus::Completed;
+            order.settlement_path = Some(if coop_fee_um == 0 {
+                "Tier0-P2P-Cooperative-0%Fee".to_string()
+            } else {
+                format!("Tier0-P2P-Cooperative-{}bps", self.gov_config.cooperative_fee_bps)
+            });
+            order.buyer_payout_bps = Some(0);
+            order.fee_burned_um_micro = coop_fee_um;
+            order.court_fee_um_micro = 0;
+            order.float_yield_um_micro = float_yield_um;
+            order.settled_at_ms = Some(now_ms);
+            order.clone()
+        };
 
         if let Some(vp) = self.vendors.get_mut(&vendor_id) {
             vp.completed_trades += 1;
+            vp.fees_burned_um_micro = vp.fees_burned_um_micro.saturating_add(coop_fee_um);
+        }
+        if let Some(gid) = guild_id.as_deref() {
+            if let Some(g) = self.guilds.get_mut(gid) {
+                g.completed_trades += 1;
+                g.storefront_revenue_um_micro = g
+                    .storefront_revenue_um_micro
+                    .saturating_add(price_um.saturating_sub(coop_fee_um));
+                g.recompute_reputation_score();
+            }
         }
         self.sync_vendor_on_listings(&vendor_id);
         Ok(out)
     }
 
     /// Tier-0 Automatic Enforcement Timer:
-    /// - If `FundedKeyReleased` and `now_ms >= inspection_deadline_ms` -> auto-release 100% to seller at 0% fee!
+    /// - If `FundedKeyReleased` and `now_ms >= inspection_deadline_ms` -> auto-release 100% to seller + accrue float yield!
     /// - If `AppealWindow` and `now_ms >= appeal.deadline_ms` -> mechanically enforce court verdict!
     pub fn auto_settle_expired(
         &mut self,
@@ -1130,15 +1654,31 @@ impl EncryptedMarketplace {
 
         match status {
             MarketOrderStatus::FundedKeyReleased => {
-                let deadline = self
-                    .orders
-                    .get(order_id)
-                    .map(|o| o.inspection_deadline_ms)
-                    .unwrap_or(u64::MAX);
+                let (deadline, vendor_id, guild_id, price_um, buyer_bond_um, created_at_ms) = {
+                    let o = self
+                        .orders
+                        .get(order_id)
+                        .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
+                    (
+                        o.inspection_deadline_ms,
+                        o.vendor_id.clone(),
+                        o.guild_id.clone(),
+                        swap_to_um_micro(o.price_micro, &o.quote_asset),
+                        o.buyer_bond_um_micro,
+                        o.created_at_ms,
+                    )
+                };
                 if now_ms < deadline {
                     return Err(MarketError::TimerNotExpired(deadline));
                 }
-                let (vendor_id, out) = {
+                let coop_fee_um = self.compute_cooperative_fee_um(price_um);
+                let (float_yield_um, _) = self.accrue_escrow_float(
+                    price_um.saturating_add(buyer_bond_um),
+                    created_at_ms,
+                    now_ms,
+                    guild_id.as_deref(),
+                );
+                let out = {
                     let order = self
                         .orders
                         .get_mut(order_id)
@@ -1146,13 +1686,23 @@ impl EncryptedMarketplace {
                     order.status = MarketOrderStatus::Completed;
                     order.settlement_path = Some("Tier0-AutoReleaseTimer-0%Fee".to_string());
                     order.buyer_payout_bps = Some(0);
-                    order.fee_burned_um_micro = 0;
+                    order.fee_burned_um_micro = coop_fee_um;
                     order.court_fee_um_micro = 0;
+                    order.float_yield_um_micro = float_yield_um;
                     order.settled_at_ms = Some(now_ms);
-                    (order.vendor_id.clone(), order.clone())
+                    order.clone()
                 };
                 if let Some(vp) = self.vendors.get_mut(&vendor_id) {
                     vp.completed_trades += 1;
+                }
+                if let Some(gid) = guild_id.as_deref() {
+                    if let Some(g) = self.guilds.get_mut(gid) {
+                        g.completed_trades += 1;
+                        g.storefront_revenue_um_micro = g
+                            .storefront_revenue_um_micro
+                            .saturating_add(price_um.saturating_sub(coop_fee_um));
+                        g.recompute_reputation_score();
+                    }
                 }
                 self.sync_vendor_on_listings(&vendor_id);
                 Ok(out)
@@ -1778,7 +2328,8 @@ impl EncryptedMarketplace {
             (rn, price_um, fee_um, winning, updates)
         };
 
-        // Apply juror unlock / rewards / coherence slashes to separate JurorPool
+        // Apply juror unlock / rewards / coherence slashes to separate JurorPool & linked Syndicate Guilds
+        let mut guild_juror_updates: Vec<(String, bool, u64, u64)> = Vec::new();
         for (jid, locked, coherent, reward, slash) in juror_updates {
             if let Some(jp) = self.jurors.get_mut(&jid) {
                 jp.locked_um_micro = jp.locked_um_micro.saturating_sub(locked);
@@ -1791,6 +2342,22 @@ impl EncryptedMarketplace {
                     jp.staked_um_micro = jp.staked_um_micro.saturating_sub(slash);
                     jp.slashed_um_micro = jp.slashed_um_micro.saturating_add(slash);
                 }
+                if let Some(ref gid) = jp.guild_id {
+                    guild_juror_updates.push((gid.clone(), coherent, reward, slash));
+                }
+            }
+        }
+        for (gid, coherent, reward, slash) in guild_juror_updates {
+            if let Some(g) = self.guilds.get_mut(&gid) {
+                g.juror_cases_voted += 1;
+                if coherent {
+                    g.juror_cases_coherent += 1;
+                    g.juror_fees_earned_um_micro =
+                        g.juror_fees_earned_um_micro.saturating_add(reward);
+                } else {
+                    g.juror_stake_um_micro = g.juror_stake_um_micro.saturating_sub(slash);
+                }
+                g.recompute_reputation_score();
             }
         }
 
@@ -2085,6 +2652,27 @@ impl EncryptedMarketplace {
                 }
             }
         }
+        self.float_metrics.court_fees_burned_um_micro = self
+            .float_metrics
+            .court_fees_burned_um_micro
+            .saturating_add(total_burned);
+        if let Some(gid) = out.guild_id.as_deref() {
+            if let Some(g) = self.guilds.get_mut(gid) {
+                match ruling {
+                    CourtRuling::ReleaseSeller => {
+                        g.completed_trades += 1;
+                        g.storefront_revenue_um_micro =
+                            g.storefront_revenue_um_micro.saturating_add(price_um);
+                    }
+                    _ => {
+                        g.disputed_trades += 1;
+                        g.vendor_bond_um_micro =
+                            g.vendor_bond_um_micro.saturating_sub(vendor_slash_um);
+                    }
+                }
+                g.recompute_reputation_score();
+            }
+        }
         self.sync_vendor_on_listings(&vendor_id);
         Ok(out)
     }
@@ -2123,13 +2711,17 @@ impl EncryptedMarketplace {
             return Err(MarketError::InvalidReviewToken(order_id.to_string()));
         }
 
-        let (vendor_id, outcome) = {
+        let (vendor_id, guild_id, outcome) = {
             let ord = self
                 .orders
                 .get_mut(order_id)
                 .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
             ord.reviewed = true;
-            (ord.vendor_id.clone(), ord.status.as_str().to_string())
+            (
+                ord.vendor_id.clone(),
+                ord.guild_id.clone(),
+                ord.status.as_str().to_string(),
+            )
         };
 
         let vp = self
@@ -2151,6 +2743,14 @@ impl EncryptedMarketplace {
         );
         vp.recent_reviews.truncate(20);
         let out = vp.clone();
+        if let Some(gid) = guild_id.as_deref() {
+            if let Some(g) = self.guilds.get_mut(gid) {
+                g.rating_sum += stars as u64;
+                g.rating_count += 1;
+                g.avg_rating = Some((g.rating_sum as f64) / (g.rating_count as f64));
+                g.recompute_reputation_score();
+            }
+        }
         self.sync_vendor_on_listings(&vendor_id);
         Ok(out)
     }
@@ -2354,5 +2954,89 @@ mod tests {
         assert_eq!(final_ord.court_fee_um_micro, 30_000_000); // 5 UM (R1) + 25 UM (R2)
         assert_eq!(final_ord.fee_burned_um_micro, 9_000_000); // 30% of 30 UM burned!
         assert_eq!(final_ord.bond_slashed_um_micro, 130_000_000); // 100 UM price + 30 UM court fee!
+    }
+
+    #[test]
+    fn test_governance_fee_switch_float_yield_and_collective_syndicate_guild() {
+        let mut mkt = EncryptedMarketplace::new(ZodaConfig { k: 67, n: 100 });
+        let t0 = 1_700_000_000_000u64;
+
+        // 1. Constitutional cap rejects > 50 bps
+        let mut bad_cfg = mkt.governance_config();
+        bad_cfg.cooperative_fee_bps = 51;
+        assert!(mkt.update_governance_config(bad_cfg).is_err());
+
+        // 2. Register a Collective Syndicate Guild with 2 members + opt-in juror stake
+        let guild = mkt
+            .register_guild(
+                RegisterGuildParams {
+                    guild_name: "ZK Security Auditors Guild".to_string(),
+                    syndicate_symbol: "AUDIT".to_string(),
+                    syndicate_token_id: Some("tok-audit".to_string()),
+                    description: "Collective audit guild".to_string(),
+                    service_categories: vec!["Services".to_string()],
+                    subcourts: vec!["services-code".to_string()],
+                    members: vec!["auditor-alice".to_string(), "auditor-bob".to_string()],
+                    vendor_bond_um_micro: 1_000_000_000,
+                    juror_stake_um_micro: 200_000_000,
+                },
+                t0,
+            )
+            .expect("register guild");
+        assert_eq!(guild.syndicate_symbol, "AUDIT");
+        assert!(guild.juror_id.is_some());
+
+        // 3. Member 1 ("auditor-alice") lists a 2,000 UM service -> auto-linked to $AUDIT guild!
+        let mut p1 = sample_listing_params("AUDIT-REPORT-01");
+        p1.seller_label = "auditor-alice".to_string();
+        p1.quote_asset = "UM".to_string();
+        p1.price_micro = 2_000_000_000; // 2,000 UM
+        let l1 = mkt.create_listing(p1, t0).expect("list 1");
+        assert_eq!(l1.guild_symbol.as_deref(), Some("AUDIT"));
+
+        // Buy and settle after 14 days -> 0% P2P fee + positive 6% APR Escrow Float Yield (50% burned, 50% Guild)!
+        let r1 = mkt.buy_listing(&l1.listing_id, "client-1".to_string(), t0).expect("buy 1");
+        let fourteen_days_ms = 14 * 24 * 3_600 * 1_000u64;
+        let s1 = mkt
+            .confirm_delivery(&r1.order.order_id, t0 + fourteen_days_ms)
+            .expect("confirm 1");
+        assert_eq!(s1.fee_burned_um_micro, 0);
+        assert!(s1.float_yield_um_micro > 4_000_000); // ~4.6 UM yield over 14d @ 6% APR!
+        let fm = mkt.float_metrics();
+        assert_eq!(
+            fm.float_burned_um_micro + fm.float_guild_rebate_um_micro,
+            fm.cumulative_float_yield_um_micro
+        );
+
+        // 4. Member 2 ("auditor-bob") delivers a second job + gets 5-star review -> rolls up into SAME $AUDIT Guild!
+        let mut cfg = mkt.governance_config();
+        cfg.cooperative_fee_bps = 20; // Governance turns on 0.20% ONLY on orders > 1,000 UM!
+        mkt.update_governance_config(cfg).expect("gov update");
+
+        let mut p2 = sample_listing_params("AUDIT-REPORT-02");
+        p2.seller_label = "auditor-bob".to_string();
+        p2.quote_asset = "UM".to_string();
+        p2.price_micro = 2_000_000_000;
+        let l2 = mkt.create_listing(p2, t0 + 1).expect("list 2");
+        let r2 = mkt
+            .buy_listing(&l2.listing_id, "client-2".to_string(), t0 + 2)
+            .expect("buy 2");
+        let s2 = mkt
+            .confirm_delivery(&r2.order.order_id, t0 + 10_000)
+            .expect("confirm 2");
+        assert_eq!(s2.fee_burned_um_micro, 4_000_000); // 0.20% of 2,000 UM = 4 UM!
+
+        mkt.submit_review(&r2.order.order_id, &r2.review_token, 5, "Top notch".to_string(), t0 + 11_000)
+            .expect("review");
+
+        let g = mkt
+            .list_guilds()
+            .into_iter()
+            .find(|g| g.syndicate_symbol == "AUDIT")
+            .expect("audit guild");
+        assert_eq!(g.completed_trades, 2); // Both alice & bob rolled up into collective Guild!
+        assert_eq!(g.avg_rating, Some(5.0));
+        assert!(g.float_yield_earned_um_micro > 2_000_000);
+        assert!(g.collective_reputation_score >= 90);
     }
 }

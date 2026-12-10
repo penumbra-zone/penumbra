@@ -28,10 +28,11 @@ use penumbra_consensus_simplex::{
     SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation,
     TieredSyndicateChat, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
     ZodaEncodedBlock, RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt,
-    CreateListingParams, EncryptedListing, EncryptedMarketplace, JurorProfile, LendingMarginEngine,
-    LqtSnapshot, MarginSnapshot, MarketOrder, PerpSnapshot, PqLiquidityTournamentEngine,
-    ShieldedPerpEngine, SubcourtInfo, VendorProfile, swap_asset_to_quote, R1_FEE_BPS, R1_JURORS,
-    R2_FEE_BPS, R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS,
+    CreateListingParams, EncryptedListing, EncryptedMarketplace, EscrowFloatMetrics,
+    EscrowGovernanceConfig, JurorProfile, LendingMarginEngine, LqtSnapshot, MarginSnapshot,
+    MarketOrder, PerpSnapshot, PqLiquidityTournamentEngine, RegisterGuildParams,
+    ShieldedPerpEngine, SubcourtInfo, SyndicateGuild, VendorProfile, swap_asset_to_quote,
+    R1_FEE_BPS, R1_JURORS, R2_FEE_BPS, R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -3294,6 +3295,9 @@ struct MarketListResponse {
     vendors: Vec<VendorProfile>,
     subcourts: Vec<SubcourtInfo>,
     jurors: Vec<JurorProfile>,
+    guilds: Vec<SyndicateGuild>,
+    governance_config: EscrowGovernanceConfig,
+    float_metrics: EscrowFloatMetrics,
     zoda_vss_k: usize,
     zoda_vss_n: usize,
 }
@@ -3312,9 +3316,80 @@ async fn handle_market_listings(
         vendors: g.marketplace.list_vendors(),
         subcourts: g.marketplace.list_subcourts(),
         jurors: g.marketplace.list_jurors(),
+        guilds: g.marketplace.list_guilds(),
+        governance_config: g.marketplace.governance_config(),
+        float_metrics: g.marketplace.float_metrics(),
         zoda_vss_k: vcfg.k,
         zoda_vss_n: vcfg.n,
     }))
+}
+
+async fn handle_market_guilds(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    Ok(Json(serde_json::json!({
+        "guilds": g.marketplace.list_guilds(),
+        "governance_config": g.marketplace.governance_config(),
+        "float_metrics": g.marketplace.float_metrics(),
+    })))
+}
+
+async fn handle_market_guild_register(
+    State(st): State<PqHttpState>,
+    Json(mut req): Json<RegisterGuildParams>,
+) -> std::result::Result<Json<SyndicateGuild>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if req.syndicate_token_id.is_none() {
+        req.syndicate_token_id = g
+            .launchpad
+            .tokens
+            .values()
+            .find(|t| t.symbol.eq_ignore_ascii_case(req.syndicate_symbol.trim()))
+            .map(|t| t.token_id.clone());
+    }
+    let guild = g
+        .marketplace
+        .register_guild(req, now_unix_ms())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    push_tape(
+        &mut g,
+        "guild",
+        &guild.syndicate_symbol,
+        "UM",
+        format!(
+            "Registered Collective Guild '{}' (${} · {} members · {:.0} UM bonded)",
+            guild.guild_name,
+            guild.syndicate_symbol,
+            guild.members.len(),
+            (guild.vendor_bond_um_micro + guild.juror_stake_um_micro) as f64 / 1_000_000.0
+        ),
+        guild.syndicate_token_id.clone(),
+    );
+    Ok(Json(guild))
+}
+
+async fn handle_market_gov_config(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EscrowGovernanceConfig>,
+) -> std::result::Result<Json<EscrowGovernanceConfig>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let updated = g
+        .marketplace
+        .update_governance_config(req)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    persist_marketplace(&g);
+    Ok(Json(updated))
 }
 
 async fn handle_market_court(
@@ -5259,6 +5334,12 @@ pub async fn run_simplex_node(
                 .find(|t| t.symbol == "POKER")
                 .map(|t| t.token_id.clone());
             let mut m = EncryptedMarketplace::new(market_vss_cfg);
+            if let Some(ref tid) = voc_tid {
+                m.bind_guild_syndicate_token("VOC", tid.clone());
+            }
+            if let Some(ref tid) = compute_tid {
+                m.bind_guild_syndicate_token("COMPUTE", tid.clone());
+            }
             let _ = m.create_listing(
                 CreateListingParams {
                     title: "Delaware DAO LLC Formation + 1-Yr Registered Agent".to_string(),
@@ -6265,6 +6346,9 @@ pub async fn run_simplex_node(
         .route("/market/listings", get(handle_market_listings))
         .route("/market/vendors", get(handle_market_vendors))
         .route("/market/court", get(handle_market_court))
+        .route("/market/guilds", get(handle_market_guilds))
+        .route("/market/guild/register", post(handle_market_guild_register))
+        .route("/market/governance/config", post(handle_market_gov_config))
         .route("/market/juror/register", post(handle_market_juror_register))
         .route("/market/create", post(handle_market_create))
         .route("/market/buy", post(handle_market_buy))

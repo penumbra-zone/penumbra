@@ -56,9 +56,11 @@ pub use market::{
     compute_juror_vote_commit, round_parameters, subcourt_for_category, swap_asset_to_quote,
     swap_to_um_micro, AppealCrowdfund, BuyListingReceipt, CourtRoundState, CourtRuling,
     CreateListingParams, DisputeCase, DrawnJurorSeat, EncryptedListing, EncryptedMarketplace,
-    JurorProfile, MarketError, MarketOrder, MarketOrderStatus, SealedEvidenceItem, SplitProposal,
-    SubcourtInfo, VendorProfile, VendorReview, ALLOWED_MARKET_QUOTES, BUYER_FILING_BOND_BPS,
-    R1_FEE_BPS, R1_JURORS, R2_FEE_BPS, R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS,
+    EscrowFloatMetrics, EscrowGovernanceConfig, JurorProfile, MarketError, MarketOrder,
+    MarketOrderStatus, RegisterGuildParams, SealedEvidenceItem, SplitProposal, SubcourtInfo,
+    SyndicateGuild, VendorProfile, VendorReview, ALLOWED_MARKET_QUOTES, BUYER_FILING_BOND_BPS,
+    MAX_COOPERATIVE_FEE_BPS, R1_FEE_BPS, R1_JURORS, R2_FEE_BPS, R2_JURORS, R3_FEE_BPS, R3_JURORS,
+    SETTLEMENT_FEE_BPS,
 };
 pub use p2p::{
     P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
