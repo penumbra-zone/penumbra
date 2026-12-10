@@ -2025,3 +2025,109 @@ pub fn verify_tx_independent_with_min_profile(
         balance_ok: true,
     })
 }
+
+#[cfg(test)]
+mod hvzk_tests {
+    use super::*;
+    use crate::keys::{asset_id_from_denom, PqNote, PqSpendKey};
+    use crate::tree::PqStateTree;
+    use ligerito_binary_fields::BinaryFieldElement;
+
+    #[test]
+    fn test_hvzk_simulator_zero_knowledge_and_unlinkability_classical_and_qrom128() {
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0x77u8; 32]);
+        let bob = PqSpendKey::from_seed([0x88u8; 32]);
+
+        let mut tree = PqStateTree::new();
+        let spend_note = PqNote::new(um, 50_000_000, alice.address(0), [0x11u8; 32]);
+        let pos = tree.try_insert(spend_note.commitment()).unwrap();
+
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![SpendPlan {
+                note: spend_note,
+                position: pos,
+            }],
+            outputs: vec![
+                PqNote::new(um, 30_000_000, bob.address(0), [0x22u8; 32]),
+                PqNote::new(um, 20_000_000, alice.address(1), [0x33u8; 32]),
+            ],
+            swaps: vec![],
+            external_flows: vec![],
+        };
+
+        for profile in [SecurityProfile::Classical100, SecurityProfile::Qrom128] {
+            let prover = PqTxProver::with_profile(profile);
+
+            // 1. Two independent real proofs of the exact same tx MUST produce distinct blinded
+            //    Ligerito HVZK transcripts (zero witness linkability!) and both verify cleanly.
+            let (tx_real_1, m1) = prover.prove_tx(&plan, &tree, &alice).unwrap();
+            let (tx_real_2, m2) = prover.prove_tx(&plan, &tree, &alice).unwrap();
+            assert_ne!(
+                tx_real_1.ligerito_hvzk_proof, tx_real_2.ligerito_hvzk_proof,
+                "HVZK blinding must randomize proof transcripts for identical witness"
+            );
+
+            let mut anchors = HashSet::new();
+            anchors.insert(tree.root());
+            let v1 = verify_tx_independent_with_min_profile(&tx_real_1, &anchors, profile, |_| false)
+                .expect("real proof 1 verifies");
+            let v2 = verify_tx_independent_with_min_profile(&tx_real_2, &anchors, profile, |_| false)
+                .expect("real proof 2 verifies");
+            assert!(v1.ligerito_ok && v2.ligerito_ok);
+
+            // 2. Honest-Verifier Zero-Knowledge (HVZK) Simulator check:
+            //    Run `simulate_zk_with_evaluations` with ZERO private witness (no spend key,
+            //    no note values, no Merkle siblings, no R1CS trace!) and verify that the
+            //    EXACT SAME verifier accepts the simulated proof identically to the real proof!
+            let effect_hash = tx_real_1.body.effect_hash();
+            let r1cs_digest = tx_real_1.r1cs_zerocheck.digest();
+            let pub_words = build_tx_public_words(&tx_real_1.body, &effect_hash, &r1cs_digest);
+            let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
+                .iter()
+                .enumerate()
+                .map(|(slot, &value)| EvalClaim {
+                    index: prover.layout16.public_index(slot),
+                    value,
+                })
+                .collect();
+            let mut sfs = FiatShamir::new_blake3();
+            sfs.absorb_bytes(b"penumbra2-tx-hvzk-v1", &effect_hash);
+            let mut rng = rand::thread_rng();
+            let sim_proof = simulate_zk_with_evaluations(
+                &prover.cfg16,
+                &prover.layout16,
+                &pub_words,
+                &claims,
+                sfs,
+                &mut rng,
+            )
+            .expect("HVZK simulator succeeds without secret witness");
+
+            let vcfg = profile.verifier_config_16();
+            let mut vfs = FiatShamir::new_blake3();
+            vfs.absorb_bytes(b"penumbra2-tx-hvzk-v1", &effect_hash);
+            let sim_ok = verify_zk_with_evaluations(&vcfg, &prover.layout16, &sim_proof, &claims, vfs)
+                .expect("verifier executes cleanly on simulated proof");
+            assert!(
+                sim_ok,
+                "HVZK simulator proof MUST verify identically under {profile:?}"
+            );
+
+            // 3. Soundness check: mutating a single public claim word MUST fail verification!
+            let mut bad_claims = claims.clone();
+            bad_claims[0].value = bad_claims[0].value.add(&BinaryElem32::one());
+            let mut bfs = FiatShamir::new_blake3();
+            bfs.absorb_bytes(b"penumbra2-tx-hvzk-v1", &effect_hash);
+            let bad_ok = verify_zk_with_evaluations(&vcfg, &prover.layout16, &sim_proof, &bad_claims, bfs)
+                .unwrap_or(false);
+            assert!(!bad_ok, "tampered public claim MUST be rejected under {profile:?}");
+
+            eprintln!(
+                "[HVZK {profile:?}] real1={:.1}ms ({}B) real2={:.1}ms sim=VERIFIED tamper=REJECTED",
+                m1.prove_ms, m1.proof_bytes, m2.prove_ms
+            );
+        }
+    }
+}

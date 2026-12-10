@@ -550,4 +550,80 @@ mod tests {
         // 8. Double-settlement replay MUST fail!
         assert!(pool.apply_tx(&tx_settle).is_err());
     }
+
+    #[test]
+    fn test_poker_pvm_hvzk_simulator_hides_hole_cards_zero_leakage() {
+        use ligerito::{
+            eval_proof::EvalClaim,
+            hardcoded_config_16, hardcoded_config_16_verifier,
+            zk::{simulate_zk_with_evaluations, verify_zk_with_evaluations, ZkLayout},
+            FiatShamir,
+        };
+        use ligerito_binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
+        use std::marker::PhantomData;
+
+        let hand_spec = PokerHandSpec {
+            buyin: 1000,
+            small_blind: 5,
+            big_blind: 10,
+            unit_scale: 100_000,
+            hole_cards: [[12, 25], [11, 24]], // A♠ A♥ vs K♠ K♥ (SECRET!)
+            board: [3, 18, 34, 41, 49],
+            actions: vec![
+                PokerActionStep { seat: 0, action_code: 5, amount: 0 },
+                PokerActionStep { seat: 1, action_code: 2, amount: 0 },
+            ],
+        };
+        let escrow_id = blake3_hash(b"hvzk-sim-poker", b"hand-hvzk");
+        let p1 = prove_poker_pvm_escrow(escrow_id, &hand_spec).expect("prove 1");
+        let p2 = prove_poker_pvm_escrow(escrow_id, &hand_spec).expect("prove 2");
+        assert_ne!(
+            p1.ligerito_proof_bytes, p2.ligerito_proof_bytes,
+            "fresh HVZK blinding must randomize proof bytes across runs"
+        );
+        assert!(verify_poker_pvm_escrow(&p1).is_ok());
+        assert!(verify_poker_pvm_escrow(&p2).is_ok());
+
+        // Simulate proof with ZERO hole cards and ZERO action trace!
+        let cfg = hardcoded_config_16(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
+        let vcfg = hardcoded_config_16_verifier();
+        let layout = ZkLayout::for_config(&vcfg, ZKVM_PUBLIC_ROWS).expect("zk layout");
+        let pub_words = build_public_words(
+            &escrow_id,
+            &p1.program_id,
+            &p1.initial_state_hash,
+            &p1.execution_trace_hash,
+            p1.party_a_payout,
+            p1.party_b_payout,
+            p1.steps_executed,
+        );
+        let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
+            .iter()
+            .enumerate()
+            .map(|(slot, &value)| EvalClaim {
+                index: layout.public_index(slot),
+                value,
+            })
+            .collect();
+        let mut sfs = FiatShamir::new_blake3();
+        sfs.absorb_bytes(b"penumbra2-zkvm-poker-hvzk-v1", &escrow_id);
+        let mut rng = rand::thread_rng();
+        let sim_proof = simulate_zk_with_evaluations(&cfg, &layout, &pub_words, &claims, sfs, &mut rng)
+            .expect("HVZK simulator succeeds without hole cards");
+
+        let mut vfs = FiatShamir::new_blake3();
+        vfs.absorb_bytes(b"penumbra2-zkvm-poker-hvzk-v1", &escrow_id);
+        let sim_ok = verify_zk_with_evaluations(&vcfg, &layout, &sim_proof, &claims, vfs)
+            .expect("verifier accepts simulated proof");
+        assert!(sim_ok, "simulated poker-pvm proof MUST pass verifier (zero hole-card leakage)");
+
+        // 1-bit flip in public payout claim MUST be rejected!
+        let mut bad_claims = claims.clone();
+        bad_claims[32].value = bad_claims[32].value.add(&BinaryElem32::one());
+        let mut bfs = FiatShamir::new_blake3();
+        bfs.absorb_bytes(b"penumbra2-zkvm-poker-hvzk-v1", &escrow_id);
+        let bad_ok = verify_zk_with_evaluations(&vcfg, &layout, &sim_proof, &bad_claims, bfs)
+            .unwrap_or(false);
+        assert!(!bad_ok, "tampered payout claim MUST fail verification");
+    }
 }
