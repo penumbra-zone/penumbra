@@ -87,8 +87,10 @@ pub enum ComputeCmd {
         #[clap(long)]
         channel: String,
     },
-    /// Leave the market and take the bond back (no credits may be outstanding).
+    /// Leave the market (no credits may be outstanding); the bond unlocks ~7 days later.
     Exit,
+    /// Claim the bond after the exit delay.
+    ClaimBond,
     /// Publish a local open-source model directory to the hub registry (burns 10 UM), and upload
     /// its files to a hub if `--hub` is given.
     PublishModel {
@@ -140,6 +142,10 @@ pub enum ComputeCmd {
         /// Channel lifetime in blocks.
         #[clap(long, default_value_t = 43_200)]
         channel_blocks: u64,
+        /// Local alias for a model id, NAME=MODEL_ID (repeatable). Requests name a model by id or
+        /// by alias only: hub names are not unique, so they are never used for routing.
+        #[clap(long)]
+        alias: Vec<String>,
     },
 }
 
@@ -555,8 +561,16 @@ pub async fn exec(cmd: &ComputeCmd, client: &reqwest::Client, rpc: &str, wallet_
                 }
             }
         }
-        ComputeCmd::Gateway { bind, channel_credits, channel_blocks } => {
+        ComputeCmd::Gateway { bind, channel_credits, channel_blocks, alias } => {
+            let mut aliases = std::collections::BTreeMap::new();
+            for a in alias {
+                let (n, id) = a.split_once('=').ok_or_else(|| anyhow!("--alias expects NAME=MODEL_ID"))?;
+                parse_id(id)?;
+                aliases.insert(n.to_string(), id.to_ascii_lowercase());
+            }
             gateway::serve(gateway::Gw {
+                aliases,
+                rep_path: wallet_path.with_file_name("pq-gateway-reputation.json"),
                 client: client.clone(),
                 rpc: rpc.to_string(),
                 wallet_path: wallet_path.to_path_buf(),
@@ -570,6 +584,14 @@ pub async fn exec(cmd: &ComputeCmd, client: &reqwest::Client, rpc: &str, wallet_
         ComputeCmd::Exit => {
             let pid = book.provider()?;
             let (nft_in_denom, seq) = cx.provider_nft(&pid)?;
+            let ticket = penumbra_pq_pool::compute::provider_exit_ticket_asset_id(&pid);
+            let h = cx
+                .run(&[(&nft_in_denom, 1)], vec![(format!("computeproviderexit_{}", hex::encode(pid)), 1, ticket)], vec![ExternalValueFlow::ComputeProviderExit { provider_id: pid, provider_nft_in: provider_nft_asset_id(&pid, seq), exit_ticket_id: ticket }])
+                .await?;
+            println!("provider exited at height {h}; bond claimable from height {}", h + penumbra_pq_pool::compute::PROVIDER_EXIT_DELAY_BLOCKS);
+        }
+        ComputeCmd::ClaimBond => {
+            let pid = book.provider()?;
             let m = cx.market().await?;
             let bond = m
                 .providers
@@ -577,10 +599,12 @@ pub async fn exec(cmd: &ComputeCmd, client: &reqwest::Client, rpc: &str, wallet_
                 .find(|p| p["provider_id"] == hex::encode(pid))
                 .and_then(|p| p["bond_um"].as_u64())
                 .ok_or_else(|| anyhow!("provider not found"))?;
+            let ticket = penumbra_pq_pool::compute::provider_exit_ticket_asset_id(&pid);
+            let ticket_denom = format!("computeproviderexit_{}", hex::encode(pid));
             let h = cx
-                .run(&[(&nft_in_denom, 1)], vec![(UM.to_string(), bond, um)], vec![ExternalValueFlow::ComputeProviderExit { provider_id: pid, provider_nft_in: provider_nft_asset_id(&pid, seq), um_asset_id: um, bond_um: bond }])
+                .run(&[(&ticket_denom, 1)], vec![(UM.to_string(), bond, um)], vec![ExternalValueFlow::ComputeProviderClaimBond { provider_id: pid, exit_ticket_id: ticket, um_asset_id: um, bond_um: bond }])
                 .await?;
-            println!("provider exited at height {h}, bond {bond} upenumbra returned");
+            println!("bond {bond} upenumbra claimed at height {h}");
         }
     }
     Ok(())

@@ -908,6 +908,13 @@ async fn handle_compute_market(
             "skus": p.skus.iter().map(hex::encode).collect::<Vec<_>>(),
             "exited": p.exited,
             "endpoint": p.endpoint,
+            "registered_height": p.registered_height,
+            "settled_units": p.settled_units,
+            "settled_um": p.settled_um.to_string(),
+            "channels_settled": p.channels_settled,
+            "channels_expired": p.channels_expired,
+            "exit_height": p.exit_height,
+            "bond_claimed": p.bond_claimed,
         }))
         .collect();
     let channels: Vec<_> = m
@@ -946,6 +953,13 @@ async fn handle_compute_models(
                     "price_um": s.price_um,
                     "available_credits": s.mint_cap().saturating_sub(s.outstanding),
                     "endpoint": m.providers.get(&s.provider_id).and_then(|p| p.endpoint.clone()),
+                    "provider": m.providers.get(&s.provider_id).map(|p| serde_json::json!({
+                        "bond_um": p.bond_um,
+                        "registered_height": p.registered_height,
+                        "settled_units": p.settled_units,
+                        "channels_settled": p.channels_settled,
+                        "channels_expired": p.channels_expired,
+                    })),
                 }))
                 .collect();
             serde_json::json!({

@@ -29,6 +29,8 @@ use crate::{AssetId, Hash32};
 pub const BACKLOG_EPOCHS: u64 = 4;
 /// Minimum provider bond (1,000 UM in base units).
 pub const MIN_PROVIDER_BOND_UM: u64 = 1_000 * 1_000_000;
+/// Blocks a provider's bond stays locked after exit (~7 days at 2 s slots).
+pub const PROVIDER_EXIT_DELAY_BLOCKS: u64 = 302_400;
 /// UM burned to publish a model (10 UM).
 pub const MODEL_PUBLISH_FEE_UM: u64 = 10 * 1_000_000;
 /// Longest hash chain (credits) a channel may lock; bounds settlement verification work.
@@ -43,6 +45,11 @@ pub fn provider_id_from_nonce(nonce: &[u8; 32]) -> Hash32 {
 /// Asset id of a provider's authority NFT at sequence `seq`.
 pub fn provider_nft_asset_id(provider_id: &Hash32, seq: u64) -> AssetId {
     asset_id_from_denom(&format!("computeprovider_{}_{seq}", hex::encode(provider_id)))
+}
+
+/// Asset id of the ticket that claims an exited provider's bond.
+pub fn provider_exit_ticket_asset_id(provider_id: &Hash32) -> AssetId {
+    asset_id_from_denom(&format!("computeproviderexit_{}", hex::encode(provider_id)))
 }
 
 pub fn sku_id(provider_id: &Hash32, nonce: &[u8; 32]) -> Hash32 {
@@ -99,6 +106,16 @@ pub struct ComputeProvider {
     pub exited: bool,
     /// Where the provider serves requests (OpenAI-compatible, with PayWord headers).
     pub endpoint: Option<String>,
+    // ---- objective track record, for clients to weigh as they see fit ----
+    pub registered_height: u64,
+    /// Units and UM paid to this provider through settled channels.
+    pub settled_units: u64,
+    pub settled_um: u128,
+    pub channels_settled: u64,
+    /// Channels that expired without the provider settling them (buyer took everything back).
+    pub channels_expired: u64,
+    pub exit_height: Option<u64>,
+    pub bond_claimed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,16 +360,29 @@ impl ComputeMarket {
                     return Err(bad("credits_back must equal the unsettled credits"));
                 }
             }
-            F::ComputeProviderExit { provider_id, provider_nft_in, um_asset_id, bond_um } => {
+            F::ComputeProviderExit { provider_id, provider_nft_in, exit_ticket_id } => {
                 let p = self.providers.get(provider_id).ok_or(bad("unknown provider"))?;
                 if p.exited || *provider_nft_in != provider_nft_asset_id(provider_id, p.nft_seq) {
                     return Err(bad("provider NFT is not the current one"));
                 }
-                if um_asset_id != um || *bond_um != p.bond_um {
-                    return Err(bad("bond refund mismatch"));
+                if *exit_ticket_id != provider_exit_ticket_asset_id(provider_id) {
+                    return Err(bad("exit ticket id mismatch"));
                 }
                 if p.skus.iter().any(|s| self.skus.get(s).map_or(false, |s| s.outstanding > 0)) {
                     return Err(bad("credits still outstanding"));
+                }
+            }
+            F::ComputeProviderClaimBond { provider_id, exit_ticket_id, um_asset_id, bond_um } => {
+                let p = self.providers.get(provider_id).ok_or(bad("unknown provider"))?;
+                let exit = p.exit_height.ok_or(bad("provider has not exited"))?;
+                if p.bond_claimed {
+                    return Err(bad("bond already claimed"));
+                }
+                if self.height < exit.saturating_add(PROVIDER_EXIT_DELAY_BLOCKS) {
+                    return Err(bad("bond still locked: exit delay not over"));
+                }
+                if *exit_ticket_id != provider_exit_ticket_asset_id(provider_id) || um_asset_id != um || *bond_um != p.bond_um {
+                    return Err(bad("bond claim mismatch"));
                 }
             }
             F::ComputeModelPublish { model_id, name, license, format, total_bytes, parent_model_id, um_asset_id, fee_um } => {
@@ -391,7 +421,21 @@ impl ComputeMarket {
             F::ComputeProviderRegister { provider_id, bond_um, .. } => {
                 self.providers.insert(
                     *provider_id,
-                    ComputeProvider { provider_id: *provider_id, nft_seq: 0, bond_um: *bond_um, skus: Vec::new(), exited: false, endpoint: None },
+                    ComputeProvider {
+                        provider_id: *provider_id,
+                        nft_seq: 0,
+                        bond_um: *bond_um,
+                        skus: Vec::new(),
+                        exited: false,
+                        endpoint: None,
+                        registered_height: self.height,
+                        settled_units: 0,
+                        settled_um: 0,
+                        channels_settled: 0,
+                        channels_expired: 0,
+                        exit_height: None,
+                        bond_claimed: false,
+                    },
                 );
             }
             F::ComputeSkuRegister { provider_id, sku_id, model_id, ai_tokens_per_credit, price_um, capacity_per_epoch, .. } => {
@@ -441,6 +485,9 @@ impl ComputeMarket {
             F::ComputeChannelSettle { channel_id, provider_id, units, um_out, .. } => {
                 if let Some(p) = self.providers.get_mut(provider_id) {
                     p.nft_seq += 1;
+                    p.settled_units += units;
+                    p.settled_um += *um_out as u128;
+                    p.channels_settled += 1;
                 }
                 if let Some(c) = self.channels.get_mut(channel_id) {
                     c.settled_units = Some(*units);
@@ -451,12 +498,26 @@ impl ComputeMarket {
                 }
             }
             F::ComputeChannelClose { channel_id, .. } => {
-                self.channels.remove(channel_id);
+                if let Some(c) = self.channels.remove(channel_id) {
+                    if c.settled_units.is_none() {
+                        let provider = self.skus.get(&c.sku_id).map(|s| s.provider_id);
+                        if let Some(p) = provider.and_then(|id| self.providers.get_mut(&id)) {
+                            p.channels_expired += 1;
+                        }
+                    }
+                }
                 self.closed_channels.insert(*channel_id);
             }
             F::ComputeProviderExit { provider_id, .. } => {
+                let h = self.height;
                 if let Some(p) = self.providers.get_mut(provider_id) {
                     p.exited = true;
+                    p.exit_height = Some(h);
+                }
+            }
+            F::ComputeProviderClaimBond { provider_id, .. } => {
+                if let Some(p) = self.providers.get_mut(provider_id) {
+                    p.bond_claimed = true;
                 }
             }
             F::ComputeProviderEndpoint { provider_id, endpoint, .. } => {
@@ -514,8 +575,11 @@ pub fn compute_flow_items(flow: &crate::ExternalValueFlow) -> Option<Vec<(AssetI
             }
             v
         }
-        F::ComputeProviderExit { provider_nft_in, um_asset_id, bond_um, .. } => {
-            vec![(*provider_nft_in, 1, false), (*um_asset_id, *bond_um, true)]
+        F::ComputeProviderExit { provider_nft_in, exit_ticket_id, .. } => {
+            vec![(*provider_nft_in, 1, false), (*exit_ticket_id, 1, true)]
+        }
+        F::ComputeProviderClaimBond { exit_ticket_id, um_asset_id, bond_um, .. } => {
+            vec![(*exit_ticket_id, 1, false), (*um_asset_id, *bond_um, true)]
         }
         F::ComputeModelPublish { um_asset_id, fee_um, .. } => vec![(*um_asset_id, *fee_um, false)],
         F::ComputeProviderEndpoint { provider_nft_in, provider_nft_out, .. } => {
@@ -733,10 +797,15 @@ mod tests {
         let out = net.tx(&buyer, vec![chan_note], vec![back], vec![close(380)]).unwrap();
         let back = out[0].clone();
 
+        // track record: one channel settled for 120 units
+        let p = &net.pool.compute.providers[&pid];
+        assert_eq!((p.channels_settled, p.settled_units, p.settled_um, p.channels_expired), (1, 120, 120 * price as u128, 0));
+
         // provider cannot exit while credits are outstanding
-        let exit = F::ComputeProviderExit { provider_id: pid, provider_nft_in: nft2, um_asset_id: um, bond_um: bond };
-        let bond_note = net.note(um, bond, &provider);
-        assert!(net.tx(&provider, vec![provider_nft.clone()], vec![bond_note.clone()], vec![exit.clone()]).is_err());
+        let ticket = provider_exit_ticket_asset_id(&pid);
+        let exit = F::ComputeProviderExit { provider_id: pid, provider_nft_in: nft2, exit_ticket_id: ticket };
+        let ticket_note = net.note(ticket, 1, &provider);
+        assert!(net.tx(&provider, vec![provider_nft.clone()], vec![ticket_note.clone()], vec![exit.clone()]).is_err());
 
         // buyer refunds all 480 credits at the mint price
         let refund = |credits: u64| F::ComputeCreditRefund { sku_id: sid, credit_asset_id: credit, um_asset_id: um, credits, um_out: credits * price };
@@ -745,9 +814,18 @@ mod tests {
         assert_eq!(net.pool.compute.skus[&sid].outstanding, 0);
         assert_eq!(net.pool.compute.skus[&sid].backing_um, 0);
 
-        // now the provider exits with its bond
-        net.tx(&provider, vec![provider_nft], vec![bond_note], vec![exit]).unwrap();
+        // now the provider exits; the bond stays locked for the exit delay
+        let out = net.tx(&provider, vec![provider_nft], vec![ticket_note], vec![exit]).unwrap();
+        let ticket_note = out[0].clone();
         assert!(net.pool.compute.providers[&pid].exited);
+        let claim = F::ComputeProviderClaimBond { provider_id: pid, exit_ticket_id: ticket, um_asset_id: um, bond_um: bond };
+        let bond_note = net.note(um, bond, &provider);
+        net.pool.compute.height += PROVIDER_EXIT_DELAY_BLOCKS - 1;
+        let e = net.tx(&provider, vec![ticket_note.clone()], vec![bond_note.clone()], vec![claim.clone()]).unwrap_err();
+        assert!(e.contains("exit delay"), "{e}");
+        net.pool.compute.height += 1;
+        net.tx(&provider, vec![ticket_note], vec![bond_note], vec![claim]).unwrap();
+        assert!(net.pool.compute.providers[&pid].bond_claimed);
     }
 
     #[test]

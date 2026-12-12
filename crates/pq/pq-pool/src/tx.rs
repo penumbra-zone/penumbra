@@ -442,8 +442,9 @@ pub enum ExternalValueFlow {
     },
     /// Channel NFT holder takes back the unsettled credits (after settlement or expiry).
     ComputeChannelClose { channel_id: Hash32, channel_nft_id: AssetId, credit_asset_id: AssetId, credits_back: u64 },
-    /// Provider with no outstanding credits burns its NFT and takes its bond back.
-    ComputeProviderExit { provider_id: Hash32, provider_nft_in: AssetId, um_asset_id: AssetId, bond_um: u64 },
+    /// Provider with no outstanding credits burns its NFT for an exit ticket; the bond unlocks
+    /// `PROVIDER_EXIT_DELAY_BLOCKS` later.
+    ComputeProviderExit { provider_id: Hash32, provider_nft_in: AssetId, exit_ticket_id: AssetId },
     /// Publish an open-source model to the hub registry: `model_id` = BLAKE3 of its file manifest
     /// (`hub.rs`). Burns `fee_um` against spam. Entries are immutable; a new version is a new model.
     ComputeModelPublish {
@@ -459,6 +460,8 @@ pub enum ExternalValueFlow {
     },
     /// Provider announces (or changes) the HTTPS endpoint its SKUs are served at: NFT seq n -> n+1.
     ComputeProviderEndpoint { provider_id: Hash32, provider_nft_in: AssetId, provider_nft_out: AssetId, endpoint: String },
+    /// Exit ticket holder takes the bond back once the exit delay has passed.
+    ComputeProviderClaimBond { provider_id: Hash32, exit_ticket_id: AssetId, um_asset_id: AssetId, bond_um: u64 },
 }
 
 /// Private witness for a non-spending zero-knowledge `GovernanceDelegatorVote` action.
@@ -1122,7 +1125,8 @@ fn compute_and_check_balance(
             | ExternalValueFlow::ComputeChannelClose { .. }
             | ExternalValueFlow::ComputeProviderExit { .. }
             | ExternalValueFlow::ComputeModelPublish { .. }
-            | ExternalValueFlow::ComputeProviderEndpoint { .. }) => {
+            | ExternalValueFlow::ComputeProviderEndpoint { .. }
+            | ExternalValueFlow::ComputeProviderClaimBond { .. }) => {
                 if !crate::compute::compute_flow_static_ok(f) {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -1938,7 +1942,8 @@ pub fn verify_tx_independent_with_min_profile(
             | ExternalValueFlow::ComputeChannelClose { .. }
             | ExternalValueFlow::ComputeProviderExit { .. }
             | ExternalValueFlow::ComputeModelPublish { .. }
-            | ExternalValueFlow::ComputeProviderEndpoint { .. }) => {
+            | ExternalValueFlow::ComputeProviderEndpoint { .. }
+            | ExternalValueFlow::ComputeProviderClaimBond { .. }) => {
                 if !crate::compute::compute_flow_static_ok(f) {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
