@@ -21,6 +21,14 @@ use crate::tx::{
 /// Maximum historical anchor roots retained in memory to prevent unbounded anchor growth.
 pub const MAX_VALID_ANCHORS: usize = 256;
 
+/// `EscrowZkSettle` lets a single party settle an escrow by presenting a "zkVM verdict".
+/// The current verdict proof (`consensus-simplex::zkvm_escrow`) is a Ligerito opening of
+/// prover-chosen public words: nothing ties the payout to an execution of the program, so
+/// either party can forge any payout split (see the `attack_loser_forges_settlement_and_takes_pot`
+/// test). Disabled until settlement is backed by a real execution proof with public inputs
+/// recomputed from chain state.
+pub const ESCROW_ZK_SETTLE_ENABLED: bool = false;
+
 /// Finalized withdrawal instruction queued for the validator set's `pd custody-signer` FROST session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingFrostWithdrawal {
@@ -309,6 +317,11 @@ pub struct TxApplyPolicy {
     pub min_unbonding_epochs: u64,
     /// Require `DexSwapClaim` to match a recorded `BatchSwapOutputData` height/pair on-chain.
     pub require_recorded_swap_output: bool,
+    /// Whether public transactions may carry `PoolMigrateIn`. `false` on every real network:
+    /// migration value enters only through the consensus mint queued by a penumbra-1
+    /// `Ics20Withdrawal` on `PQ_MIGRATION_CHANNEL`, whose spends penumbra-1 has verified. A public
+    /// `PoolMigrateIn` proves nothing about penumbra-1 funds. Only test fixtures enable it.
+    pub allow_public_migration: bool,
 }
 
 impl TxApplyPolicy {
@@ -318,6 +331,7 @@ impl TxApplyPolicy {
             allow_privileged_mints: false,
             min_unbonding_epochs: 2,
             require_recorded_swap_output: true,
+            allow_public_migration: false,
         }
     }
 
@@ -327,12 +341,49 @@ impl TxApplyPolicy {
             allow_privileged_mints: true,
             min_unbonding_epochs: 0,
             require_recorded_swap_output: false,
+            allow_public_migration: false,
+        }
+    }
+
+    /// Devnet policy that also accepts public `PoolMigrateIn`, for funding wallets in tests only.
+    pub const fn test_fixtures() -> Self {
+        Self {
+            allow_privileged_mints: true,
+            min_unbonding_epochs: 0,
+            require_recorded_swap_output: false,
+            allow_public_migration: true,
         }
     }
 }
 
 /// Returns `true` iff `tx` contains any privileged mint flow that must ONLY be created by
 /// consensus-verified hooks on mainnet (never by arbitrary untrusted `/submit_tx` callers).
+/// The note `pd`'s block driver mints for a queued penumbra-1 → penumbra-2 transfer (IBC mint or
+/// migration). Its `rseed` is public so the recipient can rebuild the note. Single source of truth
+/// for the driver, `pq-wasm` and tests.
+pub fn ibc_mint_note(
+    channel: &str,
+    seq: u64,
+    is_refund: bool,
+    denom: &str,
+    amount: u64,
+    receiver: crate::keys::PqAddress,
+) -> crate::keys::PqNote {
+    let rseed = crate::keys::blake3_hash(
+        b"penumbra2-ibc-mint-rseed",
+        format!("{channel}:{seq}:{is_refund}:{amount}").as_bytes(),
+    );
+    crate::keys::PqNote::new(crate::keys::asset_id_from_denom(denom), amount, receiver, rseed)
+}
+
+/// The note minted for penumbra-1 migration `seq` (raw v1 base denom is the v2 asset name).
+pub fn migration_note(seq: u64, denom: &str, amount: u64, receiver: crate::keys::PqAddress) -> crate::keys::PqNote {
+    ibc_mint_note(PQ_MIGRATION_CHANNEL, seq, false, denom, amount, receiver)
+}
+
+/// Must equal `penumbra_sdk_shielded_pool::component::transfer::PQ_MIGRATION_CHANNEL`.
+pub const PQ_MIGRATION_CHANNEL: &str = "channel-18446744073709551615";
+
 pub fn tx_contains_privileged_mint(tx: &PqTransaction) -> bool {
     tx.body.external_flows.iter().any(|f| {
         matches!(
@@ -833,6 +884,28 @@ impl PqShieldedPool {
         if !policy.allow_privileged_mints && tx_contains_privileged_mint(tx) {
             return Err(PqPoolError::UnauthorizedPrivilegedMint);
         }
+        // The migration channel is written only by consensus (v1 burn -> queued mint). A public
+        // flow naming it could squat a (channel, seq) slot and make the real mint fail after the
+        // user already burned on penumbra-1.
+        if tx.body.external_flows.iter().any(|f| match f {
+            ExternalValueFlow::IbcV1Mint { channel_id, .. }
+            | ExternalValueFlow::IbcV1TimeoutRefund { channel_id, .. }
+            | ExternalValueFlow::IbcV1Withdrawal { channel_id, .. } => channel_id == PQ_MIGRATION_CHANNEL,
+            _ => false,
+        }) {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "the penumbra-2 migration channel is reserved for consensus mints".into(),
+            ));
+        }
+        if !policy.allow_public_migration
+            && tx.body.external_flows.iter().any(|f| matches!(f, ExternalValueFlow::PoolMigrateIn { .. }))
+        {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "PoolMigrateIn is consensus-only: migrate by burning on penumbra-1 with an Ics20Withdrawal \
+                 on the penumbra-2 migration channel"
+                    .into(),
+            ));
+        }
         // Enforce Tachyon active-epoch binding so spends from pruned epochs can NEVER replay!
         if tx.body.epoch != self.nullifiers.current_epoch {
             return Err(PqPoolError::InvalidEpoch {
@@ -1105,6 +1178,13 @@ impl PqShieldedPool {
                     party_a_payout,
                     party_b_payout,
                 } => {
+                    if !ESCROW_ZK_SETTLE_ENABLED {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "EscrowZkSettle is disabled: its proof does not bind the payout to a \
+                             program execution (see ESCROW_ZK_SETTLE_ENABLED)"
+                                .into(),
+                        ));
+                    }
                     if self.settled_escrows.contains(escrow_id)
                         || !seen_settled_escrows.insert(*escrow_id)
                     {
@@ -1620,6 +1700,12 @@ impl PqShieldedPool {
 
     /// Direct consensus-authorized mint of an inbound IBC v1 note drained from Cnidarium
     /// (`pq_pool/ibc_v1_mints/recv/...` or `refund/...`), returning the inserted leaf position.
+    /// Consensus mint for a `penumbra-1 → penumbra-2` migration queued by the v1 shielded pool
+    /// (`Ics20Withdrawal` on the migration channel); `seq` is the v1 migration sequence number.
+    pub fn consensus_mint_migration(&mut self, seq: u64, note_commitment: Hash32) -> Result<u64, PqPoolError> {
+        self.consensus_mint_ibc_note(PQ_MIGRATION_CHANNEL, seq, note_commitment, false)
+    }
+
     pub fn consensus_mint_ibc_note(
         &mut self,
         channel_id: &str,

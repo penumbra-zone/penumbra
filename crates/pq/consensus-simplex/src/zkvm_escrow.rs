@@ -543,7 +543,7 @@ mod tests {
             }],
         };
         let (tx_mint, _) = prover.prove_tx(&mint_plan, &pool.state_tree, &alice).unwrap();
-        pool.apply_tx(&tx_mint).unwrap();
+        pool.apply_tx_with_policy(&tx_mint, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).unwrap();
 
         // 2. REAL Texas Hold'em hand: Alice (seat 0) has Pocket Aces [12, 25],
         //    Bob (seat 1) has Pocket 2s [0, 13], dry board [3, 18, 34, 41, 49] (5c 7d Th 4s Qs).
@@ -587,7 +587,7 @@ mod tests {
             }],
         };
         let (tx_open, _) = prover.prove_tx(&open_plan, &pool.state_tree, &alice).unwrap();
-        pool.apply_tx(&tx_open).unwrap();
+        pool.apply_tx_with_policy(&tx_open, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(pool.active_escrows.contains_key(&escrow_id));
 
         // 4. Bob rage-quits! Alice executes REAL poker-pvm + generates REAL Ligerito HVZK proof!
@@ -621,18 +621,16 @@ mod tests {
             }],
         };
         let (tx_settle, _) = prover.prove_tx(&settle_plan, &pool.state_tree, &alice).unwrap();
-        assert!(pool.apply_tx(&tx_settle).is_err());
+        assert!(pool.apply_tx_with_policy(&tx_settle, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).is_err());
 
         // 7. Verify REAL Ligerito HVZK proof -> register verdict -> settle REAL shielded 200 UM note!
         let verdict = verify_poker_pvm_escrow(&zk_proof).expect("verify ligerito proof");
         pool.register_verified_zkvm_verdict(verdict);
-        let metrics = pool.apply_tx(&tx_settle).expect("settle real shielded escrow");
-        assert!(metrics.ligerito_ok && metrics.balance_ok);
-        assert!(!pool.active_escrows.contains_key(&escrow_id));
-        assert!(pool.settled_escrows.contains(&escrow_id));
-
-        // 8. Double-settlement replay MUST fail!
-        assert!(pool.apply_tx(&tx_settle).is_err());
+        // EscrowZkSettle is disabled (its proof is forgeable): even an honest verdict must not
+        // move funds until settlement is backed by a real execution proof.
+        assert!(!penumbra_pq_pool::pool::ESCROW_ZK_SETTLE_ENABLED);
+        assert!(pool.apply_tx_with_policy(&tx_settle, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).is_err());
+        assert!(pool.active_escrows.contains_key(&escrow_id));
     }
 
     #[test]
@@ -779,4 +777,141 @@ mod tests {
             Err(ZkVmEscrowError::InvalidActionSignature(1, 1))
         ));
     }
+
+    /// ATTACK: the loser forges a settlement proof without running poker at all.
+    /// The Ligerito HVZK proof only opens public words the prover chose; no constraint ties
+    /// them to a poker execution, so any payout split summing to the escrow amount verifies.
+    fn forge_escrow_proof(
+        escrow_id: Hash32,
+        initial_state_hash: Hash32,
+        party_a_payout: u64,
+        party_b_payout: u64,
+    ) -> ZkVmPokerProof {
+        use ligerito::{eval_proof::EvalClaim, hardcoded_config_16, hardcoded_config_16_verifier, ZkLayout};
+        let program_id = poker_pvm_program_id();
+        let execution_trace_hash = blake3_hash(b"made-up", b"no poker was played");
+        let cfg = hardcoded_config_16(
+            std::marker::PhantomData::<BinaryElem32>,
+            std::marker::PhantomData::<BinaryElem128>,
+        );
+        let vcfg = hardcoded_config_16_verifier();
+        let layout = ZkLayout::for_config(&vcfg, ZKVM_PUBLIC_ROWS).unwrap();
+        let pub_words = build_public_words(
+            &escrow_id, &program_id, &initial_state_hash, &execution_trace_hash,
+            party_a_payout, party_b_payout, 2,
+        );
+        let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
+            .iter()
+            .enumerate()
+            .map(|(slot, &value)| EvalClaim { index: layout.public_index(slot), value })
+            .collect();
+        let junk_witness = vec![BinaryElem32::from(0u32); 16];
+        let mut fs = FiatShamir::new_blake3();
+        fs.absorb_bytes(b"penumbra2-zkvm-poker-escrow", &escrow_id);
+        fs.absorb_bytes(b"penumbra2-zkvm-poker-prog", &program_id);
+        fs.absorb_bytes(b"penumbra2-zkvm-poker-init", &initial_state_hash);
+        fs.absorb_bytes(b"penumbra2-zkvm-poker-trace", &execution_trace_hash);
+        let proof = prove_zk_with_evaluations(
+            &cfg, &layout, &pub_words, &junk_witness, &claims, fs, &mut rand::thread_rng(),
+        )
+        .unwrap();
+        let ligerito_proof_bytes = proof_to_bytes(&proof).unwrap();
+        let verdict_proof_hash = compute_verdict_proof_hash(
+            &escrow_id, &program_id, &execution_trace_hash,
+            party_a_payout, party_b_payout, &ligerito_proof_bytes,
+        );
+        ZkVmPokerProof {
+            escrow_id, program_id, initial_state_hash, execution_trace_hash, verdict_proof_hash,
+            winner_seat: 1, party_a_payout, party_b_payout, steps_executed: 2, prove_ms: 0.0,
+            ligerito_proof_bytes,
+        }
+    }
+
+    #[test]
+    fn attack_loser_forges_settlement_and_takes_pot() {
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0xA1u8; 32]);
+        let bob = PqSpendKey::from_seed([0xB2u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        pool.set_turnstile_cap(um, 1_000_000_000);
+        let prover = PqTxProver::new();
+
+        let pot_um = 200_000_000u64;
+        let funding_note = PqNote::new(um, pot_um, alice.address(0), [0x11u8; 32]);
+        let mint_plan = PqTransactionPlan {
+            epoch: 0, spends: vec![], outputs: vec![funding_note.clone()], swaps: vec![],
+            external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                asset_id: um, amount: pot_um, penumbra1_nullifier: [0x55u8; 32],
+            }],
+        };
+        let (tx_mint, _) = prover.prove_tx(&mint_plan, &pool.state_tree, &alice).unwrap();
+        pool.apply_tx_with_policy(&tx_mint, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).unwrap();
+
+        // Alice: pocket aces. Bob: pocket 2s. Both all-in -> honestly Alice wins everything.
+        let hand_spec = PokerHandSpec {
+            buyin: 1000, small_blind: 5, big_blind: 10, unit_scale: 100_000,
+            hole_cards: [[12, 25], [0, 13]],
+            board: [3, 18, 34, 41, 49],
+            actions: vec![
+                PokerActionStep { seat: 0, action_code: 5, amount: 0, sig_hex: None },
+                PokerActionStep { seat: 1, action_code: 2, amount: 0, sig_hex: None },
+            ],
+            seat_pubkeys_hex: None,
+        };
+        let escrow_id = blake3_hash(b"attack-poker-escrow", b"hand-001");
+        let escrow_nft_id = escrow_nft_asset_id(&escrow_id);
+        let init_hash = commit_poker_initial_state(&hand_spec);
+        let open_plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![SpendPlan { note: funding_note, position: 0 }],
+            outputs: vec![PqNote::new(escrow_nft_id, 1, alice.address(1), [0x22u8; 32])],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::EscrowOpen {
+                escrow_id, asset_id: um, amount: pot_um,
+                party_a_pk: blake3_hash(b"party-pk", &alice.spend_tag()),
+                party_b_pk: blake3_hash(b"party-pk", &bob.spend_tag()),
+                program_id: poker_pvm_program_id(),
+                initial_state_hash: init_hash,
+                deadline_height: 100,
+                escrow_nft_id,
+            }],
+        };
+        let (tx_open, _) = prover.prove_tx(&open_plan, &pool.state_tree, &alice).unwrap();
+        pool.apply_tx_with_policy(&tx_open, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).unwrap();
+
+        // Sanity: the honest proof says Alice wins.
+        let honest = prove_poker_pvm_escrow(escrow_id, &hand_spec).unwrap();
+        assert_eq!((honest.party_a_payout, honest.party_b_payout), (pot_um, 0));
+
+        // Bob forges the opposite outcome using only public data.
+        let forged = forge_escrow_proof(escrow_id, init_hash, 0, pot_um);
+        let verdict = verify_poker_pvm_escrow(&forged);
+        eprintln!("forged proof verifies: {}", verdict.is_ok());
+        // The verdict proof itself is still forgeable (it proves no execution); the pool gate
+        // is what stops it. A real fix makes this verify call fail too.
+        let verdict = verdict.expect("forged verdict verifies today");
+        pool.register_verified_zkvm_verdict(verdict);
+
+        let settle_plan = PqTransactionPlan {
+            epoch: 0, spends: vec![],
+            outputs: vec![PqNote::new(um, pot_um, bob.address(7), [0x44u8; 32])],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::EscrowZkSettle {
+                escrow_id, asset_id: um,
+                program_id: forged.program_id,
+                initial_state_hash: forged.initial_state_hash,
+                execution_trace_hash: forged.execution_trace_hash,
+                verdict_proof_hash: forged.verdict_proof_hash,
+                party_a_payout: 0,
+                party_b_payout: pot_um,
+            }],
+        };
+        let (tx_settle, _) = prover.prove_tx(&settle_plan, &pool.state_tree, &bob).unwrap();
+        let res = pool.apply_tx_with_policy(&tx_settle, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures());
+        eprintln!("pool accepts Bob's forged settlement of the full pot: {}", res.is_ok());
+        assert!(res.is_err(), "forged settlement moved the escrowed funds");
+        assert!(!pool.settled_escrows.contains(&escrow_id));
+        assert!(pool.active_escrows.contains_key(&escrow_id));
+    }
+
 }

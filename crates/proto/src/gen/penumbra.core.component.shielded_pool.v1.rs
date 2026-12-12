@@ -7,6 +7,15 @@ pub struct ShieldedPoolParameters {
     pub fixed_fmd_params: ::core::option::Option<FmdParameters>,
     #[prost(message, optional, tag = "2")]
     pub fmd_meta_params: ::core::option::Option<FmdMetaParameters>,
+    /// Last block height at which penumbra-1 -> penumbra-2 migration withdrawals are accepted
+    /// (0 = no deadline). Set by governance parameter change.
+    #[prost(uint64, tag = "3")]
+    pub pq_migration_deadline_height: u64,
+    /// When true, penumbra-2 nodes refuse public transactions that mint bridged value
+    /// (FrostBridgeMint, IbcV1Mint, IbcV1TimeoutRefund, IbcV2EvmMint) on every network. Deposits
+    /// verified by consensus still mint. Set by governance parameter change.
+    #[prost(bool, tag = "4")]
+    pub pq_public_bridge_mints_frozen: bool,
 }
 impl ::prost::Name for ShieldedPoolParameters {
     const NAME: &'static str = "ShieldedPoolParameters";

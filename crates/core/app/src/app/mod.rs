@@ -849,6 +849,21 @@ impl App {
         Ok(drained)
     }
 
+    /// Put a drained PQ mint back on the queue (it could not be minted this block). Used for
+    /// penumbra-1 migrations, whose v1 value is already burned: they must never be dropped.
+    pub fn requeue_pq_ibc_v1_mint(&mut self, entry: &serde_json::Value) -> Result<()> {
+        let ch = entry.get("channel_id").and_then(|v| v.as_str()).unwrap_or_default();
+        let seq = entry.get("packet_seq").and_then(|v| v.as_u64()).unwrap_or_default();
+        let dir = if entry.get("is_refund").and_then(|v| v.as_bool()).unwrap_or(false) { "refund" } else { "recv" };
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .ok_or_else(|| anyhow::anyhow!("state Arc referenced elsewhere"))?;
+        state_tx.put_raw(format!("pq_pool/ibc_v1_mints/{dir}/{ch}/{seq}"), entry.to_string().into_bytes());
+        state_tx.apply();
+        Ok(())
+    }
+
     /// Atomically commit the `PqShieldedPool` cryptographic state root into Cnidarium's JMT
     /// (`pq_pool/state_root`, `pq_pool/note_count`, `pq_pool/epoch`) inside the block's `StateDelta`
     /// so every block's `Header.app_hash` authenticates the PQ shielded pool!

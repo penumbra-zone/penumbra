@@ -145,10 +145,13 @@ mod tests {
             spends: vec![],
             outputs: vec![note_um.clone()],
             swaps: vec![],
-            external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+            // funded through a devnet bridge mint: public PoolMigrateIn is refused by every node
+            // (migration enters via a penumbra-1 burn and a consensus mint)
+            external_flows: vec![ExternalValueFlow::FrostBridgeMint {
+                chain_tag: "zcash-orchard".into(),
                 asset_id: um,
                 amount: 1000,
-                penumbra1_nullifier: [0xABu8; 32],
+                source_txid: [0xABu8; 32],
             }],
         };
         let (tx1, _) = prover.prove_tx(&plan1, &app.pool.state_tree, &alice).unwrap();
@@ -378,10 +381,10 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&tx_in).unwrap();
+        pool.apply_tx_with_policy(&tx_in, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).unwrap();
 
         // Replay of the exact same (evm_chain_id=1, packet_seq=0) MUST fail!
-        assert!(pool.apply_tx(&tx_in).is_err());
+        assert!(pool.apply_tx_with_policy(&tx_in, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).is_err());
 
         // 2. Outbound IBC v2 burn to Base L2 (evm_chain_id=8453) with 272 B WOTS+C spend auth
         let bob_evm = [0xB0u8; 20];
@@ -413,7 +416,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&tx_out).unwrap();
+        pool.apply_tx_with_policy(&tx_out, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.pending_ibcv2_packets.len(), 1);
         let pkt = &pool.pending_ibcv2_packets[0];
         assert_eq!(pkt.evm_chain_id, 8453);

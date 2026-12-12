@@ -12,6 +12,11 @@ use crate::fmd;
 )]
 pub struct ShieldedPoolParameters {
     pub fmd_meta_params: fmd::MetaParameters,
+    /// Last block height at which penumbra-1 -> penumbra-2 migration withdrawals are accepted;
+    /// 0 means no deadline. Changed by governance parameter-change proposals.
+    pub pq_migration_deadline_height: u64,
+    /// Freeze public bridge/IBC mint flows on penumbra-2 (governance switch).
+    pub pq_public_bridge_mints_frozen: bool,
 }
 
 impl DomainType for ShieldedPoolParameters {
@@ -27,6 +32,8 @@ impl TryFrom<pb::ShieldedPoolParameters> for ShieldedPoolParameters {
                 .fmd_meta_params
                 .ok_or_else(|| anyhow::anyhow!("missing fmd_meta_params"))?
                 .try_into()?,
+            pq_migration_deadline_height: msg.pq_migration_deadline_height,
+            pq_public_bridge_mints_frozen: msg.pq_public_bridge_mints_frozen,
         })
     }
 }
@@ -37,6 +44,8 @@ impl From<ShieldedPoolParameters> for pb::ShieldedPoolParameters {
         pb::ShieldedPoolParameters {
             fmd_meta_params: Some(params.fmd_meta_params.into()),
             fixed_fmd_params: None,
+            pq_migration_deadline_height: params.pq_migration_deadline_height,
+            pq_public_bridge_mints_frozen: params.pq_public_bridge_mints_frozen,
         }
     }
 }

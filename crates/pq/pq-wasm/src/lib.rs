@@ -17,6 +17,10 @@ use wasm_bindgen::prelude::*;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WasmNoteDto {
     pub denom: String,
+    /// Informational only: the value spent is the amount inside `note_hex`. JavaScript stores it as
+    /// a double, so above 2^53 it arrives rounded (u64::MAX arrives as 1.8446744073709552e19); any
+    /// number or decimal string is accepted.
+    #[serde(deserialize_with = "lenient_u64")]
     pub amount: u64,
     pub position: u64,
     pub note_hex: String,
@@ -38,10 +42,7 @@ fn err_js(msg: impl std::fmt::Display) -> JsValue {
 }
 
 fn encode_address(a: &PqAddress) -> String {
-    let mut b = [0u8; 32];
-    b[..16].copy_from_slice(&a.diversifier);
-    b[16..32].copy_from_slice(&a.spend_tag);
-    format!("penumbra2_{}", hex::encode(b))
+    a.to_penumbra2_string()
 }
 
 fn decode_address(s: &str) -> Result<PqAddress, JsValue> {
@@ -49,22 +50,12 @@ fn decode_address(s: &str) -> Result<PqAddress, JsValue> {
         return Ok(addr);
     }
     let raw = s.trim().strip_prefix("penumbra2_").unwrap_or(s.trim());
-    let b = hex_decode_32(raw).map_err(err_js)?;
-    let mut diversifier = [0u8; 16];
-    let mut spend_tag = [0u8; 16];
-    diversifier.copy_from_slice(&b[..16]);
-    spend_tag.copy_from_slice(&b[16..32]);
-    Ok(PqAddress {
-        diversifier,
-        spend_tag,
-    })
+    let b = hex::decode(raw).map_err(err_js)?;
+    PqAddress::from_bytes(&b).ok_or_else(|| err_js("invalid penumbra2 address"))
 }
 
 fn address_memo_key(addr: &PqAddress) -> [u8; 32] {
-    let mut buf = [0u8; 32];
-    buf[..16].copy_from_slice(&addr.diversifier);
-    buf[16..32].copy_from_slice(&addr.spend_tag);
-    blake3_hash(b"penumbra2-p2p-note-memo-v1", &buf)
+    blake3_hash(b"penumbra2-p2p-note-memo-v1", &addr.to_bytes())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,10 +102,23 @@ fn prover_for(qrom: bool) -> (PqTxProver, &'static str) {
     }
 }
 
+fn lenient_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => Ok(n
+            .as_u64()
+            .or_else(|| n.as_f64().map(|f| if f <= 0.0 { 0 } else { f as u64 }))
+            .unwrap_or(0)),
+        serde_json::Value::String(s) => s.trim().parse().map_err(D::Error::custom),
+        other => Err(D::Error::custom(format!("note amount: expected a number, got {other}"))),
+    }
+}
+
 fn decode_note_dto(note_json: &str) -> Result<(WasmNoteDto, PqNote), JsValue> {
-    let dto: WasmNoteDto = serde_json::from_str(note_json).map_err(err_js)?;
+    let mut dto: WasmNoteDto = serde_json::from_str(note_json).map_err(err_js)?;
     let raw = hex::decode(&dto.note_hex).map_err(err_js)?;
     let note: PqNote = postcard::from_bytes(&raw).map_err(|e| err_js(format!("{e:?}")))?;
+    dto.amount = note.amount;
     Ok((dto, note))
 }
 
@@ -172,6 +176,18 @@ pub fn pq_derive_wallet(secret_material: &str, account_index: u32) -> Result<Str
     .map_err(err_js)
 }
 
+/// Rebuild the note `pd` minted for a penumbra-1 migration withdrawal (consensus mint on the
+/// migration channel), so the wallet can store and spend it. Mirrors the block driver exactly:
+/// `rseed = BLAKE3-sponge("penumbra2-ibc-mint-rseed", "<channel>:<seq>:false:<amount>")`.
+/// Fails unless the rebuilt commitment is a note to `receiver`.
+#[wasm_bindgen]
+pub fn pq_migration_note(receiver: &str, denom: &str, amount: u64, seq: u64, position: u64) -> Result<String, JsValue> {
+    let addr = decode_address(receiver)?;
+    let note = penumbra_pq_pool::pool::migration_note(seq, denom, amount, addr);
+    let dto = encode_note_dto(denom, &note, position)?;
+    serde_json::to_string(&dto).map_err(err_js)
+}
+
 /// Prove a `penumbra-1 -> penumbra-2` turnstile migration in browser WASM.
 #[wasm_bindgen]
 pub fn pq_prove_migrate(
@@ -182,42 +198,11 @@ pub fn pq_prove_migrate(
     epoch: u64,
     qrom: bool,
 ) -> Result<String, JsValue> {
-    if amount == 0 {
-        return Err(err_js("migration amount must be > 0"));
-    }
-    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
-    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
-    let sk = PqSpendKey::from_seed(seed);
-    let asset_id = asset_id_from_denom(asset);
-    let note = PqNote::new(asset_id, amount, sk.address(0), random_32());
-    let plan = PqTransactionPlan {
-        epoch,
-        spends: vec![],
-        outputs: vec![note.clone()],
-        swaps: vec![],
-        external_flows: vec![ExternalValueFlow::PoolMigrateIn {
-            asset_id,
-            amount,
-            penumbra1_nullifier: random_32(),
-        }],
-    };
-    let (prover, profile) = prover_for(qrom);
-    let t0 = now_ms();
-    let (tx, metrics) = prover
-        .prove_tx_with_witnesses(&plan, anchor, &[], &sk)
-        .map_err(err_js)?;
-    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
-    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
-    let note_dto = encode_note_dto(asset, &note, 0)?;
-
-    serde_json::to_string(&serde_json::json!({
-        "tx_hex": hex::encode(tx_bytes),
-        "prove_ms": prove_ms,
-        "proof_bytes": metrics.proof_bytes,
-        "profile": profile,
-        "note": note_dto,
-    }))
-    .map_err(err_js)
+    let _ = (seed_hex, asset, amount, anchor_hex, epoch, qrom);
+    Err(err_js(
+        "public PoolMigrateIn is refused by penumbra-2 nodes: migrate by burning on penumbra-1 \
+         with an Ics20Withdrawal on channel-18446744073709551615 to your penumbra2_ address",
+    ))
 }
 
 /// Prove a `pZEC` (Orchard) or `pBTC` (Taproot) validator FROST custody mint in browser WASM.
@@ -2139,7 +2124,7 @@ pub fn pq_verify_tx_standalone(tx_hex: &str, anchor_hex: &str) -> Result<String,
             "ok": true,
             "verify_ms": verify_ms,
             "profile": format!("{:?}", tx.body.profile),
-            "proof_bytes": tx.ligerito_hvzk_proof.len(),
+            "proof_bytes": tx.proof.byte_size(),
             "nullifiers": tx.body.nullifiers.len(),
             "outputs": tx.body.output_commitments.len(),
         }))
@@ -2150,5 +2135,27 @@ pub fn pq_verify_tx_standalone(tx_hex: &str, anchor_hex: &str) -> Result<String,
             "error": e.to_string(),
         }))
         .map_err(err_js),
+    }
+}
+
+#[cfg(test)]
+mod note_dto_tests {
+    use super::*;
+
+    #[test]
+    fn note_amount_from_javascript_is_lenient() {
+        // what JSON.stringify makes of u64::MAX, an odd 18-decimal amount, and a decimal string
+        for (json, want) in [
+            ("18446744073709552000", u64::MAX),
+            ("3141592653589793000", 3141592653589793000u64),
+            ("\"42\"", 42),
+            ("1e3", 1000),
+        ] {
+            let dto: WasmNoteDto = serde_json::from_str(&format!(
+                r#"{{"denom":"x","amount":{json},"position":1,"note_hex":""}}"#
+            ))
+            .unwrap();
+            assert_eq!(dto.amount, want, "{json}");
+        }
     }
 }

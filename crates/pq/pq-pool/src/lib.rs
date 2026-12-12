@@ -1,14 +1,18 @@
 //! `penumbra-pq-pool`: the `penumbra-2` coexisting post-quantum shielded pool & DEX tx engine.
 
-pub mod circuit;
 pub mod keys;
 pub mod memo;
 pub mod pool;
 pub mod tree;
+pub mod tx_circuit;
+pub mod gadgets;
+pub mod r1cs;
+pub mod r1cs_proof;
+pub mod vision;
+mod vision_constants;
 pub mod tx;
 pub mod wallet;
 
-pub use circuit::{PqR1csBuilder, R1csZeroCheckProof};
 
 pub use keys::{
     asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
@@ -79,7 +83,7 @@ mod tests {
             ],
         };
         let (tx1, _) = prover.prove_tx(&migrate_plan, &pool.state_tree, &alice).unwrap();
-        let v1 = pool.apply_tx(&tx1).unwrap();
+        let v1 = pool.apply_tx_with_policy(&tx1, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(v1.ligerito_ok && v1.wots_ok && v1.balance_ok);
         assert_eq!(pool.state_tree.len(), 2);
 
@@ -121,8 +125,8 @@ mod tests {
         // 3. Adversarial tamper checks before applying:
         // (a) 1-bit flip in Ligerito HVZK proof bytes MUST fail
         let mut bad_proof_tx = tx2.clone();
-        let mid = bad_proof_tx.ligerito_hvzk_proof.len() / 2;
-        bad_proof_tx.ligerito_hvzk_proof[mid] ^= 1;
+        let mid = bad_proof_tx.proof.pcs.len() / 2;
+        bad_proof_tx.proof.pcs[mid] ^= 1;
         assert!(verify_tx_independent(&bad_proof_tx, &pool.valid_anchors, |_| false).is_err());
 
         // (b) 1-bit flip in WOTS+C signature MUST fail
@@ -141,7 +145,7 @@ mod tests {
 
         // (c2) 1-bit flip in R1CS GF(2^128) Zero-Check Sumcheck MUST fail!
         let mut bad_r1cs_tx = tx2.clone();
-        bad_r1cs_tx.r1cs_zerocheck.round_polys[0][1] ^= 1;
+        bad_r1cs_tx.proof.rounds[0][1] ^= 1;
         assert!(matches!(
             verify_tx_independent(&bad_r1cs_tx, &pool.valid_anchors, |_| false),
             Err(PqPoolError::ConstraintUnsatisfied(_))
@@ -149,20 +153,15 @@ mod tests {
         assert!(m2.r1cs_constraints >= 1_200);
 
         // (d) Honest tx applies cleanly, queues FROST withdrawal, and blocks double-spend!
-        pool.apply_tx(&tx2).unwrap();
+        pool.apply_tx_with_policy(&tx2, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.pending_frost_withdrawals.len(), 1);
         assert_eq!(pool.pending_frost_withdrawals[0].amount, 150);
-        assert!(pool.apply_tx(&tx2).is_err()); // double-spend rejected!
+        assert!(pool.apply_tx_with_policy(&tx2, crate::pool::TxApplyPolicy::test_fixtures()).is_err()); // double-spend rejected!
 
-        // 4. Soundness check: swapping in a zero-witness simulated proof MUST BE REJECTED by the
-        //    commit-then-sumcheck-then-open verifier (binds cm0_root AND (Ã(r), B̃(r), C̃(r)))!
-        let sim_bytes = prover.simulate_tx_hvzk(&tx2.body, &tx2.r1cs_zerocheck).unwrap();
-        let mut sim_tx = tx2.clone();
-        sim_tx.ligerito_hvzk_proof = sim_bytes;
-        assert!(
-            verify_tx_independent(&sim_tx, &pool.valid_anchors, |_| false).is_err(),
-            "zero-witness substituted proof MUST be rejected by bound R1CS PCS verifier"
-        );
+        // 4. A valid proof of a different transaction cannot be substituted.
+        let mut swapped = tx2.clone();
+        swapped.proof = tx1.proof.clone();
+        assert!(verify_tx_independent(&swapped, &pool.valid_anchors, |_| false).is_err());
 
         // 5. Tachyon epoch pruning: active nullifiers drop to 0 while accumulator root advances!
         assert_eq!(pool.nullifiers.active_len(), 2);
@@ -229,9 +228,9 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&frost_tx).unwrap();
+        pool.apply_tx_with_policy(&frost_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(matches!(
-            pool.apply_tx(&frost_tx),
+            pool.apply_tx_with_policy(&frost_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::DuplicateBridgeDeposit)
         ));
 
@@ -261,7 +260,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            pool.apply_tx(&cap_bypass_tx),
+            pool.apply_tx_with_policy(&cap_bypass_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::TurnstileCapExceeded)
         ));
         assert_eq!(pool.turnstile_migrated.get(&um).copied().unwrap_or(0), 0);
@@ -292,7 +291,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            pool.apply_tx(&dup_p1_tx),
+            pool.apply_tx_with_policy(&dup_p1_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::NullifierAlreadySpent)
         ));
 
@@ -315,7 +314,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&mig_tx).unwrap();
+        pool.apply_tx_with_policy(&mig_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         let (spend_ep0, _) = prover
             .prove_tx(
                 &PqTransactionPlan {
@@ -329,13 +328,13 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&spend_ep0).unwrap();
+        pool.apply_tx_with_policy(&spend_ep0, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         // Advance epoch -> prunes epoch 0 active nullifiers!
         pool.advance_epoch();
         assert_eq!(pool.nullifiers.active_len(), 0);
         // Replaying spend_ep0 MUST be rejected with InvalidEpoch (not silently accepted!)
         assert!(matches!(
-            pool.apply_tx(&spend_ep0),
+            pool.apply_tx_with_policy(&spend_ep0, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::InvalidEpoch { expected: 1, got: 0 })
         ));
 
@@ -412,7 +411,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&seed_tx).unwrap();
+        pool.apply_tx_with_policy(&seed_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
 
         // 2. StakeDelegate: 4_000 UM -> 4_000 udelegation_<val> + 6_000 UM change
         let del_note = PqNote::new(del_asset, 4_000, alice.address(0), [2u8; 32]);
@@ -439,7 +438,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&del_tx).unwrap();
+        pool.apply_tx_with_policy(&del_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.delegated_by_validator.get(&validator).copied(), Some(4_000));
 
         // 3. GovernanceDelegatorVote: vote YES on proposal #7 WITHOUT spending del_note!
@@ -474,11 +473,11 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&vote_tx).unwrap();
+        pool.apply_tx_with_policy(&vote_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.gov_tallies.get(&7).unwrap().yes, 4_000);
         // Double-vote on proposal #7 MUST fail closed!
         assert!(matches!(
-            pool.apply_tx(&vote_tx),
+            pool.apply_tx_with_policy(&vote_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::NullifierAlreadySpent)
         ));
 
@@ -507,7 +506,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&undel_tx).unwrap();
+        pool.apply_tx_with_policy(&undel_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.delegated_by_validator.get(&validator).copied(), Some(0));
 
         let unb_pos = pool.state_tree.len() - 1;
@@ -561,7 +560,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&claim_tx).unwrap();
+        pool.apply_tx_with_policy(&claim_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
 
         // 5. DexSwapClaim: claim 1_250 USDC batch output & verify replay protection!
         let swap_cm = blake3_hash(b"swap-cm", b"swap-1");
@@ -585,9 +584,9 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&swap_claim_tx).unwrap();
+        pool.apply_tx_with_policy(&swap_claim_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(matches!(
-            pool.apply_tx(&swap_claim_tx),
+            pool.apply_tx_with_policy(&swap_claim_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::NullifierAlreadySpent)
         ));
 
@@ -614,7 +613,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&mig_lp_tx).unwrap();
+        pool.apply_tx_with_policy(&mig_lp_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         let lp_open_pos = pool.state_tree.len() - 1;
 
         let lp_closed_note = PqNote::new(lp_closed_id, 1, alice.address(0), [9u8; 32]);
@@ -638,7 +637,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&close_tx).unwrap();
+        pool.apply_tx_with_policy(&close_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         let lp_closed_pos = pool.state_tree.len() - 1;
 
         let lp_wd_note = PqNote::new(lp_wd_id, 1, alice.address(0), [10u8; 32]);
@@ -668,7 +667,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&wd_tx).unwrap();
+        pool.apply_tx_with_policy(&wd_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
 
         // 7. DutchAuctionSchedule + DutchAuctionWithdraw!
         let auction_id = blake3_hash(b"auction", b"dutch-1");
@@ -701,7 +700,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&auc_sched_tx).unwrap();
+        pool.apply_tx_with_policy(&auc_sched_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(pool.active_auctions.contains_key(&auction_id));
         let auc_pos = pool.state_tree.len() - 2;
 
@@ -728,7 +727,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&auc_wd_tx).unwrap();
+        pool.apply_tx_with_policy(&auc_wd_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(!pool.active_auctions.contains_key(&auction_id));
         assert!(pool.withdrawn_auctions.contains(&auction_id));
     }
@@ -761,7 +760,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            pool.apply_tx(&blocked_mig),
+            pool.apply_tx_with_policy(&blocked_mig, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::LegacyPoolFrozen)
         ));
 
@@ -787,10 +786,10 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&ibc_in_tx).unwrap();
+        pool.apply_tx_with_policy(&ibc_in_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         // Replay of (channel-2, seq 42) must fail
         assert!(matches!(
-            pool.apply_tx(&ibc_in_tx),
+            pool.apply_tx_with_policy(&ibc_in_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::DuplicateIbcPacket)
         ));
 
@@ -823,7 +822,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&ibc_out_tx).unwrap();
+        pool.apply_tx_with_policy(&ibc_out_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.pending_ibcv1_packets.len(), 1);
         assert_eq!(pool.pending_ibcv1_packets[0].sequence, 1);
         assert_eq!(pool.pending_ibcv1_packets[0].channel_id, "channel-2");
@@ -848,10 +847,10 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&refund_tx).unwrap();
+        pool.apply_tx_with_policy(&refund_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(pool.pending_ibcv1_packets.is_empty());
         assert!(matches!(
-            pool.apply_tx(&refund_tx),
+            pool.apply_tx_with_policy(&refund_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::DuplicateIbcPacket)
         ));
 
@@ -877,7 +876,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            pool.apply_tx(&spike_tx),
+            pool.apply_tx_with_policy(&spike_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::TurnstileBreakerTripped)
         ));
         // Atomic rejection: a rejected tx must NOT trip the breaker!
@@ -900,7 +899,7 @@ mod tests {
                 &alice,
             )
             .unwrap();
-        pool.apply_tx(&ok_window_tx).unwrap();
+        pool.apply_tx_with_policy(&ok_window_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(pool.turnstile_breaker_tripped);
         let (small_tx, _) = prover
             .prove_tx(
@@ -920,11 +919,11 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            pool.apply_tx(&small_tx),
+            pool.apply_tx_with_policy(&small_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::TurnstileBreakerTripped)
         ));
         pool.reset_turnstile_breaker();
-        pool.apply_tx(&small_tx).unwrap();
+        pool.apply_tx_with_policy(&small_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
 
         // 6. Cross-epoch double-spend regression (P0-3): spending a note in epoch 0 then advancing
         // to epoch 1 MUST reject re-spending that exact same note in epoch 1!
@@ -947,7 +946,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            pool.apply_tx(&cross_epoch_double_spend),
+            pool.apply_tx_with_policy(&cross_epoch_double_spend, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::NullifierAlreadySpent)
         ));
 
@@ -1011,7 +1010,7 @@ mod tests {
                 &lender,
             )
             .unwrap();
-        pool.apply_tx(&seed_tx).unwrap();
+        pool.apply_tx_with_policy(&seed_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
 
         // 1. Lender locks 100 USDC into real LoanOfferOpen -> receives LoanOfferNFT + 100 USDC change
         let offer_id = [0x44u8; 32];
@@ -1041,7 +1040,7 @@ mod tests {
                 &lender,
             )
             .unwrap();
-        pool.apply_tx(&open_offer_tx).unwrap();
+        pool.apply_tx_with_policy(&open_offer_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.active_loan_offers[&offer_id].available(), 100_000_000);
 
         // 2. Borrower locks 25 USDC collateral + borrows 75 USDC from offer_id -> receives MarginPosNFT
@@ -1073,7 +1072,7 @@ mod tests {
                 &borrower,
             )
             .unwrap();
-        pool.apply_tx(&open_margin_tx).unwrap();
+        pool.apply_tx_with_policy(&open_margin_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.active_loan_offers[&offer_id].available(), 25_000_000);
 
         // 3. Lender CANNOT cancel offer while 75 USDC is actively borrowed!
@@ -1098,7 +1097,7 @@ mod tests {
                 &lender,
             )
             .unwrap();
-        assert!(pool.apply_tx(&bad_cancel_tx).is_err());
+        assert!(pool.apply_tx_with_policy(&bad_cancel_tx, crate::pool::TxApplyPolicy::test_fixtures()).is_err());
 
         // 4. Borrower closes position (cannot mint > 25 USDC collateral; closing at 25 USDC succeeds)
         let (close_margin_tx, _) = prover
@@ -1122,7 +1121,7 @@ mod tests {
                 &borrower,
             )
             .unwrap();
-        pool.apply_tx(&close_margin_tx).unwrap();
+        pool.apply_tx_with_policy(&close_margin_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.active_loan_offers[&offer_id].available(), 100_000_000);
 
         // Now lender CAN cancel and reclaim 100 USDC cleanly!
@@ -1147,7 +1146,7 @@ mod tests {
                 &lender,
             )
             .unwrap();
-        pool.apply_tx(&ok_cancel_tx).unwrap();
+        pool.apply_tx_with_policy(&ok_cancel_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert!(pool.cancelled_loan_offers.contains(&offer_id));
 
         // 5. Real SyndicateSubscribe: borrower spends 50 USDC into $VOC keyless treasury & receives 50,000 VOC shares!
@@ -1176,7 +1175,7 @@ mod tests {
                 &borrower,
             )
             .unwrap();
-        pool.apply_tx(&sub_tx).unwrap();
+        pool.apply_tx_with_policy(&sub_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.syndicate_treasuries[&(voc_hash, usdc)], 50_000_000);
         assert_eq!(pool.syndicate_shares_minted[&voc_hash], 50_000_000_000);
 
@@ -1204,7 +1203,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            pool.apply_tx(&over_redeem_tx),
+            pool.apply_tx_with_policy(&over_redeem_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::BalanceMismatch)
         ));
     }

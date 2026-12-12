@@ -47,20 +47,18 @@ pub struct PqFullViewingKey {
 }
 
 /// Derive an unlinkable diversified 16-byte transmission key `pk_d = BLAKE3("penumbra2-pkd-v1", ivk || diversifier)[..16]`.
-pub fn derive_diversified_pk_d(ivk: &[u8; 32], diversifier: &[u8; 16]) -> [u8; 16] {
-    let mut buf = [0u8; 48];
-    buf[..32].copy_from_slice(ivk);
-    buf[32..48].copy_from_slice(diversifier);
-    let full = blake3_hash(b"penumbra2-pkd-v1", &buf);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&full[..16]);
-    out
+pub fn derive_diversified_pk_d(ivk: &[u8; 32], diversifier: &[u8; 16]) -> [u8; 32] {
+    // v2: pk_d = Vision(ivk ‖ d), full 256-bit output, recomputed in-circuit by
+    // `tx_circuit::owned_note`
+    let ivk = crate::vision::digest_from_bytes(ivk);
+    let d = crate::vision::from_bytes(diversifier);
+    crate::vision::digest_to_bytes(crate::vision::hash_elems(crate::tx_circuit::D_PKD, &[ivk[0], ivk[1], d]))
 }
 
 impl PqFullViewingKey {
     /// Returns `true` iff `addr` was derived from this viewing key's `ivk`.
     pub fn owns_address(&self, addr: &PqAddress) -> bool {
-        addr.spend_tag != [0u8; 16] && derive_diversified_pk_d(&self.ivk, &addr.diversifier) == addr.spend_tag
+        addr.spend_tag != [0u8; 32] && derive_diversified_pk_d(&self.ivk, &addr.diversifier) == addr.spend_tag
     }
 
     pub fn derive_nullifier(&self, note_cm: &NoteCommitment) -> Nullifier {
@@ -81,69 +79,67 @@ impl std::fmt::Debug for PqSpendKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PqAddress {
     pub diversifier: [u8; 16],
-    pub spend_tag: [u8; 16],
+    /// Diversified transmission key `pk_d = Vision(ivk ‖ d)`, 256 bits.
+    pub spend_tag: [u8; 32],
 }
 
+/// Raw address length: 16-byte diversifier + 32-byte `pk_d`.
+pub const ADDRESS_BYTES: usize = 48;
+
 impl PqAddress {
-    /// Canonical BIP-350 Bech32m wire representation (`penumbra21...`, checksum-protected).
-    pub fn to_bech32m_string(&self) -> String {
-        let mut raw = [0u8; 32];
+    pub fn to_bytes(&self) -> [u8; ADDRESS_BYTES] {
+        let mut raw = [0u8; ADDRESS_BYTES];
         raw[..16].copy_from_slice(&self.diversifier);
         raw[16..].copy_from_slice(&self.spend_tag);
-        bech32m_encode("penumbra2", &raw)
+        raw
     }
 
-    /// Canonical `penumbra2_<64-hex>` wire representation (backward-compatible with Zafu / IBC).
+    /// Parse raw bytes; rejects wrong lengths and the all-zero `pk_d` burn address.
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() != ADDRESS_BYTES {
+            return None;
+        }
+        let mut diversifier = [0u8; 16];
+        let mut spend_tag = [0u8; 32];
+        diversifier.copy_from_slice(&raw[..16]);
+        spend_tag.copy_from_slice(&raw[16..]);
+        if spend_tag == [0u8; 32] {
+            return None;
+        }
+        Some(Self { diversifier, spend_tag })
+    }
+
+    /// Canonical BIP-350 Bech32m wire representation (`penumbra21...`, checksum-protected).
+    pub fn to_bech32m_string(&self) -> String {
+        bech32m_encode("penumbra2", &self.to_bytes())
+    }
+
+    /// `penumbra2_<96-hex>` wire representation.
     pub fn to_penumbra2_string(&self) -> String {
-        let mut raw = [0u8; 32];
-        raw[..16].copy_from_slice(&self.diversifier);
-        raw[16..].copy_from_slice(&self.spend_tag);
-        let mut out = String::with_capacity(10 + 64);
+        let mut out = String::with_capacity(10 + 2 * ADDRESS_BYTES);
         out.push_str("penumbra2_");
-        for b in raw {
+        for b in self.to_bytes() {
             use std::fmt::Write as _;
             let _ = write!(&mut out, "{b:02x}");
         }
         out
     }
 
-    /// Parse either a checksummed Bech32m `penumbra21...` address OR legacy `penumbra2_<64-hex>`.
+    /// Parse either a checksummed Bech32m `penumbra21...` address or `penumbra2_<96-hex>`.
     pub fn from_penumbra2_string(s: &str) -> Option<Self> {
         let trimmed = s.trim();
         if let Some(raw) = bech32m_decode("penumbra2", trimmed) {
-            if raw.len() == 32 {
-                let mut diversifier = [0u8; 16];
-                let mut spend_tag = [0u8; 16];
-                diversifier.copy_from_slice(&raw[..16]);
-                spend_tag.copy_from_slice(&raw[16..]);
-                if spend_tag == [0u8; 16] {
-                    return None;
-                }
-                return Some(Self {
-                    diversifier,
-                    spend_tag,
-                });
-            }
+            return Self::from_bytes(&raw);
         }
         let hex_part = trimmed.strip_prefix("penumbra2_")?;
-        if hex_part.len() != 64 {
+        if hex_part.len() != 2 * ADDRESS_BYTES {
             return None;
         }
-        let mut raw = [0u8; 32];
-        for i in 0..32 {
-            raw[i] = u8::from_str_radix(&hex_part[2 * i..2 * i + 2], 16).ok()?;
+        let mut raw = [0u8; ADDRESS_BYTES];
+        for i in 0..ADDRESS_BYTES {
+            raw[i] = u8::from_str_radix(hex_part.get(2 * i..2 * i + 2)?, 16).ok()?;
         }
-        let mut diversifier = [0u8; 16];
-        let mut spend_tag = [0u8; 16];
-        diversifier.copy_from_slice(&raw[..16]);
-        spend_tag.copy_from_slice(&raw[16..]);
-        if spend_tag == [0u8; 16] {
-            return None;
-        }
-        Some(Self {
-            diversifier,
-            spend_tag,
-        })
+        Self::from_bytes(&raw)
     }
 }
 
@@ -249,8 +245,10 @@ impl PqSpendKey {
     /// Derive `spend_auth_seed`, incoming viewing key `ivk`, nullifier key `nk`, and `spend_tag`.
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let spend_auth_seed = blake3_hash(b"penumbra2-wots-spend-seed", &seed);
-        let ivk = blake3_hash(b"penumbra2-ivk-v1", &spend_auth_seed);
-        let nk = blake3_hash(b"penumbra2-nullifier-key", &seed);
+        // v2 keys (Vision-4): ask, nk from the seed; ivk = H(H(ask) ‖ nk), as proven in-circuit
+        let secrets = crate::tx_circuit::SpendSecrets::from_seed(&seed);
+        let ivk = crate::vision::digest_to_bytes(secrets.ivk());
+        let nk = crate::vision::digest_to_bytes(secrets.nk);
         let tag_full = blake3_hash(b"penumbra2-spend-tag", &spend_auth_seed);
         let mut spend_tag = [0u8; 16];
         spend_tag.copy_from_slice(&tag_full[..16]);
@@ -291,6 +289,11 @@ impl PqSpendKey {
         &self.ivk
     }
 
+    /// The v2 circuit secrets (`ask`, `nk`).
+    pub fn v2_secrets(&self) -> crate::tx_circuit::SpendSecrets {
+        crate::tx_circuit::SpendSecrets::from_seed(&self.seed)
+    }
+
     pub fn nk(&self) -> &[u8; 32] {
         &self.nk
     }
@@ -301,20 +304,15 @@ impl PqSpendKey {
 
     /// Returns `true` iff `addr` belongs to this spend key (diversified `pk_d` OR legacy static tag).
     pub fn owns_address(&self, addr: &PqAddress) -> bool {
-        if addr.spend_tag == [0u8; 16] {
+        if addr.spend_tag == [0u8; 32] {
             return false;
         }
         derive_diversified_pk_d(&self.ivk, &addr.diversifier) == addr.spend_tag
-            || addr.spend_tag == self.spend_tag
     }
 
     /// Expected `spend_tag` (`pk_d`) for a given `diversifier` under this spend key.
-    pub fn expected_address_tag(&self, addr: &PqAddress) -> [u8; 16] {
-        if derive_diversified_pk_d(&self.ivk, &addr.diversifier) == addr.spend_tag {
-            derive_diversified_pk_d(&self.ivk, &addr.diversifier)
-        } else {
-            self.spend_tag
-        }
+    pub fn expected_address_tag(&self, addr: &PqAddress) -> [u8; 32] {
+        derive_diversified_pk_d(&self.ivk, &addr.diversifier)
     }
 
     /// Derive a strictly single-use WOTS+C keypair bound to `(note_cm, auth_nonce, epoch)`.
@@ -365,11 +363,11 @@ pub fn derive_gov_vote_nullifier(
     proposal_id: u64,
     delegation_note_cm: &NoteCommitment,
 ) -> Nullifier {
-    let mut buf = [0u8; 72];
-    buf[..32].copy_from_slice(nk);
-    buf[32..40].copy_from_slice(&proposal_id.to_le_bytes());
-    buf[40..72].copy_from_slice(delegation_note_cm);
-    blake3_hash(b"penumbra2-gov-vote-nf", &buf)
+    crate::vision::digest_to_bytes(crate::tx_circuit::vote_nullifier(
+        &crate::vision::digest_from_bytes(nk),
+        proposal_id,
+        &crate::vision::digest_from_bytes(delegation_note_cm),
+    ))
 }
 
 /// Deterministic asset IDs for Penumbra classical stateful NFTs & staking tokens in `penumbra-2`.
@@ -436,10 +434,10 @@ pub fn derive_epoch_nullifier(nk: &[u8; 32], epoch: u64, note_cm: &NoteCommitmen
 /// Canonical epoch-independent nullifier `BLAKE3("penumbra2-canonical-nf", nk || note_cm)` used
 /// with `SortedEpochNonMembershipProof` to prevent cross-epoch double spends after pruning.
 pub fn derive_canonical_nullifier(nk: &[u8; 32], note_cm: &NoteCommitment) -> Nullifier {
-    let mut buf = [0u8; 64];
-    buf[..32].copy_from_slice(nk);
-    buf[32..64].copy_from_slice(note_cm);
-    blake3_hash(b"penumbra2-canonical-nf", &buf)
+    crate::vision::digest_to_bytes(crate::tx_circuit::nullifier(
+        &crate::vision::digest_from_bytes(nk),
+        &crate::vision::digest_from_bytes(note_cm),
+    ))
 }
 
 /// A `penumbra-2` shielded note (committed in `PqStateTree`).
@@ -461,15 +459,20 @@ impl PqNote {
         }
     }
 
-    /// Compute the 32-byte BLAKE3 note commitment.
+    /// The note as the circuit sees it.
+    pub fn to_v2(&self) -> crate::tx_circuit::NoteV2 {
+        crate::tx_circuit::NoteV2 {
+            asset: crate::vision::digest_from_bytes(&self.asset_id),
+            amount: self.amount,
+            d: crate::vision::from_bytes(&self.address.diversifier),
+            pk_d: crate::vision::digest_from_bytes(&self.address.spend_tag),
+            rseed: crate::vision::digest_from_bytes(&self.rseed),
+        }
+    }
+
+    /// 32-byte Vision-4 note commitment (v2), recomputed in-circuit.
     pub fn commitment(&self) -> NoteCommitment {
-        let mut buf = Vec::with_capacity(104);
-        buf.extend_from_slice(&self.asset_id);
-        buf.extend_from_slice(&self.amount.to_le_bytes());
-        buf.extend_from_slice(&self.address.diversifier);
-        buf.extend_from_slice(&self.address.spend_tag);
-        buf.extend_from_slice(&self.rseed);
-        blake3_hash(b"penumbra2-note-cm", &buf)
+        crate::vision::digest_to_bytes(self.to_v2().commitment())
     }
 
     /// Encode this note as little-endian u32 words for the Ligerito HVZK private witness.
@@ -520,5 +523,26 @@ impl NoteWotsAuth {
             sighash,
             &sig,
         )
+    }
+}
+
+#[cfg(test)]
+mod address_v2_tests {
+    use super::*;
+
+    #[test]
+    fn address_is_48_bytes_and_roundtrips() {
+        let sk = PqSpendKey::from_seed([3u8; 32]);
+        let a = sk.address(7);
+        assert_ne!(a.spend_tag[16..], [0u8; 16], "pk_d must use the full 256-bit hash output");
+        assert_eq!(a.to_bytes().len(), ADDRESS_BYTES);
+        let hex = a.to_penumbra2_string();
+        assert_eq!(hex.len(), "penumbra2_".len() + 96);
+        assert_eq!(PqAddress::from_penumbra2_string(&hex), Some(a));
+        assert_eq!(PqAddress::from_penumbra2_string(&a.to_bech32m_string()), Some(a));
+        assert!(sk.owns_address(&a));
+        // old 32-byte addresses and the all-zero burn key are refused
+        assert_eq!(PqAddress::from_penumbra2_string(&format!("penumbra2_{}", "ab".repeat(32))), None);
+        assert_eq!(PqAddress::from_bytes(&[[1u8; 16].as_slice(), &[0u8; 32]].concat()), None);
     }
 }

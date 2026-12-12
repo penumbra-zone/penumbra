@@ -1221,6 +1221,11 @@ impl TxCmd {
                         revision_number: 0,
                         revision_height: 1,
                     },
+                    // penumbra-2 migration channel: no counterparty chain, nothing to time out
+                    (None, Some(channel)) if *channel == u64::MAX => IbcHeight {
+                        revision_number: 0,
+                        revision_height: 1,
+                    },
                     (None, Some(channel)) => {
                         // look up the height for the counterparty and add 2 days of block time
                         // (assuming 10 seconds per block) to it

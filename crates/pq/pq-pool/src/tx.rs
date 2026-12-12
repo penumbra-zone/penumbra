@@ -35,26 +35,20 @@ impl PerfTimer {
     }
 }
 
-use ligerito::{
-    FiatShamir, FinalizedLigeritoProof, LinearClaim, ProverConfig, Transcript, VerifierConfig,
-    ZkLayout, hardcoded_config_16, hardcoded_config_16_verifier, pack_zk_poly, proof_to_bytes,
-    prove_with_post_commit_linear_claims, verify_with_post_commit_linear_claims,
-};
-#[cfg(test)]
-use ligerito::{eval_proof::EvalClaim, simulate_zk_with_evaluations, verify_zk_with_evaluations};
-use ligerito_binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
+use ligerito::{ProverConfig, VerifierConfig, hardcoded_config_16, hardcoded_config_16_verifier};
+use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::circuit::{build_eq_table_pub, PqR1csBuilder, R1csZeroCheckProof};
+use crate::r1cs::Cs;
+use crate::r1cs_proof::{self, R1csProof};
+use crate::tx_circuit::{synthesize, PublicItem, SpendWitness, TxPublic, TxWitness, VotePublic, STATEMENT};
 use crate::keys::{
     blake3_hash, AssetId, Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqNote, PqSpendKey,
 };
 use crate::tree::{MerklePath, PqStateTree};
 
-/// Public rows reserved in `2^16` HVZK layout (`data_cols = 8` -> `8 * 8 = 64` public u32 slots).
-const TX16_PUBLIC_ROWS: usize = 8;
 
 /// Hard upper bound on serialized Ligerito HVZK proof bytes to prevent deserialization DoS.
 pub const MAX_LIGERITO_PROOF_BYTES: usize = 2 * 1024 * 1024;
@@ -482,6 +476,8 @@ pub struct PqTransactionBody {
     pub external_flows: Vec<ExternalValueFlow>,
     /// Public net value balance per asset (`Σ external_in - Σ external_out`), signed i128.
     pub visible_balance: Vec<(AssetId, i128)>,
+    /// Number of asset slots in the in-circuit balance check (distinct assets moved).
+    pub balance_slots: u32,
 }
 
 impl PqTransactionBody {
@@ -499,11 +495,9 @@ impl PqTransactionBody {
 pub struct PqTransaction {
     pub body: PqTransactionBody,
     pub spend_auths: Vec<NoteWotsAuth>,
-    /// Algebraic `GF(2^128)` Zero-Check Sumcheck proving Spend + 24-level Merkle + Nullifier +
-    /// Output + Swap + 128-bit Binary Full-Adder Value Conservation R1CS gates!
-    pub r1cs_zerocheck: R1csZeroCheckProof,
-    /// Ephemeral serialized `FinalizedLigeritoProof<BinaryElem32, BinaryElem128>` (lives on ZODA DA).
-    pub ligerito_hvzk_proof: Vec<u8>,
+    /// v2 transaction proof: R1CS over GF(2^128) for the statement in `tx_circuit`, with the
+    /// witness committed by Ligerito. Bound to `body.effect_hash()`.
+    pub proof: R1csProof,
 }
 
 #[derive(Clone, Debug)]
@@ -1080,108 +1074,10 @@ fn compute_and_check_balance(
     Ok(visible.into_iter().filter(|(_, v)| *v != 0).collect())
 }
 
-fn build_tx_public_words(
-    body: &PqTransactionBody,
-    effect_hash: &Hash32,
-    num_constraints: u32,
-    num_vars: u8,
-) -> Vec<BinaryElem32> {
-    let mut words = Vec::with_capacity(48);
-    // 8 words: effect_hash (256-bit binding of all public tx fields)
-    for c in effect_hash.chunks_exact(4) {
-        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-    }
-    // 8 words: anchor_root
-    for c in body.anchor_root.chunks_exact(4) {
-        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-    }
-    // 2 words: epoch
-    words.push(BinaryElem32::from(body.epoch as u32));
-    words.push(BinaryElem32::from((body.epoch >> 32) as u32));
-    // Counts
-    words.push(BinaryElem32::from(body.nullifiers.len() as u32));
-    words.push(BinaryElem32::from(body.output_commitments.len() as u32));
-    words.push(BinaryElem32::from(body.swaps.len() as u32));
-    words.push(BinaryElem32::from(body.external_flows.len() as u32));
-    // Digest of nullifiers + outputs
-    let nf_digest = blake3_hash(
-        b"penumbra2-pub-nfs",
-        &postcard::to_allocvec(&body.nullifiers).unwrap_or_default(),
-    );
-    for c in nf_digest.chunks_exact(4) {
-        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-    }
-    let out_digest = blake3_hash(
-        b"penumbra2-pub-outs",
-        &postcard::to_allocvec(&body.output_commitments).unwrap_or_default(),
-    );
-    for c in out_digest.chunks_exact(4) {
-        words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-    }
-    // Bind R1CS circuit dimensions into the committed public region!
-    words.push(BinaryElem32::from(num_constraints));
-    words.push(BinaryElem32::from(num_vars as u32));
-    words
-}
-
-/// Build the combined Ligerito PCS `LinearClaim`s binding:
-/// 1. Every committed public word `P[public_index(slot)] == pub_words[slot]`
-/// 2. The three post-commit R1CS multilinear evaluations directly against `cm0_root`:
-///    - `Ã(r) = Σ_x eq(r, x) · P[private_index(x)] == final_eval_a`
-///    - `B̃(r) = Σ_x eq(r, x) · P[private_index(M + x)] == final_eval_b`
-///    - `C̃(r) = Σ_x eq(r, x) · P[private_index(2*M + x)] == final_eval_c`
-fn build_tx_bound_linear_claims(
-    layout: &ZkLayout,
-    pub_words: &[BinaryElem32],
-    r_challenges: &[BinaryElem128],
-    zerocheck: &R1csZeroCheckProof,
-) -> Option<Vec<LinearClaim<BinaryElem128>>> {
-    let m = 1usize.checked_shl(zerocheck.num_vars as u32)?;
-    if m.checked_mul(3)? > layout.private_capacity() {
-        return None;
-    }
-    let eq_r = build_eq_table_pub(r_challenges);
-    if eq_r.len() != m {
-        return None;
-    }
-
-    let mut claims = Vec::with_capacity(pub_words.len() + 3);
-    for (slot, &val) in pub_words.iter().enumerate() {
-        claims.push(LinearClaim {
-            weights: vec![(layout.public_index(slot), BinaryElem128::one())],
-            value: BinaryElem128::from(val),
-        });
-    }
-
-    let mut w_a = Vec::with_capacity(m);
-    let mut w_b = Vec::with_capacity(m);
-    let mut w_c = Vec::with_capacity(m);
-    for (x, &eq_x) in eq_r.iter().enumerate() {
-        w_a.push((layout.private_index(x), eq_x));
-        w_b.push((layout.private_index(m + x), eq_x));
-        w_c.push((layout.private_index(2 * m + x), eq_x));
-    }
-    claims.push(LinearClaim {
-        weights: w_a,
-        value: BinaryElem128::from(zerocheck.final_eval_a),
-    });
-    claims.push(LinearClaim {
-        weights: w_b,
-        value: BinaryElem128::from(zerocheck.final_eval_b),
-    });
-    claims.push(LinearClaim {
-        weights: w_c,
-        value: BinaryElem128::from(zerocheck.final_eval_c),
-    });
-    Some(claims)
-}
-
 /// Reusable client-side `penumbra-2` Ligerito HVZK transaction prover (zero trusted setup!).
 pub struct PqTxProver {
     profile: SecurityProfile,
-    cfg16: ProverConfig<BinaryElem32, BinaryElem128>,
     vcfg16: VerifierConfig,
-    layout16: ZkLayout,
 }
 
 impl Default for PqTxProver {
@@ -1196,15 +1092,8 @@ impl PqTxProver {
     }
 
     pub fn with_profile(profile: SecurityProfile) -> Self {
-        let cfg16 = profile.prover_config_16();
         let vcfg16 = profile.verifier_config_16();
-        let layout16 = ZkLayout::for_config(&vcfg16, TX16_PUBLIC_ROWS).expect("valid 2^16 zk layout");
-        Self {
-            profile,
-            cfg16,
-            vcfg16,
-            layout16,
-        }
+        Self { profile, vcfg16 }
     }
 
     pub fn profile(&self) -> SecurityProfile {
@@ -1292,7 +1181,22 @@ impl PqTxProver {
             return Err(PqPoolError::DuplicateNullifier);
         }
 
+        // asset slots for the balance check: every distinct asset moved by the transaction
+        let mut slot_assets: Vec<AssetId> = Vec::new();
+        for a in plan
+            .spends
+            .iter()
+            .map(|s| s.note.asset_id)
+            .chain(plan.outputs.iter().map(|n| n.asset_id))
+            .chain(public_flow_items(&plan.swaps, &plan.external_flows).into_iter().filter(|it| it.1 > 0).map(|it| it.0))
+        {
+            if !slot_assets.contains(&a) {
+                slot_assets.push(a);
+            }
+        }
+
         let body = PqTransactionBody {
+            balance_slots: slot_assets.len() as u32,
             profile: self.profile,
             anchor_root,
             epoch: plan.epoch,
@@ -1304,92 +1208,50 @@ impl PqTxProver {
         };
         let effect_hash = body.effect_hash();
 
-        // 2b. Synthesize & prove the Penumbra v2 Binary-Field R1CS Constraint System
-        //     (Spend + 24-level Merkle + Nullifier + Output + Swap + 128-bit Binary Full-Adder Balance)!
-        let mut r1cs = PqR1csBuilder::new();
-        for (i, (sp, path)) in plan.spends.iter().zip(witnesses.iter()).enumerate() {
-            r1cs.enforce_spend(
-                sp,
-                path,
-                spend_key,
-                plan.epoch,
-                &anchor_root,
-                &body.nullifiers[i],
-            )
-            .map_err(|e| match e {
-                PqPoolError::InvalidMerkleWitness(_) => PqPoolError::InvalidMerkleWitness(i),
-                other => other,
-            })?;
+        // 2b. Prove the v2 statement (tx_circuit): spends, votes, outputs, value balance.
+        let tx_public = tx_statement(&body)?;
+        let secrets = spend_key.v2_secrets();
+        let to_path = |p: &MerklePath| -> Vec<crate::vision::Digest> {
+            p.siblings.iter().map(crate::vision::digest_from_bytes).collect()
+        };
+        let tx_witness = TxWitness {
+            spends: plan
+                .spends
+                .iter()
+                .zip(witnesses.iter())
+                .map(|(sp, path)| SpendWitness {
+                    note: sp.note.to_v2(),
+                    secrets,
+                    position: path.position,
+                    siblings: to_path(path),
+                })
+                .collect(),
+            votes: gov_votes
+                .iter()
+                .map(|gv| SpendWitness {
+                    note: gv.delegation_note.to_v2(),
+                    secrets,
+                    position: gv.path.position,
+                    siblings: to_path(&gv.path),
+                })
+                .collect(),
+            outputs: plan.outputs.iter().map(|n| n.to_v2()).collect(),
+            slot_assets: slot_assets.iter().map(crate::vision::digest_from_bytes).collect(),
+        };
+        if tx_witness.votes.len() != tx_public.votes.len() {
+            return Err(PqPoolError::ConstraintUnsatisfied("vote witnesses do not match vote flows".into()));
         }
-        for (o, cm) in plan.outputs.iter().zip(body.output_commitments.iter()) {
-            r1cs.enforce_output(o, cm);
-        }
-        for sw in &plan.swaps {
-            r1cs.enforce_swap(sw)?;
-        }
-        for gv in gov_votes {
-            let expected_vote_nf =
-                spend_key.derive_gov_vote_nullifier(gv.proposal_id, &gv.delegation_note.commitment());
-            r1cs.enforce_delegator_vote(
-                gv,
-                spend_key,
-                &anchor_root,
-                &expected_vote_nf,
-            )?;
-        }
-        r1cs.enforce_external_actions(&plan.external_flows)?;
-        r1cs.enforce_value_balance(
-            &plan.spends,
-            &plan.outputs,
-            &plan.swaps,
-            &plan.external_flows,
-        )?;
-        // Append 4 random blinding gates (128-bit entropy in A, B, C) so Ã(r), B̃(r), C̃(r) stay blind!
-        r1cs.append_zk_blinding_gates(&mut rng);
-        let r1cs_constraints = r1cs.len() as u32;
-        let (m, abc_tables) = r1cs.padded_abc_tables();
-        let num_vars = m.trailing_zeros() as u8;
-        if abc_tables.len() > self.layout16.private_capacity() {
-            return Err(PqPoolError::ConstraintUnsatisfied(format!(
-                "R1CS trace ({} elements) exceeds 2^16 HVZK capacity ({})",
-                abc_tables.len(),
-                self.layout16.private_capacity()
-            )));
-        }
-
-        let pub_words = build_tx_public_words(&body, &effect_hash, r1cs_constraints, num_vars);
-
-        // 3. COMMIT-THEN-SUMCHECK-THEN-OPEN:
-        //    Commit HVZK-blinded `[pub_words | A[0..M] | B[0..M] | C[0..M]]` FIRST -> absorb `cm0_root` ->
-        //    derive R1CS ZeroCheck bound to `cm0_root` -> open `(Ã(r), B̃(r), C̃(r))` directly against `cm0_root`!
+        let mut cs = Cs::new_prover();
+        synthesize(&mut cs, &tx_public, Some(&tx_witness));
+        let r1cs_constraints = cs.constraints.len() as u32;
         let t_prove = PerfTimer::start();
-        let poly = pack_zk_poly(&self.layout16, &pub_words, &abc_tables, &mut rng)
-            .map_err(|e| PqPoolError::LigeritoError(format!("pack_zk_poly: {e:?}")))?;
-        let mut fs = FiatShamir::new_blake3();
-        fs.absorb_bytes(b"penumbra2-tx-hvzk-v2-bound", &effect_hash);
-        let (proof, r1cs_zerocheck) = prove_with_post_commit_linear_claims(
-            &self.cfg16,
-            &poly,
-            fs,
-            |_tr, cm0_root| {
-                let (zc, r_challenges) = r1cs
-                    .prove_zerocheck_bound(&effect_hash, cm0_root)
-                    .map_err(|_| ligerito::LigeritoError::InvalidProof)?;
-                let claims = build_tx_bound_linear_claims(
-                    &self.layout16,
-                    &pub_words,
-                    &r_challenges,
-                    &zc,
-                )
-                .ok_or(ligerito::LigeritoError::InvalidProof)?;
-                Ok((claims, zc))
-            },
-        )
-        .map_err(|e| PqPoolError::LigeritoError(format!("{e:?}")))?;
+        let proof = r1cs_proof::prove(&cs, STATEMENT, &effect_hash, self.profile.num_queries()).map_err(|e| match e {
+            r1cs_proof::R1csError::Unsatisfied(i) => {
+                PqPoolError::ConstraintUnsatisfied(format!("transaction statement not satisfied (constraint {i})"))
+            }
+            other => PqPoolError::LigeritoError(format!("{other:?}")),
+        })?;
         let prove_ms = t_prove.elapsed_ms();
-
-        let proof_bytes = proof_to_bytes(&proof)
-            .map_err(|e| PqPoolError::LigeritoError(format!("serialize: {e:?}")))?;
 
         // 4. Sign effect_hash with each spent note's unique 272 B WOTS+C keypair
         let t_wots = PerfTimer::start();
@@ -1400,58 +1262,15 @@ impl PqTxProver {
         let wots_ms = t_wots.elapsed_ms();
         let wots_bytes: usize = spend_auths.iter().map(|a| a.sig_bytes.len() + 16 + 24).sum();
 
-        let tx = PqTransaction {
-            body,
-            spend_auths,
-            r1cs_zerocheck,
-            ligerito_hvzk_proof: proof_bytes,
-        };
+        let tx = PqTransaction { body, spend_auths, proof };
         let metrics = TxProveMetrics {
             prove_ms,
             wots_ms,
-            proof_bytes: tx.ligerito_hvzk_proof.len(),
+            proof_bytes: tx.proof.byte_size(),
             wots_bytes,
             r1cs_constraints,
         };
         Ok((tx, metrics))
-    }
-
-    /// Generate a zero-witness simulated HVZK proof for any public `(PqTransactionBody, R1csZeroCheckProof)`
-    /// (test-only helper verifying zero-knowledge indistinguishability of the Ligerito PCS layer).
-    #[cfg(test)]
-    pub fn simulate_tx_hvzk(
-        &self,
-        body: &PqTransactionBody,
-        r1cs_zerocheck: &R1csZeroCheckProof,
-    ) -> Result<Vec<u8>, PqPoolError> {
-        let effect_hash = body.effect_hash();
-        let pub_words = build_tx_public_words(
-            body,
-            &effect_hash,
-            r1cs_zerocheck.num_constraints,
-            r1cs_zerocheck.num_vars,
-        );
-        let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-            .iter()
-            .enumerate()
-            .map(|(slot, &value)| EvalClaim {
-                index: self.layout16.public_index(slot),
-                value,
-            })
-            .collect();
-        let mut fs = FiatShamir::new_blake3();
-        fs.absorb_bytes(b"penumbra2-tx-hvzk-v2-bound", &effect_hash);
-        let mut rng = rand::thread_rng();
-        let sim = simulate_zk_with_evaluations(
-            &self.cfg16,
-            &self.layout16,
-            &pub_words,
-            &claims,
-            fs,
-            &mut rng,
-        )
-        .map_err(|e| PqPoolError::LigeritoError(format!("simulate: {e:?}")))?;
-        proof_to_bytes(&sim).map_err(|e| PqPoolError::LigeritoError(format!("serialize: {e:?}")))
     }
 
     pub fn verifier_config(&self) -> &VerifierConfig {
@@ -1494,9 +1313,9 @@ pub fn verify_tx_independent_with_min_profile(
         return Err(PqPoolError::TxCardinalityExceeded);
     }
 
-    if tx.ligerito_hvzk_proof.len() > MAX_LIGERITO_PROOF_BYTES {
+    if tx.proof.pcs.len() > MAX_LIGERITO_PROOF_BYTES {
         return Err(PqPoolError::ProofTooLarge {
-            got: tx.ligerito_hvzk_proof.len(),
+            got: tx.proof.pcs.len(),
             max: MAX_LIGERITO_PROOF_BYTES,
         });
     }
@@ -2048,48 +1867,13 @@ pub fn verify_tx_independent_with_min_profile(
         }
     }
 
-    // Deserialize Ligerito HVZK proof and verify COMMIT-THEN-SUMCHECK-THEN-OPEN binding:
-    //   1. Absorb `proof.initial_ligero_cm.root` (`cm0_root`) into Fiat-Shamir.
-    //   2. Independently verify `tx.r1cs_zerocheck` bound to `(effect_hash, cm0_root)` and recover `r`.
-    //   3. Verify Ligerito PCS `LinearClaim` openings for ALL public words AND `(Ã(r), B̃(r), C̃(r))`!
-    let proof: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> =
-        postcard::from_bytes(&tx.ligerito_hvzk_proof)
-            .map_err(|_| PqPoolError::LigeritoError("proof deserialize failed".into()))?;
-    let vcfg = tx.body.profile.verifier_config_16();
-    let layout = ZkLayout::for_config(&vcfg, TX16_PUBLIC_ROWS)
-        .map_err(|e| PqPoolError::LigeritoError(format!("layout: {e:?}")))?;
-    let pub_words = build_tx_public_words(
-        &tx.body,
-        &effect_hash,
-        tx.r1cs_zerocheck.num_constraints,
-        tx.r1cs_zerocheck.num_vars,
-    );
-    let mut r1cs_err: Option<PqPoolError> = None;
-    let mut vfs = FiatShamir::new_blake3();
-    vfs.absorb_bytes(b"penumbra2-tx-hvzk-v2-bound", &effect_hash);
-    let ligerito_ok = verify_with_post_commit_linear_claims(&vcfg, &proof, vfs, |_tr, cm0_root| {
-        match tx
-            .r1cs_zerocheck
-            .verify_bound_and_challenges(&tx.body, &effect_hash, cm0_root)
-        {
-            Ok(r_challenges) => build_tx_bound_linear_claims(
-                &layout,
-                &pub_words,
-                &r_challenges,
-                &tx.r1cs_zerocheck,
-            ),
-            Err(e) => {
-                r1cs_err = Some(e);
-                None
-            }
-        }
-    })
-    .map_err(|e| PqPoolError::LigeritoError(format!("{e:?}")))?;
-    if let Some(e) = r1cs_err {
-        return Err(e);
-    }
-    if !ligerito_ok {
-        return Err(PqPoolError::LigeritoError("verification returned false".into()));
+    // v2 statement: the verifier rebuilds the circuit from the public body alone and checks
+    // the proof against it, bound to the effect hash, with at least the profile's query count.
+    let tx_public = tx_statement(&tx.body)?;
+    let mut cs = Cs::new_verifier();
+    synthesize(&mut cs, &tx_public, None);
+    if !r1cs_proof::verify(&cs, STATEMENT, &effect_hash, &tx.proof, tx.body.profile.num_queries()) {
+        return Err(PqPoolError::ConstraintUnsatisfied("transaction proof does not verify".into()));
     }
 
     Ok(TxVerifyMetrics {
@@ -2101,136 +1885,471 @@ pub fn verify_tx_independent_with_min_profile(
     })
 }
 
+/// The public statement of a transaction, derived from its body alone (prover and verifier).
+pub fn tx_statement(body: &PqTransactionBody) -> Result<TxPublic, PqPoolError> {
+    use crate::vision::digest_from_bytes;
+    let items: Vec<PublicItem> = public_flow_items(&body.swaps, &body.external_flows)
+        .into_iter()
+        .filter(|it| it.1 > 0)
+        .map(|(asset, amount, inflow)| PublicItem { asset: digest_from_bytes(&asset), amount, inflow })
+        .collect();
+    let n_items = body.nullifiers.len() + body.output_commitments.len() + items.len();
+    let n_slots = body.balance_slots as usize;
+    if n_slots > n_items || (n_items > 0 && n_slots == 0) || n_slots > MAX_BALANCE_SLOTS {
+        return Err(PqPoolError::ConstraintUnsatisfied("invalid balance slot count".into()));
+    }
+    let um = crate::keys::asset_id_from_denom("upenumbra");
+    let mut votes = Vec::new();
+    for flow in &body.external_flows {
+        match flow {
+            ExternalValueFlow::GovernanceDelegatorVote { proposal_id, validator_id, voting_power, vote_nullifier, .. } => {
+                votes.push(VotePublic {
+                    scope: *proposal_id,
+                    allowed_assets: vec![digest_from_bytes(&crate::keys::delegation_asset_id(validator_id))],
+                    power: *voting_power,
+                    nullifier: digest_from_bytes(vote_nullifier),
+                });
+            }
+            ExternalValueFlow::LqtVote { epoch_index, validator_id, voting_power, vote_nullifier, .. } => {
+                votes.push(VotePublic {
+                    scope: LQT_SCOPE_BASE ^ *epoch_index,
+                    allowed_assets: vec![
+                        digest_from_bytes(&um),
+                        digest_from_bytes(&crate::keys::delegation_asset_id(validator_id)),
+                    ],
+                    power: *voting_power,
+                    nullifier: digest_from_bytes(vote_nullifier),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(TxPublic {
+        anchor: digest_from_bytes(&body.anchor_root),
+        nullifiers: body.nullifiers.iter().map(digest_from_bytes).collect(),
+        outputs: body.output_commitments.iter().map(digest_from_bytes).collect(),
+        items,
+        n_slots,
+        votes,
+    })
+}
+
+/// Upper bound on asset slots: verifier work grows with items × slots.
+pub const MAX_BALANCE_SLOTS: usize = 16;
+
+/// Vote nullifier scope for LQT round `epoch_index` (matches `pq-wasm`'s `lqt_scope_id`).
+pub const LQT_SCOPE_BASE: u64 = 0x4C51_5400_0000_0000;
+
+
+/// Public value flows of a transaction body as `(asset, amount, inflow)` items for the balance
+/// check (`inflow`: value enters the shielded notes, counted with spends). Ported mechanically
+/// from the v1 `PqR1csBuilder::enforce_value_balance`.
+pub fn public_flow_items(swaps: &[PqSwapBody], external_flows: &[ExternalValueFlow]) -> Vec<(AssetId, u64, bool)> {
+    let mut items: Vec<(AssetId, u64, bool)> = Vec::new();
+        for sw in swaps {
+            if sw.delta_1_i > 0 {
+                items.push((sw.asset_1, sw.delta_1_i, false));
+            }
+            if sw.delta_2_i > 0 {
+                items.push((sw.asset_2, sw.delta_2_i, false));
+            }
+        }
+        for flow in external_flows {
+            match flow {
+                ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
+                | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. }
+                | ExternalValueFlow::IbcV2EvmMint { asset_id, amount, .. }
+                | ExternalValueFlow::IbcV1Mint { asset_id, amount, .. }
+                | ExternalValueFlow::IbcV1TimeoutRefund { asset_id, amount, .. } => {
+                    items.push((*asset_id, *amount, true));
+                }
+                ExternalValueFlow::DexPositionOpen {
+                    asset_1,
+                    asset_2,
+                    r1,
+                    r2,
+                    ..
+                } => {
+                    if *r1 > 0 {
+                        items.push((*asset_1, *r1, false));
+                    }
+                    if *r2 > 0 {
+                        items.push((*asset_2, *r2, false));
+                    }
+                }
+                ExternalValueFlow::DexSwapClaim {
+                    asset_1,
+                    asset_2,
+                    lambda_1_i,
+                    lambda_2_i,
+                    ..
+                } => {
+                    if *lambda_1_i > 0 {
+                        items.push((*asset_1, *lambda_1_i, true));
+                    }
+                    if *lambda_2_i > 0 {
+                        items.push((*asset_2, *lambda_2_i, true));
+                    }
+                }
+                ExternalValueFlow::DexPositionClose {
+                    opened_lpnft_id,
+                    closed_lpnft_id,
+                    ..
+                } => {
+                    items.push((*opened_lpnft_id, 1, false));
+                    items.push((*closed_lpnft_id, 1, true));
+                }
+                ExternalValueFlow::DexPositionWithdraw {
+                    closed_lpnft_id,
+                    withdrawn_lpnft_id,
+                    asset_1,
+                    asset_2,
+                    r1,
+                    r2,
+                    ..
+                } => {
+                    items.push((*closed_lpnft_id, 1, false));
+                    items.push((*withdrawn_lpnft_id, 1, true));
+                    if *r1 > 0 {
+                        items.push((*asset_1, *r1, true));
+                    }
+                    if *r2 > 0 {
+                        items.push((*asset_2, *r2, true));
+                    }
+                }
+                ExternalValueFlow::StakeDelegate {
+                    um_asset_id,
+                    delegation_asset_id,
+                    unbonded_amount,
+                    delegation_amount,
+                    ..
+                } => {
+                    items.push((*um_asset_id, *unbonded_amount, false));
+                    items.push((*delegation_asset_id, *delegation_amount, true));
+                }
+                ExternalValueFlow::StakeUndelegate {
+                    delegation_asset_id,
+                    unbonding_asset_id,
+                    delegation_amount,
+                    unbonding_amount,
+                    ..
+                } => {
+                    items.push((*delegation_asset_id, *delegation_amount, false));
+                    items.push((*unbonding_asset_id, *unbonding_amount, true));
+                }
+                ExternalValueFlow::StakeUndelegateClaim {
+                    unbonding_asset_id,
+                    um_asset_id,
+                    unbonding_amount,
+                    claimed_um,
+                    ..
+                } => {
+                    items.push((*unbonding_asset_id, *unbonding_amount, false));
+                    if *claimed_um > 0 {
+                        items.push((*um_asset_id, *claimed_um, true));
+                    }
+                }
+                ExternalValueFlow::GovernanceDelegatorVote { .. }
+                | ExternalValueFlow::LqtVote { .. } => {}
+                ExternalValueFlow::DutchAuctionSchedule {
+                    input_asset,
+                    input_amount,
+                    auction_nft_id,
+                    ..
+                } => {
+                    items.push((*input_asset, *input_amount, false));
+                    items.push((*auction_nft_id, 1, true));
+                }
+                ExternalValueFlow::DutchAuctionWithdraw {
+                    auction_nft_id,
+                    output_asset,
+                    output_amount,
+                    refunded_input_asset,
+                    refunded_input_amount,
+                    ..
+                } => {
+                    items.push((*auction_nft_id, 1, false));
+                    if *output_amount > 0 {
+                        items.push((*output_asset, *output_amount, true));
+                    }
+                    if *refunded_input_amount > 0 {
+                        items.push((*refunded_input_asset, *refunded_input_amount, true));
+                    }
+                }
+                ExternalValueFlow::EscrowOpen {
+                    asset_id,
+                    amount,
+                    escrow_nft_id,
+                    ..
+                } => {
+                    items.push((*asset_id, *amount, false));
+                    items.push((*escrow_nft_id, 1, true));
+                }
+                ExternalValueFlow::EscrowRelease {
+                    escrow_nft_id,
+                    asset_id,
+                    party_a_payout,
+                    party_b_payout,
+                    ..
+                } => {
+                    items.push((*escrow_nft_id, 1, false));
+                    let total = party_a_payout.saturating_add(*party_b_payout);
+                    if total > 0 {
+                        items.push((*asset_id, total, true));
+                    }
+                }
+                ExternalValueFlow::EscrowZkSettle {
+                    asset_id,
+                    party_a_payout,
+                    party_b_payout,
+                    ..
+                } => {
+                    let total = party_a_payout.saturating_add(*party_b_payout);
+                    if total > 0 {
+                        items.push((*asset_id, total, true));
+                    }
+                }
+                ExternalValueFlow::LoanOfferOpen {
+                    asset_id,
+                    amount,
+                    loan_offer_nft_id,
+                    ..
+                } => {
+                    items.push((*asset_id, *amount, false));
+                    items.push((*loan_offer_nft_id, 1, true));
+                }
+                ExternalValueFlow::LoanOfferCancel {
+                    loan_offer_nft_id,
+                    asset_id,
+                    refund_amount,
+                    ..
+                } => {
+                    items.push((*loan_offer_nft_id, 1, false));
+                    items.push((*asset_id, *refund_amount, true));
+                }
+                ExternalValueFlow::MarginPositionOpen {
+                    collateral_asset_id,
+                    collateral_amount,
+                    position_nft_id,
+                    ..
+                } => {
+                    items.push((*collateral_asset_id, *collateral_amount, false));
+                    items.push((*position_nft_id, 1, true));
+                }
+                ExternalValueFlow::MarginPositionClose {
+                    position_nft_id,
+                    payout_asset_id,
+                    payout_amount,
+                    ..
+                } => {
+                    items.push((*position_nft_id, 1, false));
+                    if *payout_amount > 0 {
+                        items.push((*payout_asset_id, *payout_amount, true));
+                    }
+                }
+                ExternalValueFlow::SyndicateSubscribe {
+                    quote_asset_id,
+                    quote_amount,
+                    share_asset_id,
+                    share_amount,
+                    ..
+                } => {
+                    items.push((*quote_asset_id, *quote_amount, false));
+                    items.push((*share_asset_id, *share_amount, true));
+                }
+                ExternalValueFlow::SyndicateRedeem {
+                    share_asset_id,
+                    share_amount,
+                    quote_asset_id,
+                    quote_amount,
+                    ..
+                } => {
+                    items.push((*share_asset_id, *share_amount, false));
+                    items.push((*quote_asset_id, *quote_amount, true));
+                }
+                ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
+                | ExternalValueFlow::IbcV2EvmBurn { asset_id, amount, .. }
+                | ExternalValueFlow::IbcV1Withdrawal { asset_id, amount, .. }
+                | ExternalValueFlow::Fee { asset_id, amount } => {
+                    if *amount > 0 {
+                        items.push((*asset_id, *amount, false));
+                    }
+                }
+            }
+        }
+
+    items
+}
+
+/// Forgery tests: a cheating prover against the transaction verifier and pool.
 #[cfg(test)]
-mod hvzk_tests {
+mod forgery_tests {
     use super::*;
     use crate::keys::{asset_id_from_denom, PqNote, PqSpendKey};
-    use crate::tree::PqStateTree;
+    use crate::pool::PqShieldedPool;
 
+    /// A cheating prover: synthesizes the v2 statement for `body` with whatever witness it
+    /// likes and forces a proof through without the satisfaction check.
+    fn forge_tx(body: PqTransactionBody, w: &TxWitness, queries: usize) -> PqTransaction {
+        let public = tx_statement(&body).expect("statement");
+        let mut cs = Cs::new_prover();
+        synthesize(&mut cs, &public, Some(w));
+        let proof = r1cs_proof::prove_core(&cs, STATEMENT, &body.effect_hash(), queries).expect("prove_core");
+        PqTransaction { body, spend_auths: vec![], proof }
+    }
+
+    /// ATTACK: mint a shielded note of any amount out of nothing (no spends, no inflow).
     #[test]
-    fn test_hvzk_simulator_zero_knowledge_and_unlinkability_classical_and_qrom128() {
+    fn attack_mint_from_nothing() {
         let um = asset_id_from_denom("upenumbra");
-        let alice = PqSpendKey::from_seed([0x77u8; 32]);
-        let bob = PqSpendKey::from_seed([0x88u8; 32]);
-
-        let mut tree = PqStateTree::new();
-        let spend_note = PqNote::new(um, 50_000_000, alice.address(0), [0x11u8; 32]);
-        let pos = tree.try_insert(spend_note.commitment()).unwrap();
-
-        let plan = PqTransactionPlan {
+        let mallory = PqSpendKey::from_seed([0x66u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        let amount = 1_000_000_000_000u64; // 1M UM
+        let note = PqNote::new(um, amount, mallory.address(0), [0x77u8; 32]);
+        let body = PqTransactionBody {
+            profile: SecurityProfile::Classical100,
+            anchor_root: pool.state_tree.root(),
             epoch: 0,
-            spends: vec![SpendPlan {
-                note: spend_note,
-                position: pos,
-            }],
-            outputs: vec![
-                PqNote::new(um, 30_000_000, bob.address(0), [0x22u8; 32]),
-                PqNote::new(um, 20_000_000, alice.address(1), [0x33u8; 32]),
-            ],
+            nullifiers: vec![],
+            output_commitments: vec![note.commitment()],
             swaps: vec![],
             external_flows: vec![],
+            visible_balance: vec![],
+            balance_slots: 1,
         };
+        let w = TxWitness {
+            spends: vec![],
+            votes: vec![],
+            outputs: vec![note.to_v2()],
+            slot_assets: vec![crate::vision::digest_from_bytes(&um)],
+        };
+        let tx = forge_tx(body, &w, 148);
+        let v = verify_tx_independent(&tx, &[pool.state_tree.root()].into_iter().collect(), |_| false);
+        eprintln!("forged mint verifies: {}", v.is_ok());
+        let applied = pool.apply_tx(&tx);
+        eprintln!("pool accepts forged mint of {amount} upenumbra: {}", applied.is_ok());
+        assert!(v.is_err() && applied.is_err(), "VULNERABLE: minted {amount} from nothing");
+    }
 
-        for profile in [SecurityProfile::Classical100, SecurityProfile::Qrom128] {
-            let prover = PqTxProver::with_profile(profile);
+    /// An honest migration proof cannot be re-used with an edited body (output redirected),
+    /// nor accepted at a lower query count than the security profile requires.
+    #[test]
+    fn proof_is_bound_to_body_and_profile() {
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0x41u8; 32]);
+        let pool = PqShieldedPool::new();
+        let note = PqNote::new(um, 500, alice.address(0), [0x42u8; 32]);
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![],
+            outputs: vec![note],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::PoolMigrateIn { asset_id: um, amount: 500, penumbra1_nullifier: [1u8; 32] }],
+        };
+        let (tx, _) = PqTxProver::new().prove_tx(&plan, &pool.state_tree, &alice).unwrap();
+        let anchors = [pool.state_tree.root()].into_iter().collect();
+        assert!(verify_tx_independent(&tx, &anchors, |_| false).is_ok(), "honest migration must verify");
 
-            // 1. Two independent real proofs of the exact same tx MUST produce distinct blinded
-            //    Ligerito HVZK transcripts (zero witness linkability!) and both verify cleanly.
-            let (tx_real_1, m1) = prover.prove_tx(&plan, &tree, &alice).unwrap();
-            let (tx_real_2, m2) = prover.prove_tx(&plan, &tree, &alice).unwrap();
-            assert_ne!(
-                tx_real_1.ligerito_hvzk_proof, tx_real_2.ligerito_hvzk_proof,
-                "HVZK blinding must randomize proof transcripts for identical witness"
-            );
+        let mallory = PqSpendKey::from_seed([0x4du8; 32]);
+        let mut redirected = tx.clone();
+        redirected.body.output_commitments[0] = PqNote::new(um, 500, mallory.address(0), [0x42u8; 32]).commitment();
+        assert!(verify_tx_independent(&redirected, &anchors, |_| false).is_err(), "output redirect accepted");
 
-            let mut anchors = HashSet::new();
-            anchors.insert(tree.root());
-            let v1 = verify_tx_independent_with_min_profile(&tx_real_1, &anchors, profile, |_| false)
-                .expect("real proof 1 verifies");
-            let v2 = verify_tx_independent_with_min_profile(&tx_real_2, &anchors, profile, |_| false)
-                .expect("real proof 2 verifies");
-            assert!(v1.ligerito_ok && v2.ligerito_ok);
+        // the declared query count is below the profile's floor
+        let mut weak = tx.clone();
+        weak.proof.queries = 40;
+        assert!(verify_tx_independent(&weak, &anchors, |_| false).is_err(), "low-query proof accepted");
+        // a Qrom128 body cannot be carried by a Classical100-strength proof
+        let mut upgraded = tx.clone();
+        upgraded.body.profile = SecurityProfile::Qrom128;
+        assert!(verify_tx_independent(&upgraded, &anchors, |_| false).is_err(), "profile upgrade accepted");
+    }
 
-            // 2. Honest-Verifier Zero-Knowledge (HVZK) Simulator check:
-            //    Run `simulate_zk_with_evaluations` with ZERO private witness and verify that the
-            //    verifier accepts the simulated proof identically to the real proof!
-            let effect_hash = tx_real_1.body.effect_hash();
-            let pub_words = build_tx_public_words(
-                &tx_real_1.body,
-                &effect_hash,
-                tx_real_1.r1cs_zerocheck.num_constraints,
-                tx_real_1.r1cs_zerocheck.num_vars,
-            );
-            let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-                .iter()
-                .enumerate()
-                .map(|(slot, &value)| EvalClaim {
-                    index: prover.layout16.public_index(slot),
-                    value,
-                })
-                .collect();
-            let mut sfs = FiatShamir::new_blake3();
-            sfs.absorb_bytes(b"penumbra2-tx-hvzk-v2-bound", &effect_hash);
-            let mut rng = rand::thread_rng();
-            let sim_proof = simulate_zk_with_evaluations(
-                &prover.cfg16,
-                &prover.layout16,
-                &pub_words,
-                &claims,
-                sfs,
-                &mut rng,
-            )
-            .expect("HVZK simulator succeeds without secret witness");
-
-            let vcfg = profile.verifier_config_16();
-            let mut vfs = FiatShamir::new_blake3();
-            vfs.absorb_bytes(b"penumbra2-tx-hvzk-v2-bound", &effect_hash);
-            let sim_ok = verify_zk_with_evaluations(&vcfg, &prover.layout16, &sim_proof, &claims, vfs)
-                .expect("verifier executes cleanly on simulated proof");
-            assert!(
-                sim_ok,
-                "HVZK simulator proof MUST verify identically under {profile:?}"
-            );
-
-            // 3. Gate 1 Soundness checks:
-            //    (a) Forged R1CS final_eval_a/b/c (even if sumcheck equation were re-forged) MUST fail!
-            let mut forged_eval = tx_real_1.clone();
-            forged_eval.r1cs_zerocheck.final_eval_a ^= 1;
-            assert!(
-                verify_tx_independent_with_min_profile(&forged_eval, &anchors, profile, |_| false).is_err(),
-                "1-bit tampered R1CS final_eval_a MUST be rejected"
-            );
-
-            //    (b) Same-epoch retry MUST produce a fresh WOTS+C public key (zero key reuse!)
-            assert_ne!(
-                tx_real_1.spend_auths[0].pk, tx_real_2.spend_auths[0].pk,
-                "same-epoch tx retry must derive a fresh one-time WOTS+C keypair via auth_nonce"
-            );
-
-            //    (c) Diversified addresses MUST be unlinkable (distinct diversifier AND spend_tag)
-            //        and Bech32m checksum (`penumbra21...`) MUST catch 1-char typos!
-            let addr0 = alice.address(0);
-            let addr1 = alice.address(1);
-            assert_ne!(addr0.diversifier, addr1.diversifier);
-            assert_ne!(addr0.spend_tag, addr1.spend_tag, "diversified addresses must not share spend_tag");
-            assert!(alice.owns_address(&addr0) && alice.owns_address(&addr1));
-            assert!(!bob.owns_address(&addr0));
-            let b32 = addr0.to_bech32m_string();
-            assert!(b32.starts_with("penumbra21"), "expected penumbra21 Bech32m, got {b32}");
-            assert_eq!(crate::keys::PqAddress::from_penumbra2_string(&b32), Some(addr0));
-            let mut typo = b32.clone().into_bytes();
-            let last = typo.len() - 1;
-            typo[last] = if typo[last] == b'q' { b'p' } else { b'q' };
-            assert_eq!(
-                crate::keys::PqAddress::from_penumbra2_string(&String::from_utf8(typo).unwrap()),
-                None,
-                "Bech32m checksum must reject 1-char typo"
-            );
-
-            eprintln!(
-                "[GATE-1 {profile:?}] real1={:.1}ms ({}B) real2={:.1}ms bound-R1CS+diversified+WOTS-nonce=VERIFIED",
-                m1.prove_ms, m1.proof_bytes, m2.prove_ms
-            );
+    /// ATTACK: "upgrade" v1 funds that were never owned: PoolMigrateIn with a made-up
+    /// penumbra-1 nullifier, produced by the honest wallet prover.
+    /// The sound migration path end to end on the v2 side: the block driver mints the note
+    /// queued by a penumbra-1 migration withdrawal (same rseed derivation as `pd`), and the
+    /// owner spends it with a v2 proof.
+    #[test]
+    fn migrated_note_is_spendable_by_its_owner() {
+        let alice = PqSpendKey::from_seed([0x51u8; 32]);
+        let bob = PqSpendKey::from_seed([0x52u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        // a UM note and an IBC-USDC note, minted exactly as pd's driver mints them
+        for (seq, denom, amt) in [(0u64, "upenumbra", 5_000u64), (1, "transfer/channel-2/uusdc", 7_000)] {
+            let note = crate::pool::migration_note(seq, denom, amt, alice.address(0));
+            let pos = pool.consensus_mint_migration(seq, note.commitment()).unwrap();
+            assert!(pool.consensus_mint_migration(seq, note.commitment()).is_err(), "seq replay");
+            // spent with outputs named by the same raw denom (what the wallet stores)
+            let asset = asset_id_from_denom(denom);
+            let plan = PqTransactionPlan {
+                epoch: 0,
+                spends: vec![SpendPlan { note, position: pos }],
+                outputs: vec![
+                    PqNote::new(asset, amt - 1_000, bob.address(0), [1u8; 32]),
+                    PqNote::new(asset, 1_000, alice.address(1), [2u8; 32]),
+                ],
+                swaps: vec![],
+                external_flows: vec![],
+            };
+            let (tx, _) = PqTxProver::new().prove_tx(&plan, &pool.state_tree, &alice).unwrap();
+            pool.apply_tx(&tx).expect("owner spends the migrated note");
+            assert!(PqTxProver::new().prove_tx(&plan, &pool.state_tree, &bob).is_err());
         }
+    }
+
+    /// A public IbcV1Mint naming the migration channel could squat the next migration sequence
+    /// number and make the consensus mint fail after the user burned on penumbra-1.
+    #[test]
+    fn migration_channel_cannot_be_squatted() {
+        let um = asset_id_from_denom("upenumbra");
+        let mallory = PqSpendKey::from_seed([0x5au8; 32]);
+        let mut pool = PqShieldedPool::new();
+        let note = PqNote::new(um, 1, mallory.address(0), [3u8; 32]);
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![],
+            outputs: vec![note],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::IbcV1Mint {
+                channel_id: crate::pool::PQ_MIGRATION_CHANNEL.to_string(),
+                packet_seq: 0,
+                denom: "upenumbra".into(),
+                asset_id: um,
+                amount: 1,
+                sender: "mallory".into(),
+            }],
+        };
+        let (tx, _) = PqTxProver::new().prove_tx(&plan, &pool.state_tree, &mallory).unwrap();
+        assert!(pool.apply_tx(&tx).is_err(), "public flow squatted the migration channel");
+        // the real consensus mint for seq 0 still goes through
+        assert!(pool.consensus_mint_migration(0, PqNote::new(um, 5, mallory.address(1), [4u8; 32]).commitment()).is_ok());
+    }
+
+    /// Public `PoolMigrateIn` is refused: migration value only enters through the consensus
+    /// mint queued by a verified penumbra-1 burn (`Ics20Withdrawal` on the migration channel).
+    #[test]
+    fn attack_migrate_without_v1_funds() {
+        let um = asset_id_from_denom("upenumbra");
+        let mallory = PqSpendKey::from_seed([0x67u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        pool.set_turnstile_cap(um, 1_000_000_000);
+        let amount = 500_000_000u64;
+        let note = PqNote::new(um, amount, mallory.address(0), [0x78u8; 32]);
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![],
+            outputs: vec![note],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                asset_id: um,
+                amount,
+                penumbra1_nullifier: [0xEEu8; 32], // never existed on penumbra-1
+            }],
+        };
+        let (tx, _) = PqTxProver::new().prove_tx(&plan, &pool.state_tree, &mallory).unwrap();
+        let applied = pool.apply_tx(&tx);
+        eprintln!("pool accepts migration backed by a made-up v1 nullifier: {}", applied.is_ok());
+        assert!(applied.is_err(), "VULNERABLE: migrated {amount} with no penumbra-1 funds");
     }
 }

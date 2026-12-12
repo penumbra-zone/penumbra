@@ -14,6 +14,13 @@ import "penumbra/crypto/tct/v1/tct.proto";
 message ShieldedPoolParameters {
   FmdParameters fixed_fmd_params = 1 [deprecated = true];
   FmdMetaParameters fmd_meta_params = 2;
+  // Last block height at which penumbra-1 -> penumbra-2 migration withdrawals are accepted
+  // (0 = no deadline). Set by governance parameter change.
+  uint64 pq_migration_deadline_height = 3;
+  // When true, penumbra-2 nodes refuse public transactions that mint bridged value
+  // (FrostBridgeMint, IbcV1Mint, IbcV1TimeoutRefund, IbcV2EvmMint) on every network. Deposits
+  // verified by consensus still mint. Set by governance parameter change.
+  bool pq_public_bridge_mints_frozen = 4;
 }
 
 // Genesis data for the shielded pool component.

@@ -3555,12 +3555,26 @@ impl serde::Serialize for ShieldedPoolParameters {
         if self.fmd_meta_params.is_some() {
             len += 1;
         }
+        if self.pq_migration_deadline_height != 0 {
+            len += 1;
+        }
+        if self.pq_public_bridge_mints_frozen {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("penumbra.core.component.shielded_pool.v1.ShieldedPoolParameters", len)?;
         if let Some(v) = self.fixed_fmd_params.as_ref() {
             struct_ser.serialize_field("fixedFmdParams", v)?;
         }
         if let Some(v) = self.fmd_meta_params.as_ref() {
             struct_ser.serialize_field("fmdMetaParams", v)?;
+        }
+        if self.pq_migration_deadline_height != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("pqMigrationDeadlineHeight", ToString::to_string(&self.pq_migration_deadline_height).as_str())?;
+        }
+        if self.pq_public_bridge_mints_frozen {
+            struct_ser.serialize_field("pqPublicBridgeMintsFrozen", &self.pq_public_bridge_mints_frozen)?;
         }
         struct_ser.end()
     }
@@ -3576,12 +3590,18 @@ impl<'de> serde::Deserialize<'de> for ShieldedPoolParameters {
             "fixedFmdParams",
             "fmd_meta_params",
             "fmdMetaParams",
+            "pq_migration_deadline_height",
+            "pqMigrationDeadlineHeight",
+            "pq_public_bridge_mints_frozen",
+            "pqPublicBridgeMintsFrozen",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             FixedFmdParams,
             FmdMetaParams,
+            PqMigrationDeadlineHeight,
+            PqPublicBridgeMintsFrozen,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -3606,6 +3626,8 @@ impl<'de> serde::Deserialize<'de> for ShieldedPoolParameters {
                         match value {
                             "fixedFmdParams" | "fixed_fmd_params" => Ok(GeneratedField::FixedFmdParams),
                             "fmdMetaParams" | "fmd_meta_params" => Ok(GeneratedField::FmdMetaParams),
+                            "pqMigrationDeadlineHeight" | "pq_migration_deadline_height" => Ok(GeneratedField::PqMigrationDeadlineHeight),
+                            "pqPublicBridgeMintsFrozen" | "pq_public_bridge_mints_frozen" => Ok(GeneratedField::PqPublicBridgeMintsFrozen),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -3627,6 +3649,8 @@ impl<'de> serde::Deserialize<'de> for ShieldedPoolParameters {
             {
                 let mut fixed_fmd_params__ = None;
                 let mut fmd_meta_params__ = None;
+                let mut pq_migration_deadline_height__ = None;
+                let mut pq_public_bridge_mints_frozen__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::FixedFmdParams => {
@@ -3641,6 +3665,20 @@ impl<'de> serde::Deserialize<'de> for ShieldedPoolParameters {
                             }
                             fmd_meta_params__ = map_.next_value()?;
                         }
+                        GeneratedField::PqMigrationDeadlineHeight => {
+                            if pq_migration_deadline_height__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pqMigrationDeadlineHeight"));
+                            }
+                            pq_migration_deadline_height__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::PqPublicBridgeMintsFrozen => {
+                            if pq_public_bridge_mints_frozen__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pqPublicBridgeMintsFrozen"));
+                            }
+                            pq_public_bridge_mints_frozen__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -3649,6 +3687,8 @@ impl<'de> serde::Deserialize<'de> for ShieldedPoolParameters {
                 Ok(ShieldedPoolParameters {
                     fixed_fmd_params: fixed_fmd_params__,
                     fmd_meta_params: fmd_meta_params__,
+                    pq_migration_deadline_height: pq_migration_deadline_height__.unwrap_or_default(),
+                    pq_public_bridge_mints_frozen: pq_public_bridge_mints_frozen__.unwrap_or_default(),
                 })
             }
         }

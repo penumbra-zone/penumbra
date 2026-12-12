@@ -39,6 +39,8 @@ pub enum PqSubcmd {
     Address,
     /// Show local `penumbra-2` shielded balances.
     Balance,
+    /// Pick up notes minted on `penumbra-2` for this wallet's `penumbra-1` migration burns.
+    Sync,
     /// Query live Simplex BFT + ZODA + Tachyon status from `pd pq-devnet`.
     Status,
     /// Migrate value from frozen `penumbra-1` into `penumbra-2` via the audited turnstile.
@@ -223,29 +225,37 @@ struct SubmitTxResp {
 }
 
 fn encode_address(a: &PqAddress) -> String {
-    let mut b = [0u8; 32];
-    b[..16].copy_from_slice(&a.diversifier);
-    b[16..32].copy_from_slice(&a.spend_tag);
-    format!("penumbra2_{}", hex::encode(b))
+    a.to_penumbra2_string()
 }
 
 fn decode_address(s: &str) -> Result<PqAddress> {
+    if let Some(a) = PqAddress::from_penumbra2_string(s) {
+        return Ok(a);
+    }
     let raw = s.strip_prefix("penumbra2_").unwrap_or(s);
-    let b = hex_decode_32(raw).map_err(|e| anyhow!("{e}"))?;
-    let mut diversifier = [0u8; 16];
-    let mut spend_tag = [0u8; 16];
-    diversifier.copy_from_slice(&b[..16]);
-    spend_tag.copy_from_slice(&b[16..32]);
-    Ok(PqAddress {
-        diversifier,
-        spend_tag,
-    })
+    let b = hex::decode(raw).map_err(|e| anyhow!("{e}"))?;
+    PqAddress::from_bytes(&b).ok_or_else(|| anyhow!("invalid penumbra2 address"))
 }
 
 fn random_32() -> [u8; 32] {
     let mut out = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut out);
     out
+}
+
+#[derive(Deserialize)]
+struct MigrateInfoDto {
+    #[serde(default)]
+    minted: Vec<MigrationMintDto>,
+}
+
+#[derive(Deserialize)]
+struct MigrationMintDto {
+    seq: u64,
+    denom: String,
+    amount: String,
+    receiver: String,
+    position: u64,
 }
 
 async fn get_status(client: &reqwest::Client, rpc: &str) -> Result<StatusDto> {
@@ -349,6 +359,46 @@ impl PqCmd {
                 let wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
                 println!("{}", serde_json::to_string_pretty(&wf.balances())?);
             }
+            PqSubcmd::Sync => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let info: MigrateInfoDto = client
+                    .get(format!("{}/migrate/info", self.rpc))
+                    .send()
+                    .await
+                    .context("GET /migrate/info")?
+                    .error_for_status()?
+                    .json()
+                    .await
+                    .context("parse /migrate/info")?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                // every address handed out so far (`pq migrate` takes a fresh one each time)
+                let ours: Vec<PqAddress> = (0..wf.next_diversifier.max(1)).map(|d| sk.address(d)).collect();
+                let mut found = Vec::new();
+                for m in &info.minted {
+                    let Some(addr) = ours.iter().find(|a| encode_address(a) == m.receiver) else {
+                        continue;
+                    };
+                    if wf.notes.iter().any(|tn| tn.position == m.position) {
+                        continue;
+                    }
+                    let amount: u64 = m.amount.parse().with_context(|| format!("amount {}", m.amount))?;
+                    let note = penumbra_pq_pool::pool::migration_note(m.seq, &m.denom, amount, addr.clone());
+                    // the node's tree must hold exactly this note at that position, or it is unspendable
+                    let (anchor, _, path) = get_witness(&client, &self.rpc, m.position).await?;
+                    if !path.verify(&note.commitment(), &anchor) {
+                        bail!("migration seq {} at position {}: the node's tree does not hold the expected note", m.seq, m.position);
+                    }
+                    wf.record_note(&m.denom, note, m.position);
+                    found.push(serde_json::json!({ "seq": m.seq, "denom": m.denom, "amount": m.amount, "position": m.position }));
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                if as_json {
+                    println!("{}", serde_json::json!({ "synced": found, "balances": wf.balances() }));
+                } else {
+                    println!("[pcli pq sync] {} new migrated note(s)", found.len());
+                    println!("{}", serde_json::to_string_pretty(&wf.balances())?);
+                }
+            }
             PqSubcmd::Status => {
                 let st = get_status(&client, &self.rpc).await?;
                 let mut val = st.rest;
@@ -360,39 +410,22 @@ impl PqCmd {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             }
             PqSubcmd::Migrate { asset, amount } => {
+                // Migration burns value on penumbra-1 with an Ics20Withdrawal on the reserved
+                // penumbra-2 channel; penumbra-1 verifies the spends and the chain mints the v2
+                // note by consensus. A public PoolMigrateIn is refused by every node.
                 let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
-                let st = get_status(&client, &self.rpc).await?;
-                let anchor = hex_decode_32(&st.anchor_root).map_err(|e| anyhow!("{e}"))?;
-                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
                 let addr = wf.next_address().map_err(|e| anyhow!("{e}"))?;
-                let note = PqNote::new(asset_id_from_denom(asset), *amount, addr, random_32());
-                let plan = PqTransactionPlan {
-                    epoch: st.epoch,
-                    spends: vec![],
-                    outputs: vec![note.clone()],
-                    swaps: vec![],
-                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
-                        asset_id: asset_id_from_denom(asset),
-                        amount: *amount,
-                        penumbra1_nullifier: random_32(),
-                    }],
-                };
-                let (tx, pm) = PqTxProver::with_profile(profile)
-                    .prove_tx_with_witnesses(&plan, anchor, &[], &sk)
-                    .map_err(|e| anyhow!("{e}"))?;
-                let res = submit_tx(&client, &self.rpc, &tx).await?;
-                wf.record_note(asset, note, res.first_output_pos);
                 wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let cmd = format!(
+                    "pcli tx withdraw --channel {} --to {} {amount}{asset}",
+                    u64::MAX,
+                    addr.to_penumbra2_string()
+                );
                 if as_json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "action": "migrate", "height": res.height, "epoch": res.epoch, "asset": asset, "amount": amount, "pos": res.first_output_pos, "prove_ms": pm.prove_ms, "block_ms": res.block_ms })
-                    );
+                    println!("{}", serde_json::json!({ "action": "migrate", "run": cmd }));
                 } else {
-                    println!(
-                        "[pcli pq migrate] OK height={} epoch={} +{amount} {asset} pos={} prove={:.1}ms block={:.1}ms proof={:.1}KB ({profile:?})",
-                        res.height, res.epoch, res.first_output_pos, pm.prove_ms, res.block_ms, pm.proof_bytes as f64 / 1024.0
-                    );
+                    println!("[pcli pq migrate] burn on penumbra-1 and mint on penumbra-2 by running:\n  {cmd}");
+                    println!("then, once penumbra-2 has minted it: pcli pq sync");
                 }
             }
             PqSubcmd::FrostMint {

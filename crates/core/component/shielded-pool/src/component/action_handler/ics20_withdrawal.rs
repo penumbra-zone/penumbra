@@ -13,6 +13,11 @@ impl<HI: HostInterface> Ics20WithdrawalWithHandler<HI> {
     }
 
     pub async fn check_historical<S: StateRead + 'static>(&self, state: Arc<S>) -> Result<()> {
+        // penumbra-2 migration does not send an IBC packet, so it does not depend on the
+        // outbound ICS-20 switch
+        if crate::component::transfer::is_pq_migration(self.action()) {
+            return Ok(());
+        }
         ensure!(
             state
                 .get_ibc_params()

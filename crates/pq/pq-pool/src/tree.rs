@@ -15,15 +15,13 @@ pub const MAX_TREE_LEAVES: u64 = 1u64 << TREE_DEPTH;
 
 #[inline]
 fn hash_pair(left: &Hash32, right: &Hash32) -> Hash32 {
-    let mut buf = [0u8; 64];
-    buf[..32].copy_from_slice(left);
-    buf[32..].copy_from_slice(right);
-    blake3_hash(b"penumbra2-merkle-node", &buf)
+    // v2: Vision-4 MMO compression, recomputed in-circuit
+    crate::vision::compress_bytes(left, right)
 }
 
 fn empty_hashes() -> [Hash32; TREE_DEPTH + 1] {
     let mut h = [[0u8; 32]; TREE_DEPTH + 1];
-    h[0] = blake3_hash(b"penumbra2-empty-leaf", &[]);
+    h[0] = crate::vision::digest_to_bytes(crate::tx_circuit::empty_leaf());
     for lvl in 1..=TREE_DEPTH {
         h[lvl] = hash_pair(&h[lvl - 1], &h[lvl - 1]);
     }

@@ -496,12 +496,28 @@ struct PoolMigrateReceiptDto {
     timestamp_ms: u64,
 }
 
+/// A consensus mint for a penumbra-1 migration. The recipient rebuilds its note from these
+/// fields: `rseed = BLAKE3("penumbra2-ibc-mint-rseed", "<channel>:<seq>:false:<amount>")`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct MigrationMintDto {
+    channel: String,
+    seq: u64,
+    denom: String,
+    /// decimal string: amounts exceed JavaScript's 2^53 safe-integer range
+    amount: String,
+    receiver: String,
+    position: u64,
+    height: u64,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 struct PoolMigrateInfoResponse {
     epoch: u64,
     anchor_root: String,
     assets: Vec<TurnstileAssetDto>,
     recent: Vec<PoolMigrateReceiptDto>,
+    /// consensus mints from penumbra-1 migration withdrawals (newest first)
+    minted: Vec<MigrationMintDto>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -742,6 +758,8 @@ struct PqBridgeState {
     evm_next_seq: u64,
     migration_receipts: Vec<PoolMigrateReceiptDto>,
     migration_seq: u64,
+    /// penumbra-1 → penumbra-2 migrations minted by consensus (newest first, bounded).
+    migration_mints: Vec<MigrationMintDto>,
     launchpad: TokenLaunchpad,
     perps: ShieldedPerpEngine,
     margin: LendingMarginEngine,
@@ -2347,6 +2365,7 @@ async fn handle_migrate_info(
         anchor_root: hex::encode(g.pool.state_tree.root()),
         assets,
         recent: g.migration_receipts.clone(),
+        minted: g.migration_mints.clone(),
     }))
 }
 
@@ -2363,6 +2382,15 @@ async fn handle_migrate_pool(
     State(st): State<PqHttpState>,
     Json(req): Json<PoolMigrateRequest>,
 ) -> std::result::Result<Json<PoolMigrateReceiptDto>, (StatusCode, String)> {
+    // This devnet helper minted v2 notes behind an optional, unlinked v1 burn and to keys
+    // derived from the public recipient string. Migration now goes through penumbra-1:
+    // an Ics20Withdrawal on the penumbra-2 migration channel, minted by consensus.
+    let _ = (&st, &req);
+    return Err((
+        StatusCode::GONE,
+        "use a penumbra-1 Ics20Withdrawal on channel-18446744073709551615 to your penumbra2_ address".to_string(),
+    ));
+    #[allow(unreachable_code)]
     if req.items.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "select at least one asset to migrate".to_string()));
     }
@@ -5446,6 +5474,11 @@ pub async fn run_simplex_node(
     .map_err(|e| anyhow!("bitcoin QR frost DKG: {e}"))?;
 
     let pq_state_path = data_dir.join("pq_pool_state.postcard");
+    let migration_mints_path = data_dir.join("pq_migration_mints.json");
+    let restored_migration_mints: Vec<MigrationMintDto> = std::fs::read(&migration_mints_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     let mainnet_mode = is_mainnet_mode(&chain_id);
     let mut pq_pool = match std::fs::read(&pq_state_path)
         .ok()
@@ -6366,6 +6399,7 @@ pub async fn run_simplex_node(
         evm_next_seq: 0,
         migration_receipts: Vec::new(),
         migration_seq: 0,
+        migration_mints: restored_migration_mints,
         launchpad,
         perps,
         margin,
@@ -6527,13 +6561,28 @@ pub async fn run_simplex_node(
                         }
                     }
                     Err(e) => {
+                        // full cause chain: the outer context alone ("failed to deliver
+                        // transaction") does not say which check refused it
+                        let msg = format!("{e:#}");
+                        tracing::warn!(error = %msg, "penumbra-1 transaction rejected");
                         if let Some(r) = reply {
-                            let _ = r.send(Err(e.to_string()));
+                            let _ = r.send(Err(msg));
                         }
                     }
                 }
             }
 
+            // Governance switch (shieldedPoolParams.pqPublicBridgeMintsFrozen): refuse public
+            // bridge/IBC mint flows on every network. Consensus-verified deposit mints are unaffected.
+            let public_bridge_mints_frozen = {
+                use penumbra_sdk_shielded_pool::component::StateReadExt as _;
+                driver_storage
+                    .latest_snapshot()
+                    .get_shielded_pool_params()
+                    .await
+                    .map(|p| p.pq_public_bridge_mints_frozen)
+                    .unwrap_or(false)
+            };
             // 2. Execute penumbra-2 PQ transactions (Ligerito HVZK + 272 B WOTS+C) & route PQ swaps into real DEX!
             let mut pq_results: Vec<(oneshot::Sender<PqSubmitTxResponse>, Result<(u64, usize), String>)> =
                 Vec::with_capacity(pq_batch.len());
@@ -6552,11 +6601,14 @@ pub async fn run_simplex_node(
                             match postcard::from_bytes::<PqTransaction>(&item.tx_bytes) {
                                 Ok(pq_tx) => {
                                     let out_count = pq_tx.body.output_commitments.len();
-                                    let apply_policy = if mainnet_mode {
+                                    let mut apply_policy = if mainnet_mode {
                                         penumbra_pq_pool::TxApplyPolicy::mainnet()
                                     } else {
                                         penumbra_pq_pool::TxApplyPolicy::devnet()
                                     };
+                                    if public_bridge_mints_frozen {
+                                        apply_policy.allow_privileged_mints = false;
+                                    }
                                     match g.pool.apply_tx_with_policy(&pq_tx, apply_policy) {
                                         Ok(_) => {
                                             if !item.encrypted_memos.is_empty() {
@@ -6927,11 +6979,13 @@ pub async fn run_simplex_node(
             // 2c. Drain inbound ICS-20 PQ mints/refunds queued by `transfer.rs` (`pq_pool/ibc_v1_mints/*`)
             // and directly insert the shielded PQ notes into `PqShieldedPool.state_tree`!
             let mut drained_ibc_mints = 0usize;
+            let mut migration_mints_dirty = false;
+            let mut requeue: Vec<serde_json::Value> = Vec::new();
             if let Ok(queued_mints) = app.drain_pq_ibc_v1_mints().await {
                 if !queued_mints.is_empty() {
                     if let Ok(mut bg) = driver_bridge.lock() {
                         for q in queued_mints {
-                            let ch = q.get("channel_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let ch = q.get("channel_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let seq = q.get("packet_seq").and_then(|v| v.as_u64()).unwrap_or(0);
                             let denom = q.get("denom").and_then(|v| v.as_str()).unwrap_or("");
                             let amt = q
@@ -6941,29 +6995,59 @@ pub async fn run_simplex_node(
                                 .unwrap_or(0);
                             let recv = q.get("receiver").and_then(|v| v.as_str()).unwrap_or("");
                             let is_refund = q.get("is_refund").and_then(|v| v.as_bool()).unwrap_or(false);
-                            if amt > 0 {
-                                if let Some(pq_addr) = penumbra_pq_pool::PqAddress::from_penumbra2_string(recv) {
-                                    let rseed = blake3_hash(
-                                        b"penumbra2-ibc-mint-rseed",
-                                        format!("{ch}:{seq}:{is_refund}:{amt}").as_bytes(),
-                                    );
-                                    let note = penumbra_pq_pool::PqNote::new(
-                                        asset_id_from_denom(denom),
-                                        amt,
-                                        pq_addr,
-                                        rseed,
-                                    );
-                                    if bg
-                                        .pool
-                                        .consensus_mint_ibc_note(ch, seq, note.commitment(), is_refund)
-                                        .is_ok()
-                                    {
-                                        drained_ibc_mints += 1;
+                            let is_migration = ch == penumbra_pq_pool::pool::PQ_MIGRATION_CHANNEL;
+                            let minted = amt > 0
+                                && match penumbra_pq_pool::PqAddress::from_penumbra2_string(recv) {
+                                    Some(pq_addr) => {
+                                        let note = penumbra_pq_pool::pool::ibc_mint_note(
+                                            &ch, seq, is_refund, denom, amt, pq_addr,
+                                        );
+                                        match bg.pool.consensus_mint_ibc_note(&ch, seq, note.commitment(), is_refund) {
+                                            Ok(position) => {
+                                                if is_migration {
+                                                    bg.migration_mints.insert(
+                                                        0,
+                                                        MigrationMintDto {
+                                                            channel: ch.clone(),
+                                                            seq,
+                                                            denom: denom.to_string(),
+                                                            amount: amt.to_string(),
+                                                            receiver: recv.to_string(),
+                                                            position,
+                                                            height: next_height,
+                                                        },
+                                                    );
+                                                    migration_mints_dirty = true;
+                                                }
+                                                true
+                                            }
+                                            Err(_) => false,
+                                        }
                                     }
-                                }
+                                    None => false,
+                                };
+                            if minted {
+                                drained_ibc_mints += 1;
+                            } else if is_migration {
+                                // v1 value is already burned: never drop a migration mint
+                                tracing::error!(channel = %ch, seq, "penumbra-1 migration mint failed; requeued");
+                                requeue.push(q);
                             }
                         }
                     }
+                }
+            }
+            if migration_mints_dirty {
+                if let Ok(bg) = driver_bridge.lock() {
+                    // lookup index for wallets (seq, position); not consensus state
+                    if let Ok(bytes) = serde_json::to_vec(&bg.migration_mints) {
+                        persist_pq_pool_fsync(&migration_mints_path, &bytes);
+                    }
+                }
+            }
+            for q in &requeue {
+                if let Err(e) = app.requeue_pq_ibc_v1_mint(q) {
+                    tracing::error!(?e, "failed to requeue penumbra-1 migration mint");
                 }
             }
 

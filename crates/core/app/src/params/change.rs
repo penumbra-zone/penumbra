@@ -95,7 +95,12 @@ impl AppParameters {
                     outbound_ics20_transfers_enabled: _,
                 },
             sct_params: SctParameters { epoch_duration },
-            shielded_pool_params: ShieldedPoolParameters { fmd_meta_params: _ },
+            shielded_pool_params:
+                ShieldedPoolParameters {
+                    fmd_meta_params: _,
+                    pq_migration_deadline_height: _,
+                    pq_public_bridge_mints_frozen: _,
+                },
             stake_params:
                 StakeParameters {
                     active_validator_limit,
@@ -198,6 +203,8 @@ impl AppParameters {
             shielded_pool_params:
                 ShieldedPoolParameters {
                     fmd_meta_params: fmd_meta,
+                    pq_migration_deadline_height: _,
+                    pq_public_bridge_mints_frozen: _,
                 },
             stake_params:
                 StakeParameters {
@@ -349,5 +356,44 @@ mod tests {
             err.to_string().contains("FMD grace period"),
             "unexpected error: {err}"
         );
+    }
+
+    /// The penumbra-1 -> penumbra-2 migration deadline is set by an ordinary governance
+    /// parameter-change proposal.
+    #[test]
+    fn governance_can_set_the_pq_migration_deadline() {
+        use penumbra_sdk_governance::change::EncodedParameter;
+        let mut params = AppParameters::default();
+        params.chain_id = "penumbra-test".to_string();
+        assert_eq!(params.shielded_pool_params.pq_migration_deadline_height, 0);
+        let change = ParameterChange {
+            changes: vec![EncodedParameter {
+                component: "shieldedPoolParams".to_string(),
+                key: "pqMigrationDeadlineHeight".to_string(),
+                value: "\"1234567\"".to_string(),
+            }],
+            preconditions: vec![],
+        };
+        let new_params = change.apply_changes(params).expect("parameter change applies");
+        assert_eq!(new_params.shielded_pool_params.pq_migration_deadline_height, 1_234_567);
+    }
+
+    /// Governance can freeze public bridge mints on penumbra-2.
+    #[test]
+    fn governance_can_freeze_public_bridge_mints() {
+        use penumbra_sdk_governance::change::EncodedParameter;
+        let mut params = AppParameters::default();
+        params.chain_id = "penumbra-test".to_string();
+        assert!(!params.shielded_pool_params.pq_public_bridge_mints_frozen);
+        let change = ParameterChange {
+            changes: vec![EncodedParameter {
+                component: "shieldedPoolParams".to_string(),
+                key: "pqPublicBridgeMintsFrozen".to_string(),
+                value: "true".to_string(),
+            }],
+            preconditions: vec![],
+        };
+        let new_params = change.apply_changes(params).expect("parameter change applies");
+        assert!(new_params.shielded_pool_params.pq_public_bridge_mints_frozen);
     }
 }
