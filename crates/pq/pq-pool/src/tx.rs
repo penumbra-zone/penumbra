@@ -118,6 +118,8 @@ pub enum PqPoolError {
     },
     #[error("DexSwapClaim references an unrecorded batch swap output")]
     UnknownSwapOutput,
+    #[error("{0}")]
+    ComputeRejected(String),
 }
 
 /// Public swap input matching live `penumbra-1` `Swap::Body` (`delta_1_i`, `delta_2_i`).
@@ -398,6 +400,50 @@ pub enum ExternalValueFlow {
     },
     /// Explicit transaction fee paid in public visible balance.
     Fee { asset_id: AssetId, amount: u64 },
+    // ---- compute credits (`compute.rs`); appended so earlier variant indices stay stable ----
+    /// Register a compute provider: bond UM, receive provider NFT seq 0.
+    ComputeProviderRegister { provider_id: Hash32, um_asset_id: AssetId, bond_um: u64, provider_nft_id: AssetId },
+    /// Register a SKU (provider x open-source model x fixed price): provider NFT seq n -> n+1.
+    ComputeSkuRegister {
+        provider_id: Hash32,
+        provider_nft_in: AssetId,
+        provider_nft_out: AssetId,
+        sku_id: Hash32,
+        model_id: Hash32,
+        credit_asset_id: AssetId,
+        ai_tokens_per_credit: u64,
+        price_um: u64,
+        capacity_per_epoch: u64,
+    },
+    /// Mint credits at the SKU's fixed price (UM stays in the pool as backing).
+    ComputeCreditMint { sku_id: Hash32, um_asset_id: AssetId, credit_asset_id: AssetId, credits: u64, um_paid: u64 },
+    /// Refund credits for their backing UM at the same fixed price.
+    ComputeCreditRefund { sku_id: Hash32, credit_asset_id: AssetId, um_asset_id: AssetId, credits: u64, um_out: u64 },
+    /// Lock credits in a PayWord channel to the SKU's provider; mints the channel NFT.
+    ComputeChannelOpen {
+        channel_id: Hash32,
+        sku_id: Hash32,
+        credit_asset_id: AssetId,
+        credits: u64,
+        hash_root: Hash32,
+        expiry_height: u64,
+        channel_nft_id: AssetId,
+    },
+    /// Provider settles a channel with the deepest revealed preimage and is paid `units * price` UM.
+    ComputeChannelSettle {
+        channel_id: Hash32,
+        provider_id: Hash32,
+        provider_nft_in: AssetId,
+        provider_nft_out: AssetId,
+        preimage: Hash32,
+        units: u64,
+        um_asset_id: AssetId,
+        um_out: u64,
+    },
+    /// Channel NFT holder takes back the unsettled credits (after settlement or expiry).
+    ComputeChannelClose { channel_id: Hash32, channel_nft_id: AssetId, credit_asset_id: AssetId, credits_back: u64 },
+    /// Provider with no outstanding credits burns its NFT and takes its bond back.
+    ComputeProviderExit { provider_id: Hash32, provider_nft_in: AssetId, um_asset_id: AssetId, bond_um: u64 },
 }
 
 /// Private witness for a non-spending zero-knowledge `GovernanceDelegatorVote` action.
@@ -1051,6 +1097,26 @@ fn compute_and_check_balance(
                 *entry = entry
                     .checked_sub(*amount as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            f @ (ExternalValueFlow::ComputeProviderRegister { .. }
+            | ExternalValueFlow::ComputeSkuRegister { .. }
+            | ExternalValueFlow::ComputeCreditMint { .. }
+            | ExternalValueFlow::ComputeCreditRefund { .. }
+            | ExternalValueFlow::ComputeChannelOpen { .. }
+            | ExternalValueFlow::ComputeChannelSettle { .. }
+            | ExternalValueFlow::ComputeChannelClose { .. }
+            | ExternalValueFlow::ComputeProviderExit { .. }) => {
+                if !crate::compute::compute_flow_static_ok(f) {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                for (asset, amount, inflow) in crate::compute::compute_flow_items(f).unwrap_or_default() {
+                    if amount == 0 {
+                        return Err(PqPoolError::ZeroAmountFlow);
+                    }
+                    let entry = visible.entry(asset).or_default();
+                    *entry = if inflow { entry.checked_add(amount as i128) } else { entry.checked_sub(amount as i128) }
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
             }
         }
     }
@@ -1846,6 +1912,26 @@ pub fn verify_tx_independent_with_min_profile(
                     .checked_sub(*amount as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
+            f @ (ExternalValueFlow::ComputeProviderRegister { .. }
+            | ExternalValueFlow::ComputeSkuRegister { .. }
+            | ExternalValueFlow::ComputeCreditMint { .. }
+            | ExternalValueFlow::ComputeCreditRefund { .. }
+            | ExternalValueFlow::ComputeChannelOpen { .. }
+            | ExternalValueFlow::ComputeChannelSettle { .. }
+            | ExternalValueFlow::ComputeChannelClose { .. }
+            | ExternalValueFlow::ComputeProviderExit { .. }) => {
+                if !crate::compute::compute_flow_static_ok(f) {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
+                for (asset, amount, inflow) in crate::compute::compute_flow_items(f).unwrap_or_default() {
+                    if amount == 0 {
+                        return Err(PqPoolError::ZeroAmountFlow);
+                    }
+                    let entry = expected_vis.entry(asset).or_default();
+                    *entry = if inflow { entry.checked_add(amount as i128) } else { entry.checked_sub(amount as i128) }
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                }
+            }
         }
     }
     let expected_vec: Vec<(AssetId, i128)> = expected_vis.into_iter().filter(|(_, v)| *v != 0).collect();
@@ -2175,6 +2261,7 @@ pub fn public_flow_items(swaps: &[PqSwapBody], external_flows: &[ExternalValueFl
                         items.push((*asset_id, *amount, false));
                     }
                 }
+                f => items.extend(crate::compute::compute_flow_items(f).unwrap_or_default()),
             }
         }
 

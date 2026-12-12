@@ -873,6 +873,57 @@ struct PendingIbcRelay {
 }
 
 /// Atomically persist PQ pool state with `fsync` before rename so power loss never corrupts the snapshot.
+/// Public compute-credit market state: providers, SKUs (model, price, capacity, outstanding,
+/// backing) and open channels.
+async fn handle_compute_market(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st.bridge.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let m = &g.pool.compute;
+    let skus: Vec<_> = m
+        .skus
+        .values()
+        .map(|s| {
+            serde_json::json!({
+                "sku_id": hex::encode(s.sku_id),
+                "provider_id": hex::encode(s.provider_id),
+                "model_id": hex::encode(s.model_id),
+                "credit_denom": penumbra_pq_pool::compute::credit_denom(&s.sku_id),
+                "ai_tokens_per_credit": s.ai_tokens_per_credit,
+                "price_um": s.price_um,
+                "capacity_per_epoch": s.capacity_per_epoch,
+                "mint_cap": s.mint_cap(),
+                "outstanding": s.outstanding,
+                "backing_um": s.backing_um.to_string(),
+            })
+        })
+        .collect();
+    let providers: Vec<_> = m
+        .providers
+        .values()
+        .map(|p| serde_json::json!({
+            "provider_id": hex::encode(p.provider_id),
+            "nft_seq": p.nft_seq,
+            "bond_um": p.bond_um,
+            "skus": p.skus.iter().map(hex::encode).collect::<Vec<_>>(),
+            "exited": p.exited,
+        }))
+        .collect();
+    let channels: Vec<_> = m
+        .channels
+        .values()
+        .map(|c| serde_json::json!({
+            "channel_id": hex::encode(c.channel_id),
+            "sku_id": hex::encode(c.sku_id),
+            "credits": c.credits,
+            "hash_root": hex::encode(c.hash_root),
+            "expiry_height": c.expiry_height,
+            "settled_units": c.settled_units,
+        }))
+        .collect();
+    Ok(Json(serde_json::json!({ "height": m.height, "providers": providers, "skus": skus, "channels": channels })))
+}
+
 fn persist_pq_pool_fsync(path: &std::path::Path, bytes: &[u8]) {
     let tmp = path.with_extension("postcard.tmp");
     if let Ok(mut f) = std::fs::File::create(&tmp) {
@@ -5616,6 +5667,14 @@ pub async fn run_simplex_node(
         }
         None => PqShieldedPool::new(),
     };
+    let compute_state_path = data_dir.join("compute_market.postcard");
+    if let Ok(bytes) = std::fs::read(&compute_state_path) {
+        match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
+            Ok(m) => pq_pool.compute = m,
+            // never start an empty market over a file we could not read: credits would lose backing
+            Err(e) => anyhow::bail!("cannot decode {}: {e}", compute_state_path.display()),
+        }
+    }
     if mainnet_mode {
         pq_pool.min_security_profile = penumbra_pq_pool::SecurityProfile::Qrom128;
         if pq_pool.turnstile_window_bps == 0 {
@@ -6730,6 +6789,7 @@ pub async fn run_simplex_node(
                                     if public_bridge_mints_frozen {
                                         apply_policy.allow_privileged_mints = false;
                                     }
+                                    g.pool.compute.height = next_height;
                                     match g.pool.apply_tx_with_policy(&pq_tx, apply_policy) {
                                         Ok(_) => {
                                             if !item.encrypted_memos.is_empty() {
@@ -7277,6 +7337,7 @@ pub async fn run_simplex_node(
             // Update PQ bridge state & Tachyon epoch rollover (plus atomic disk flush when PQ state mutates!)
             let mut pq_epoch = 0u64;
             let mut pq_state_snapshot: Option<Vec<u8>> = None;
+            let mut compute_snapshot: Option<Vec<u8>> = None;
             if let Ok(mut bg) = driver_bridge.lock() {
                 let mut pq_mutated = !pq_results.is_empty() || drained_ibc_mints > 0;
                 if current_height % 16 == 0 {
@@ -7286,6 +7347,7 @@ pub async fn run_simplex_node(
                 pq_epoch = bg.pool.nullifiers.current_epoch;
                 if pq_mutated {
                     pq_state_snapshot = postcard::to_allocvec(&bg.pool).ok();
+                    compute_snapshot = postcard::to_allocvec(&bg.pool.compute).ok();
                 }
                 bg.height = current_height;
                 bg.view = view;
@@ -7316,6 +7378,11 @@ pub async fn run_simplex_node(
                 if bg.da_blocks.len() > 16 {
                     bg.da_blocks.remove(0);
                 }
+            }
+            // compute market first: a crash between the two writes leaves the market at least as
+            // new as the pool, never behind it
+            if let Some(bytes) = compute_snapshot {
+                persist_pq_pool_fsync(&compute_state_path, &bytes);
             }
             if let Some(bytes) = pq_state_snapshot {
                 persist_pq_pool_fsync(&pq_state_path, &bytes);
@@ -7636,6 +7703,7 @@ pub async fn run_simplex_node(
     let tm_http_state = pq_http_state.clone();
     let mut pq_router = Router::new()
         .route("/status", get(handle_pq_status))
+        .route("/compute/market", get(handle_compute_market))
         .route("/witness/:pos", get(handle_pq_witness))
         .route("/submit_tx", post(handle_pq_submit_tx))
         .route("/zoda_verify_latest", get(handle_pq_zoda_verify_latest))

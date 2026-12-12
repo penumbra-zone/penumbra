@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::opt::OutputFormat;
 
+mod compute;
+
 #[derive(Debug, clap::Args)]
 pub struct PqCmd {
     /// Override `penumbra-2` PQ wallet file path (defaults to `<pcli-home>/pq-wallet.json`).
@@ -30,6 +32,9 @@ pub struct PqCmd {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum PqSubcmd {
+    /// Compute credits: tokenized AI tokens (providers, SKUs, mint/refund, PayWord channels).
+    #[clap(subcommand)]
+    Compute(compute::ComputeCmd),
     /// Generate a fresh `penumbra-2` PQ wallet (32 B seed -> WOTS+C spend seed + nk).
     Init {
         #[clap(long)]
@@ -328,6 +333,9 @@ impl PqCmd {
         let client = reqwest::Client::new();
 
         match &self.subcmd {
+            PqSubcmd::Compute(cmd) => {
+                compute::exec(cmd, &client, &self.rpc, &wallet_path, profile).await?;
+            }
             PqSubcmd::Init { seed_hex } => {
                 let seed = match seed_hex {
                     Some(h) => hex_decode_32(h).map_err(|e| anyhow!("{e}"))?,

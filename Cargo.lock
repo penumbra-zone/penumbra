@@ -5408,6 +5408,7 @@ dependencies = [
 name = "penumbra-pq-pool"
 version = "2.1.1"
 dependencies = [
+ "hex",
  "ligerito",
  "ligerito-binary-fields",
  "ligerito-wots",

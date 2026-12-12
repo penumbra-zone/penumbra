@@ -298,6 +298,10 @@ pub struct PqShieldedPool {
     /// Minimum required Ligerito soundness profile (`Classical100` on devnet, `Qrom128` on mainnet).
     #[serde(default)]
     pub min_security_profile: SecurityProfile,
+    /// Compute-credit market (`compute.rs`). Not in this postcard layout: pd persists it in its own
+    /// file, so adding it does not break decoding of existing pool state.
+    #[serde(skip)]
+    pub compute: crate::compute::ComputeMarket,
 }
 
 impl Default for PqShieldedPool {
@@ -446,6 +450,7 @@ impl PqShieldedPool {
             spent_canonical_nullifiers: HashSet::new(),
             anchor_history,
             min_security_profile: SecurityProfile::Classical100,
+            compute: Default::default(),
         }
     }
 
@@ -569,6 +574,7 @@ impl PqShieldedPool {
                 spent_canonical_nullifiers: v5.spent_canonical_nullifiers,
                 anchor_history: v5.anchor_history,
                 min_security_profile: v5.min_security_profile,
+                compute: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -647,6 +653,7 @@ impl PqShieldedPool {
                 spent_canonical_nullifiers: v4.spent_canonical_nullifiers,
                 anchor_history: v4.anchor_history,
                 min_security_profile: v4.min_security_profile,
+                compute: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -719,6 +726,7 @@ impl PqShieldedPool {
                 spent_canonical_nullifiers: HashSet::new(),
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
+                compute: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -786,6 +794,7 @@ impl PqShieldedPool {
                 spent_canonical_nullifiers: HashSet::new(),
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
+                compute: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -846,6 +855,7 @@ impl PqShieldedPool {
                 spent_canonical_nullifiers: HashSet::new(),
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
+                compute: Default::default(),
             })
     }
 
@@ -865,6 +875,9 @@ impl PqShieldedPool {
         buf.extend_from_slice(&(self.syndicate_treasuries.len() as u64).to_le_bytes());
         buf.push(u8::from(self.legacy_v1_frozen));
         buf.push(u8::from(self.turnstile_breaker_tripped));
+        if let Some(c) = self.compute.commitment() {
+            buf.extend_from_slice(&c);
+        }
         crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &buf)
     }
 
@@ -1343,9 +1356,28 @@ impl PqShieldedPool {
                 _ => {}
             }
         }
+        // compute flows: checked in order against a scratch copy, so one tx can e.g. register a
+        // provider and its first SKU; committed below together with the rest of the tx
+        let mut compute_next: Option<crate::compute::ComputeMarket> = None;
+        if tx.body.external_flows.iter().any(|f| crate::compute::compute_flow_items(f).is_some()) {
+            let um = crate::keys::asset_id_from_denom("upenumbra");
+            let mut scratch = self.compute.clone();
+            for flow in &tx.body.external_flows {
+                if crate::compute::compute_flow_items(flow).is_some() {
+                    scratch
+                        .check(flow, &um)
+                        .map_err(|e| PqPoolError::ComputeRejected(e.to_string()))?;
+                    scratch.apply(flow);
+                }
+            }
+            compute_next = Some(scratch);
+        }
 
         // Commit nullifiers (both active epoch accumulator AND permanent canonical set), notes, etc.
         let effect_hash = tx.body.effect_hash();
+        if let Some(next) = compute_next {
+            self.compute = next;
+        }
         for &nf in &tx.body.nullifiers {
             self.nullifiers.insert(nf);
             self.spent_canonical_nullifiers.insert(nf);
