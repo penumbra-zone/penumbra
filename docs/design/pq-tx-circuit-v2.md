@@ -241,9 +241,18 @@ Measured proving (1-in-2-out): about 110 ms native, about 1.7 s in V8 WASM singl
 ## Out of scope / open
 
 - **Migration deadline:** see above.
-- **Zero-knowledge of the zerocheck.** Its round polynomials depend on the witness. Ligerito's HVZK
-  covers only the commitment and openings. A masked sumcheck is needed before claiming ZK. Four
-  random blinding gates is not an argument.
+- **Zero-knowledge of the zerocheck (implemented 2026-12-13, `penumbra2-r1cs-v3-hvzk`):**
+  1. Zerocheck rounds are masked by `H(X) = F(X) + ρ·R(X)` with characteristic-2 telescoping
+     polynomial `R(X) = Σ_l P_l(X_l) · Π_{k>l}(1 + X_k)` where `P_l(0) + P_l(1) = 0`, committed in
+     Ligerito's HVZK layout and opened via a 4th linear claim `R(r) = ρ^{-1}·(claim_m + eq(τ,r)·(a_r·b_r + c_r))`.
+  2. Final evaluations `(a_r, b_r, c_r)` are blinded to uniform `F^3` (`sd ≤ 3m/2^{128}`) by three
+     virtual blinding rows `(b_a, 0, 0)`, `(0, b_b, 0)`, `(b_u, b_v, b_u·b_v)` (`b_u ∈ F*`).
+  3. Ligerito's `initial_k` column-folding `eval_rounds` are blinded to uniform by `num_groups >= 2`
+     groups of 4 random `GF(2^32)` rows combined via `β_0..β_3` with independent Fiat-Shamir weights
+     `γ_{g,col}` (verified full rank `2k + 1` over `GF(2^128)` in `eval_rounds_mask_map_has_full_rank`).
+  Measured 1-in-2-out HVZK transfer (release): 16,119 constraints, 13,348 witness vars, `log 16`,
+  `165 KB` proof, ~211 ms native prove, ~30 ms native verify. Formal external proof audit still
+  required before mainnet cutover.
 - **WOTS one-time key reuse:** already mitigated. Each signing attempt derives a fresh key from a
   random `auth_nonce` (`derive_note_wots_with_nonce`).
 - **Custody:** keep a separate spend-auth signature (hardware-wallet signing without proving) or fold

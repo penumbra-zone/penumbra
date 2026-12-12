@@ -5705,23 +5705,58 @@ pub async fn run_simplex_node(
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     let mainnet_mode = is_mainnet_mode(&chain_id);
-    let mut pq_pool = match std::fs::read(&pq_state_path)
-        .ok()
-        .and_then(|bytes| PqShieldedPool::from_postcard_compat(&bytes))
-    {
-        Some(restored) => {
-            tracing::info!(
-                path = %pq_state_path.display(),
-                notes = restored.state_tree.len(),
-                epoch = restored.nullifiers.current_epoch,
-                "restored persisted penumbra-2 PqShieldedPool state from disk"
-            );
-            restored
-        }
-        None => PqShieldedPool::new(),
-    };
     let compute_state_path = data_dir.join("compute_market.postcard");
-    if let Ok(bytes) = std::fs::read(&compute_state_path) {
+    // P0-C Atomic Recovery: prefer Cnidarium's JMT-committed `pq_pool/snapshot` + `pq_pool/compute_snapshot`
+    // (written inside the exact same RocksDB WriteBatch as `Header.app_hash` & `pq_pool/state_root`)
+    // and cryptographically verify `state_commitment() == pq_pool/state_root`. Fall back to legacy
+    // sidecar postcard files ONLY when upgrading an older data_dir that has no JMT snapshot yet.
+    use cnidarium::StateRead as _;
+    let jmt_snap = storage.latest_snapshot();
+    let jmt_pool_bytes = jmt_snap.get_raw("pq_pool/snapshot").await.ok().flatten();
+    let jmt_root_bytes = jmt_snap.get_raw("pq_pool/state_root").await.ok().flatten();
+    let jmt_compute_bytes = jmt_snap.get_raw("pq_pool/compute_snapshot").await.ok().flatten();
+    let mut pq_pool = if let Some(bytes) = jmt_pool_bytes {
+        let restored = PqShieldedPool::from_postcard_compat(&bytes)
+            .ok_or_else(|| anyhow!("corrupt Cnidarium pq_pool/snapshot"))?;
+        if let Some(expected_root) = jmt_root_bytes.as_deref() {
+            let actual_root = restored.state_commitment();
+            if expected_root != actual_root.as_slice() {
+                anyhow::bail!(
+                    "Cnidarium pq_pool/snapshot state_commitment mismatch: expected {}, got {}",
+                    hex::encode(expected_root),
+                    hex::encode(actual_root),
+                );
+            }
+        }
+        tracing::info!(
+            notes = restored.state_tree.len(),
+            epoch = restored.nullifiers.current_epoch,
+            "restored atomic penumbra-2 PqShieldedPool state from Cnidarium JMT"
+        );
+        restored
+    } else {
+        match std::fs::read(&pq_state_path)
+            .ok()
+            .and_then(|bytes| PqShieldedPool::from_postcard_compat(&bytes))
+        {
+            Some(restored) => {
+                tracing::info!(
+                    path = %pq_state_path.display(),
+                    notes = restored.state_tree.len(),
+                    epoch = restored.nullifiers.current_epoch,
+                    "restored persisted penumbra-2 PqShieldedPool state from legacy disk file"
+                );
+                restored
+            }
+            None => PqShieldedPool::new(),
+        }
+    };
+    if let Some(bytes) = jmt_compute_bytes {
+        match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
+            Ok(m) => pq_pool.compute = m,
+            Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/compute_snapshot: {e}"),
+        }
+    } else if let Ok(bytes) = std::fs::read(&compute_state_path) {
         match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
             Ok(m) => pq_pool.compute = m,
             // never start an empty market over a file we could not read: credits would lose backing
@@ -6599,6 +6634,10 @@ pub async fn run_simplex_node(
             keys.push((arr, s.voting_power, s.name));
         }
         SimplexTendermintBridge::from_validator_keys(&chain_id, keys)?
+    } else if mainnet_mode && std::env::var("PENUMBRA_ALLOW_DEVNET_KEYS").ok().as_deref() != Some("1") {
+        anyhow::bail!(
+            "PENUMBRA_MAINNET_MODE is active for chain_id={chain_id} but PENUMBRA_VALIDATOR_KEYS_FILE is not set; refusing to boot with deterministic devnet validator keys (set PENUMBRA_VALIDATOR_KEYS_FILE, or PENUMBRA_ALLOW_DEVNET_KEYS=1 for local rehearsals only)"
+        );
     } else {
         SimplexTendermintBridge::new(&chain_id, validators)?
     };
@@ -7286,19 +7325,38 @@ pub async fn run_simplex_node(
             }
 
             // 3. EndBlock (runs real DEX batch auction clearing + compact block construction!)
-            //    + Atomically commit PqShieldedPool state root into Cnidarium JMT (`app_hash`)!
+            //    + Roll Tachyon epoch BEFORE committing so `pq_pool/state_root`, `pq_pool/epoch`,
+            //      `pq_pool/snapshot`, and `pq_pool/compute_snapshot` land in the EXACT SAME
+            //      Cnidarium RocksDB WriteBatch as `Header.app_hash`!
             let end_events = app
                 .end_block(&request::EndBlock {
                     height: next_height as i64,
                 })
                 .await;
             block_ibc_events.extend(end_events);
-            if let Ok(bg) = driver_bridge.lock() {
+            let mut pq_state_snapshot: Option<Vec<u8>> = None;
+            let mut compute_snapshot: Option<Vec<u8>> = None;
+            if let Ok(mut bg) = driver_bridge.lock() {
+                let mut pq_mutated = !pq_results.is_empty() || drained_ibc_mints > 0;
+                if next_height % 16 == 0 {
+                    bg.pool.advance_epoch();
+                    pq_mutated = true;
+                }
+                if pq_mutated || next_height == 1 {
+                    pq_state_snapshot = postcard::to_allocvec(&bg.pool).ok();
+                    compute_snapshot = postcard::to_allocvec(&bg.pool.compute).ok();
+                }
                 let pq_root = bg.pool.state_commitment();
                 let pq_notes = bg.pool.state_tree.len();
                 let pq_ep = bg.pool.nullifiers.current_epoch;
-                if let Err(e) = app.commit_pq_pool_state_root(pq_root, pq_notes, pq_ep) {
-                    tracing::warn!(?e, "failed to commit pq_pool/state_root into Cnidarium JMT");
+                if let Err(e) = app.commit_pq_pool_state_root(
+                    pq_root,
+                    pq_notes,
+                    pq_ep,
+                    pq_state_snapshot.clone(),
+                    compute_snapshot.clone(),
+                ) {
+                    tracing::warn!(?e, "failed to commit pq_pool state into Cnidarium JMT");
                 }
             }
             let jmt_root = app.commit(driver_storage.clone()).await;
@@ -7387,21 +7445,11 @@ pub async fn run_simplex_node(
                 }
             }
 
-            // Update PQ bridge state & Tachyon epoch rollover (plus atomic disk flush when PQ state mutates!)
+            // Update PQ bridge metadata & 07-tendermint co-signing (epoch rollover + JMT snapshot
+            // already committed atomically above before `app.commit`).
             let mut pq_epoch = 0u64;
-            let mut pq_state_snapshot: Option<Vec<u8>> = None;
-            let mut compute_snapshot: Option<Vec<u8>> = None;
             if let Ok(mut bg) = driver_bridge.lock() {
-                let mut pq_mutated = !pq_results.is_empty() || drained_ibc_mints > 0;
-                if current_height % 16 == 0 {
-                    bg.pool.advance_epoch();
-                    pq_mutated = true;
-                }
                 pq_epoch = bg.pool.nullifiers.current_epoch;
-                if pq_mutated {
-                    pq_state_snapshot = postcard::to_allocvec(&bg.pool).ok();
-                    compute_snapshot = postcard::to_allocvec(&bg.pool.compute).ok();
-                }
                 bg.height = current_height;
                 bg.view = view;
                 bg.last_block_time_ms = slot_time_ms;

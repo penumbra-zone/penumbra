@@ -14,7 +14,7 @@ CHAIN=${CHAIN:-penumbra-local-pq}
 GRPC=127.0.0.1:18080; PQ=http://127.0.0.1:26757
 PHRASE="comfort ten front cycle churn burger oak absent rice ice urge result art couple benefit cabbage frequent obscure hurry trick segment cool job debate"
 rm -rf "$W"; mkdir -p "$W"
-PENUMBRA_MAINNET_MODE=${MAINNET:-0} "$R/pd" simplex-start --home "$W/pd" --chain-id "$CHAIN" --grpc-bind $GRPC --pq-rpc-bind 127.0.0.1:26757 --slot-ms 1000 >"$W/pd.log" 2>&1 &
+PENUMBRA_MAINNET_MODE=${MAINNET:-0} PENUMBRA_ALLOW_DEVNET_KEYS=1 "$R/pd" simplex-start --home "$W/pd" --chain-id "$CHAIN" --grpc-bind $GRPC --pq-rpc-bind 127.0.0.1:26757 --slot-ms 1000 >"$W/pd.log" 2>&1 &
 PD=$!; trap 'kill -9 $PD 2>/dev/null' EXIT
 for i in $(seq 60); do curl -sf $PQ/status >/dev/null && break; sleep 1; done
 curl -sf $PQ/status >/dev/null || { echo "pd did not come up"; tail -30 "$W/pd.log"; exit 1; }
@@ -42,7 +42,7 @@ echo "== pq balance"; pcli pq --rpc $PQ balance
 echo "== public PoolMigrateIn refused"; curl -s -o /dev/null -w "%{http_code}\n" -X POST $PQ/migrate/pool -H 'content-type: application/json' -d '{}'
 echo "== restart pd on the same home"
 kill -9 $PD; wait $PD 2>/dev/null || true
-PENUMBRA_MAINNET_MODE=${MAINNET:-0} "$R/pd" simplex-start --home "$W/pd" --chain-id "$CHAIN" --grpc-bind $GRPC --pq-rpc-bind 127.0.0.1:26757 --slot-ms 1000 >"$W/pd2.log" 2>&1 &
+PENUMBRA_MAINNET_MODE=${MAINNET:-0} PENUMBRA_ALLOW_DEVNET_KEYS=1 "$R/pd" simplex-start --home "$W/pd" --chain-id "$CHAIN" --grpc-bind $GRPC --pq-rpc-bind 127.0.0.1:26757 --slot-ms 1000 >"$W/pd2.log" 2>&1 &
 PD=$!
 for i in $(seq 60); do curl -sf $PQ/status >/dev/null && break; sleep 1; done
 echo "== minted after restart"; curl -sf $PQ/migrate/info | python3 -c 'import json,sys;print(len(json.load(sys.stdin).get("minted",[])))'

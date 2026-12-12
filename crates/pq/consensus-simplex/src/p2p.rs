@@ -1490,10 +1490,13 @@ mod tests {
             spends: vec![],
             outputs: vec![note],
             swaps: vec![],
-            external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+            external_flows: vec![ExternalValueFlow::IbcV1Mint {
+                channel_id: "channel-0".to_string(),
+                packet_seq: 1,
+                denom: "upenumbra".to_string(),
                 asset_id: um,
                 amount: 50_000,
-                penumbra1_nullifier: [0x55u8; 32],
+                sender: "osmo1test".to_string(),
             }],
         };
         let tmp_pool = PqShieldedPool::new();
@@ -1575,10 +1578,13 @@ mod tests {
                     spends: vec![],
                     outputs: vec![PqNote::new(um, 10_000, alice.address(0), [1u8; 32])],
                     swaps: vec![],
-                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                    external_flows: vec![ExternalValueFlow::IbcV1Mint {
+                        channel_id: "channel-0".to_string(),
+                        packet_seq: 10,
+                        denom: "upenumbra".to_string(),
                         asset_id: um,
                         amount: 10_000,
-                        penumbra1_nullifier: [0x11u8; 32],
+                        sender: "osmo1alice".to_string(),
                     }],
                 },
                 &tmp_pool.state_tree,
@@ -1592,10 +1598,13 @@ mod tests {
                     spends: vec![],
                     outputs: vec![PqNote::new(um, 20_000, bob.address(0), [2u8; 32])],
                     swaps: vec![],
-                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                    external_flows: vec![ExternalValueFlow::IbcV1Mint {
+                        channel_id: "channel-0".to_string(),
+                        packet_seq: 11,
+                        denom: "upenumbra".to_string(),
                         asset_id: um,
                         amount: 20_000,
-                        penumbra1_nullifier: [0x22u8; 32],
+                        sender: "osmo1bob".to_string(),
                     }],
                 },
                 &tmp_pool.state_tree,

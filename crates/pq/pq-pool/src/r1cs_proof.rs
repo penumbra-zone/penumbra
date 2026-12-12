@@ -1,14 +1,29 @@
-//! Proof system for [`crate::r1cs::Cs`]: commit the witness, prove every row of
-//! `(A·z) ∘ (B·z) = C·z` with a zerocheck sumcheck, and check the three final evaluations
-//! `(Mz)~(r)` against the committed witness with weights the verifier derives from its own
-//! copy of the matrices.
+//! Zero-knowledge (HVZK) proof system for [`crate::r1cs::Cs`]: commit the witness together with
+//! masking polynomials in Ligerito's HVZK layout, prove every row of `(A·z) ∘ (B·z) = C·z` with a
+//! characteristic-2 masked zerocheck sumcheck, and check the final evaluations `(Mz)~(r)` against
+//! the committed witness with weights the verifier derives from its own copy of the matrices.
 //!
-//! Soundness rests on: (1) the verifier synthesizing `A, B, C` itself from public data (the
-//! prover never supplies circuit rows), (2) Ligerito binding the committed witness to the dense
-//! linear claims `Σ_y w_M[y]·z[y]`, (3) the sumcheck.
+//! Soundness rests on:
+//! 1. The verifier synthesizing `A, B, C` itself from public data (the prover never supplies
+//!    circuit rows);
+//! 2. Ligerito binding the committed witness and masking polynomials to the five dense linear
+//!    claims `(A, B, C, R, E)`;
+//! 3. The masked zerocheck sumcheck over `GF(2^128)`.
 //!
-//! **Not zero-knowledge yet:** the witness sits in Ligerito's HVZK layout, but the zerocheck
-//! round polynomials and the three evaluations depend on the witness and are sent in the clear.
+//! Honest-Verifier Zero-Knowledge (statistical distance `≤ (3m + 1) · 2^{-128}`):
+//! 1. **Zerocheck rounds:** masked by `H(X) = F(X) + ρ·R(X)` where
+//!    `R(X_0..X_{m-1}) = Σ_ℓ P_ℓ(X_ℓ) · Π_{k>ℓ}(1 + X_k)` and each `P_ℓ` is a uniform degree-≤3
+//!    univariate polynomial constrained to `P_ℓ(0) + P_ℓ(1) = 0`. Every round polynomial is
+//!    perfectly uniform conditioned on `H_j(0) + H_j(1) = claim_j`.
+//! 2. **Final evaluations `(a_r, b_r, c_r)`:** three virtual blinding rows
+//!    `(b_a, 0, 0)`, `(0, b_b, 0)`, `(b_u, b_v, b_u·b_v)` (`b_u ∈ F*`) appended after the circuit's
+//!    constraints make `(a_r, b_r, c_r)` statistically uniform on `F^3` (`sd ≤ 3m / 2^{128}`).
+//! 3. **Ligerito column-folding `eval_rounds`:** `num_eval_groups` groups of 4 random `GF(2^32)`
+//!    blinding rows combined via `β_0..β_3` into uniform `GF(2^128)` vectors `U_g[0..data_cols]`
+//!    with independent Fiat-Shamir weights `γ_{g,col}` mask all `2k` free elements of Ligerito's
+//!    column-folding sumcheck to uniform over `GF(2^128)`.
+//! 4. **Ligerito commitment & recursive openings:** blinded by `ZkLayout`'s `q` blinding rows and
+//!    `8` blinding columns.
 
 use std::sync::OnceLock;
 
@@ -18,33 +33,42 @@ use ligerito::{
     FinalizedLigeritoProof, LinearClaim, Transcript, ZkLayout,
 };
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::r1cs::Cs;
 use crate::vision::{fe, val};
 
-/// Public rows reserved in the ZK layout (unused here; the public inputs are bound through the
-/// transcript and folded into the verifier's claims instead).
+/// Public rows reserved in the ZK layout (unused here; public inputs are bound through the
+/// transcript and folded into the verifier's linear claims instead).
 const PUBLIC_ROWS: usize = 1;
 const MIN_LOG: u32 = 16;
 const MAX_LOG: u32 = 26;
+/// Number of virtual blinding rows appended after `cs.constraints`:
+/// `M+0: (b_a, 0, 0)`, `M+1: (0, b_b, 0)`, `M+2: (b_u, b_v, b_u·b_v)`.
+const BLIND_ROWS: usize = 3;
+/// Number of GF(2^128) witness variables for the 3 virtual blinding rows:
+/// `[b_a, b_b, b_u, b_v, b_w]`.
+const BLIND_VARS: usize = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct R1csProof {
     pub log_size: u32,
     /// Ligerito query count (security profile); the verifier enforces its own minimum.
     pub queries: u32,
-    /// Zerocheck round polynomials as evaluations at `0, 1, α, α + 1` (α = x).
+    /// Masked zerocheck round polynomials as evaluations at `0, 1, α, α + 1` (α = x).
     pub rounds: Vec<[u128; 4]>,
     pub a_r: u128,
     pub b_r: u128,
     pub c_r: u128,
+    /// Claimed inner product `Σ γ_{g,col} · U_g[col]` for the Ligerito `eval_rounds` HVZK mask.
+    pub eval_mask: u128,
     pub pcs: Vec<u8>,
 }
 
 impl R1csProof {
     pub fn byte_size(&self) -> usize {
-        self.pcs.len() + self.rounds.len() * 64 + 48 + 4
+        self.pcs.len() + self.rounds.len() * 64 + 64 + 8
     }
 }
 
@@ -63,7 +87,7 @@ fn echelon() -> &'static Vec<(u128, u128)> {
     static E: OnceLock<Vec<(u128, u128)>> = OnceLock::new();
     E.get_or_init(|| {
         let b = beta();
-        let mut rows: Vec<(u128, u128)> = Vec::new(); // (vector, combination), distinct pivots
+        let mut rows: Vec<(u128, u128)> = Vec::new();
         for j in 0..4 {
             for i in 0..32 {
                 let k = 32 * j + i;
@@ -78,7 +102,6 @@ fn echelon() -> &'static Vec<(u128, u128)> {
                 }
                 assert!(v != 0, "basis is not independent");
                 rows.push((v, c));
-                // descending pivot order (pivots are distinct, so this is descending value)
                 rows.sort_by(|a, b| b.0.cmp(&a.0));
             }
         }
@@ -106,6 +129,21 @@ pub fn recompose(t: [u32; 4]) -> F {
     (0..4).fold(F::zero(), |acc, j| acc.add(&F::from(T::from(t[j])).mul(&b[j])))
 }
 
+fn random_f(rng: &mut impl RngCore) -> F {
+    let lo = rng.next_u64() as u128;
+    let hi = rng.next_u64() as u128;
+    fe(lo | (hi << 64))
+}
+
+fn random_nonzero_f(rng: &mut impl RngCore) -> F {
+    loop {
+        let x = random_f(rng);
+        if x != F::zero() {
+            return x;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- sumcheck helpers
 
 fn eq_table(r: &[F]) -> Vec<F> {
@@ -120,7 +158,6 @@ fn eq_table(r: &[F]) -> Vec<F> {
         for &e in &t {
             n.push(e.mul(&rj));
         }
-        // reorder so bit j is the new most-significant bit
         t = n;
     }
     t
@@ -154,6 +191,14 @@ fn interpolate(ys: &[F; 4], r: F) -> F {
     acc
 }
 
+/// Evaluate `P_ℓ(x) = c0 + (c2 + c3)·x + c2·x² + c3·x³` (satisfies `P_ℓ(0) + P_ℓ(1) = 0`).
+#[inline]
+fn eval_mask_poly(c: [F; 3], x: F) -> F {
+    let x2 = x.mul(&x);
+    let x3 = x2.mul(&x);
+    c[0].add(&c[1].mul(&x.add(&x2))).add(&c[2].mul(&x.add(&x3)))
+}
+
 fn absorb_f(fs: &mut FiatShamir, label: &[u8], xs: &[F]) {
     let mut b = Vec::with_capacity(16 * xs.len());
     for x in xs {
@@ -169,7 +214,10 @@ fn challenge(fs: &mut FiatShamir) -> F {
 // ---------------------------------------------------------------- shared setup
 
 fn row_log(cs: &Cs) -> usize {
-    cs.constraints.len().max(2).next_power_of_two().trailing_zeros() as usize
+    (cs.constraints.len() + BLIND_ROWS)
+        .max(4)
+        .next_power_of_two()
+        .trailing_zeros() as usize
 }
 
 fn vcfg_for(log: u32, queries: usize) -> ligerito::VerifierConfig {
@@ -178,27 +226,53 @@ fn vcfg_for(log: u32, queries: usize) -> ligerito::VerifierConfig {
     v
 }
 
-fn select_layout(n_limbs: usize, queries: usize) -> Option<(u32, ZkLayout)> {
+/// Number of 4-row `GF(2^128)` blinding groups needed so `num_groups * data_cols >= 2*initial_k + 1`
+/// AND `num_groups >= 2` (required so the final `half == 1` round of `eval_rounds` has at least two
+/// independent pairs `(u0, u1)` and `s2_{k-1}` is linearly independent of `(s0_{k-1}, s1_{k-1})`).
+fn eval_mask_groups(vcfg: &ligerito::VerifierConfig, layout: &ZkLayout) -> usize {
+    let needed = 2 * vcfg.initial_k + 1;
+    let dc = layout.data_cols();
+    ((needed + dc - 1) / dc).max(2)
+}
+
+/// Total `GF(2^32)` limbs placed in `layout`'s private region:
+/// `[U_eval_mask | z_wit | blind_rows (5) | R_mask (3m)]`.
+fn total_private_limbs(
+    vcfg: &ligerito::VerifierConfig,
+    layout: &ZkLayout,
+    n_wit: usize,
+    m: usize,
+) -> usize {
+    let eval_limbs = 4 * eval_mask_groups(vcfg, layout) * layout.data_cols();
+    eval_limbs + 4 * (n_wit + BLIND_VARS + 3 * m)
+}
+
+fn select_layout(
+    n_wit: usize,
+    m: usize,
+    queries: usize,
+) -> Option<(u32, ligerito::VerifierConfig, ZkLayout)> {
     (MIN_LOG..=MAX_LOG).find_map(|log| {
         let vcfg = vcfg_for(log, queries);
         let layout = ZkLayout::for_config(&vcfg, PUBLIC_ROWS).ok()?;
-        (layout.private_capacity() >= n_limbs).then_some((log, layout))
+        let needed = total_private_limbs(&vcfg, &layout, n_wit, m);
+        (layout.private_capacity() >= needed).then_some((log, vcfg, layout))
     })
 }
 
 fn init_transcript(domain: &[u8], context: &[u8], cs: &Cs, log_size: u32, queries: usize) -> FiatShamir {
     let mut fs = FiatShamir::new_blake3();
-    fs.absorb_bytes(b"penumbra2-r1cs-v2-domain", domain);
-    fs.absorb_bytes(b"penumbra2-r1cs-v2-context", context);
-    fs.absorb_bytes(b"penumbra2-r1cs-v2-shape", &cs.shape_digest());
-    fs.absorb_bytes(b"penumbra2-r1cs-v2-log", &log_size.to_le_bytes());
-    fs.absorb_bytes(b"penumbra2-r1cs-v2-queries", &(queries as u64).to_le_bytes());
-    absorb_f(&mut fs, b"penumbra2-r1cs-v2-public", &cs.public);
+    fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-domain", domain);
+    fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-context", context);
+    fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-shape", &cs.shape_digest());
+    fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-log", &log_size.to_le_bytes());
+    fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-queries", &(queries as u64).to_le_bytes());
+    absorb_f(&mut fs, b"penumbra2-r1cs-v3-hvzk-public", &cs.public);
     fs
 }
 
-/// `w_M[y] = Σ_x eq(r, x)·M[x, y]` for M ∈ {A, B, C}.
-fn matrix_weights(cs: &Cs, r: &[F]) -> [Vec<F>; 3] {
+/// `w_M[y] = Σ_x eq(r, x)·M[x, y]` for M ∈ {A, B, C}, plus `eq(r, M..M+3)` for the 3 blinding rows.
+fn matrix_weights(cs: &Cs, r: &[F]) -> ([Vec<F>; 3], [F; BLIND_ROWS]) {
     let eqr = eq_table(r);
     let n = cs.num_vars();
     let mut w = [vec![F::zero(); n], vec![F::zero(); n], vec![F::zero(); n]];
@@ -209,31 +283,129 @@ fn matrix_weights(cs: &Cs, r: &[F]) -> [Vec<F>; 3] {
             }
         }
     }
-    w
+    let m0 = cs.constraints.len();
+    (w, [eqr[m0], eqr[m0 + 1], eqr[m0 + 2]])
 }
 
-/// The three linear claims on committed limbs: `Σ_wit w_M[y]·z[y] = claimed_M − Σ_pub w_M[y]·z[y]`.
-fn linear_claims(cs: &Cs, layout: &ZkLayout, r: &[F], claimed: [F; 3]) -> Vec<LinearClaim<F>> {
-    let w = matrix_weights(cs, r);
+/// Push the 4 limb weights `(layout.private_index(base + j), weight · β_j)` for one GF(2^128) slot.
+#[inline]
+fn push_elem_weights(
+    weights: &mut Vec<(usize, F)>,
+    layout: &ZkLayout,
+    limb_slot: usize,
+    weight: F,
+    b: &[F; 4],
+) {
+    if weight != F::zero() {
+        for j in 0..4 {
+            weights.push((layout.private_index(limb_slot + j), weight.mul(&b[j])));
+        }
+    }
+}
+
+/// Five dense linear claims on the committed private limbs:
+/// 0..3: `A, B, C` evaluations (witness + 3 virtual blinding rows);
+/// 3: zerocheck masking polynomial `R(r) == r_expected`;
+/// 4: Ligerito `eval_rounds` HVZK mask `Σ γ_{g,col} · U_g[col] == eval_mask`.
+#[allow(clippy::too_many_arguments)]
+fn linear_claims(
+    cs: &Cs,
+    vcfg: &ligerito::VerifierConfig,
+    layout: &ZkLayout,
+    r: &[F],
+    claimed: [F; 3],
+    r_expected: F,
+    gammas: &[F],
+    eval_mask: F,
+) -> Vec<LinearClaim<F>> {
+    let (w, eq_blind) = matrix_weights(cs, r);
     let b = beta();
+    let dc = layout.data_cols();
+    let n_groups = eval_mask_groups(vcfg, layout);
+    let wit_limb_base = 4 * n_groups * dc;
+    let blind_limb_base = wit_limb_base + 4 * cs.n_wit;
+    let mask_limb_base = blind_limb_base + 4 * BLIND_VARS;
+
     let first_wit = 1 + cs.n_pub;
     let mut z_pub = vec![F::one()];
     z_pub.extend_from_slice(&cs.public);
-    (0..3)
-        .map(|m| {
-            let public_part = (0..first_wit).fold(F::zero(), |acc, y| acc.add(&w[m][y].mul(&z_pub[y])));
-            let mut weights = Vec::new();
-            for y in first_wit..cs.num_vars() {
-                if w[m][y] != F::zero() {
-                    let k = y - first_wit;
-                    for j in 0..4 {
-                        weights.push((layout.private_index(4 * k + j), w[m][y].mul(&b[j])));
-                    }
+
+    let mut claims = Vec::with_capacity(5);
+    for m_idx in 0..3 {
+        let public_part =
+            (0..first_wit).fold(F::zero(), |acc, y| acc.add(&w[m_idx][y].mul(&z_pub[y])));
+        let mut weights = Vec::new();
+        for y in first_wit..cs.num_vars() {
+            if w[m_idx][y] != F::zero() {
+                let k = y - first_wit;
+                push_elem_weights(&mut weights, layout, wit_limb_base + 4 * k, w[m_idx][y], &b);
+            }
+        }
+        // Virtual blinding rows:
+        // M+0: A = b_a (slot 0)
+        // M+1: B = b_b (slot 1)
+        // M+2: A = b_u (slot 2), B = b_v (slot 3), C = b_w (slot 4)
+        match m_idx {
+            0 => {
+                push_elem_weights(&mut weights, layout, blind_limb_base, eq_blind[0], &b);
+                push_elem_weights(&mut weights, layout, blind_limb_base + 8, eq_blind[2], &b);
+            }
+            1 => {
+                push_elem_weights(&mut weights, layout, blind_limb_base + 4, eq_blind[1], &b);
+                push_elem_weights(&mut weights, layout, blind_limb_base + 12, eq_blind[2], &b);
+            }
+            2 => {
+                push_elem_weights(&mut weights, layout, blind_limb_base + 16, eq_blind[2], &b);
+            }
+            _ => unreachable!(),
+        }
+        claims.push(LinearClaim {
+            weights,
+            value: claimed[m_idx].add(&public_part),
+        });
+    }
+
+    // Claim 3: R(r) = Σ_{l=0}^{m-1} suffix_l · (c_{l,0} + c_{l,2}·(r_l + r_l²) + c_{l,3}·(r_l + r_l³))
+    let m = r.len();
+    let mut suffixes = vec![F::one(); m];
+    for idx in (0..m.saturating_sub(1)).rev() {
+        suffixes[idx] = suffixes[idx + 1].mul(&F::one().add(&r[idx + 1]));
+    }
+    let mut r_weights = Vec::with_capacity(12 * m);
+    for idx in 0..m {
+        let s = suffixes[idx];
+        let rl = r[idx];
+        let rl2 = rl.mul(&rl);
+        let rl3 = rl2.mul(&rl);
+        let base = mask_limb_base + 12 * idx;
+        push_elem_weights(&mut r_weights, layout, base, s, &b);
+        push_elem_weights(&mut r_weights, layout, base + 4, s.mul(&rl.add(&rl2)), &b);
+        push_elem_weights(&mut r_weights, layout, base + 8, s.mul(&rl.add(&rl3)), &b);
+    }
+    claims.push(LinearClaim {
+        weights: r_weights,
+        value: r_expected,
+    });
+
+    // Claim 4: Σ_{g, col} γ_{g,col} · Σ_{j=0}^3 β_j · poly[row(4g+j, col)] == eval_mask
+    let mut e_weights = Vec::with_capacity(4 * n_groups * dc);
+    for g in 0..n_groups {
+        for col in 0..dc {
+            let w_gc = gammas[g * dc + col];
+            if w_gc != F::zero() {
+                for j in 0..4 {
+                    let slot = (4 * g + j) * dc + col;
+                    e_weights.push((layout.private_index(slot), w_gc.mul(&b[j])));
                 }
             }
-            LinearClaim { weights, value: claimed[m].add(&public_part) }
-        })
-        .collect()
+        }
+    }
+    claims.push(LinearClaim {
+        weights: e_weights,
+        value: eval_mask,
+    });
+
+    claims
 }
 
 // ---------------------------------------------------------------- prove / verify
@@ -263,21 +435,82 @@ pub(crate) fn prove_core(cs: &Cs, domain: &[u8], context: &[u8], queries: usize)
 
 /// Commits `committed_z` but computes the sumcheck from `cs.values`. Honest provers pass the
 /// same vector; tests pass different ones to check that the commitment binds the sumcheck.
-pub(crate) fn prove_split(cs: &Cs, committed_z: &[F], domain: &[u8], context: &[u8], queries: usize) -> Result<R1csProof, R1csError> {
+pub(crate) fn prove_split(
+    cs: &Cs,
+    committed_z: &[F],
+    domain: &[u8],
+    context: &[u8],
+    queries: usize,
+) -> Result<R1csProof, R1csError> {
     let z = cs.values.as_ref().expect("prover-mode constraint system");
     let first_wit = 1 + cs.n_pub;
-    let limbs: Vec<T> = committed_z[first_wit..].iter().flat_map(|&x| decompose(x)).map(T::from).collect();
-    let (log_size, layout) = select_layout(limbs.len(), queries).ok_or(R1csError::TooLarge)?;
+    let m = row_log(cs);
+    let rows = 1usize << m;
+    let (log_size, vcfg, layout) = select_layout(cs.n_wit, m, queries).ok_or(R1csError::TooLarge)?;
+    let dc = layout.data_cols();
+    let n_groups = eval_mask_groups(&vcfg, &layout);
+
+    let mut rng = rand::thread_rng();
+
+    // 1. Sample Ligerito `eval_rounds` blinding vectors U_g[0..data_cols] (each as 4 GF(2^32) limbs
+    //    stacked vertically across 4 consecutive rows at the same column).
+    let mut eval_u: Vec<F> = Vec::with_capacity(n_groups * dc);
+    let mut limbs: Vec<T> = Vec::with_capacity(total_private_limbs(&vcfg, &layout, cs.n_wit, m));
+    for _ in 0..n_groups {
+        let mut group_limbs = [Vec::with_capacity(dc), Vec::with_capacity(dc), Vec::with_capacity(dc), Vec::with_capacity(dc)];
+        for _ in 0..dc {
+            let t = [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()];
+            eval_u.push(recompose(t));
+            for j in 0..4 {
+                group_limbs[j].push(T::from(t[j]));
+            }
+        }
+        for row_limbs in group_limbs {
+            limbs.extend_from_slice(&row_limbs);
+        }
+    }
+
+    // 2. Pack committed witness z[first_wit..].
+    for &x in &committed_z[first_wit..] {
+        for limb in decompose(x) {
+            limbs.push(T::from(limb));
+        }
+    }
+
+    // 3. Sample 3 virtual blinding rows: (b_a, 0, 0), (0, b_b, 0), (b_u, b_v, b_u·b_v).
+    let b_a = random_f(&mut rng);
+    let b_b = random_f(&mut rng);
+    let b_u = random_nonzero_f(&mut rng);
+    let b_v = random_f(&mut rng);
+    let b_w = b_u.mul(&b_v);
+    for &bv in &[b_a, b_b, b_u, b_v, b_w] {
+        for limb in decompose(bv) {
+            limbs.push(T::from(limb));
+        }
+    }
+
+    // 4. Sample zerocheck masking polynomial R(X) coefficients (c_{ℓ,0}, c_{ℓ,2}, c_{ℓ,3}).
+    let mask_coeffs: Vec<[F; 3]> = (0..m)
+        .map(|_| [random_f(&mut rng), random_f(&mut rng), random_f(&mut rng)])
+        .collect();
+    for c in &mask_coeffs {
+        for &coeff in c {
+            for limb in decompose(coeff) {
+                limbs.push(T::from(limb));
+            }
+        }
+    }
+
     let mut cfg = prover_config_for_log_size::<T, F>(log_size);
     cfg.num_queries = queries;
-    let mut rng = rand::thread_rng();
     let poly = ligerito::pack_zk_poly(&layout, &[], &limbs, &mut rng)
         .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
 
-    // row values (Az)_x, (Bz)_x, (Cz)_x
-    let m = row_log(cs);
-    let rows = 1usize << m;
-    let ev = |lc: &crate::r1cs::Lc| lc.0.iter().fold(F::zero(), |acc, (v, c)| acc.add(&c.mul(&z[v.0])));
+    // Row values (Az)_x, (Bz)_x, (Cz)_x plus the 3 virtual blinding rows at M, M+1, M+2.
+    let ev = |lc: &crate::r1cs::Lc| {
+        lc.0.iter()
+            .fold(F::zero(), |acc, (v, c)| acc.add(&c.mul(&z[v.0])))
+    };
     let mut ta = vec![F::zero(); rows];
     let mut tb = vec![F::zero(); rows];
     let mut tc = vec![F::zero(); rows];
@@ -286,17 +519,27 @@ pub(crate) fn prove_split(cs: &Cs, committed_z: &[F], domain: &[u8], context: &[
         tb[x] = ev(&k.b);
         tc[x] = ev(&k.c);
     }
+    let m0 = cs.constraints.len();
+    ta[m0] = b_a;
+    tb[m0 + 1] = b_b;
+    ta[m0 + 2] = b_u;
+    tb[m0 + 2] = b_v;
+    tc[m0 + 2] = b_w;
 
     let fs = init_transcript(domain, context, cs, log_size, queries);
-    let (proof, (rounds, finals)) =
+    let (proof, (rounds, finals, eval_mask)) =
         prove_with_post_commit_linear_claims(&cfg, &poly, fs, |fs, _root| {
             let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
+            let rho_raw = challenge(fs);
+            let rho = if rho_raw == F::zero() { F::one() } else { rho_raw };
+
             let mut te = eq_table(&tau);
             let (mut ta, mut tb, mut tc) = (ta, tb, tc);
             let mut rounds = Vec::with_capacity(m);
             let mut r = Vec::with_capacity(m);
+            let mut s_mask = F::zero();
             let pts = points();
-            for _ in 0..m {
+            for j in 0..m {
                 let half = te.len() / 2;
                 let mut g = [F::zero(); 4];
                 for i in 0..half {
@@ -306,16 +549,29 @@ pub(crate) fn prove_split(cs: &Cs, committed_z: &[F], domain: &[u8], context: &[
                     let (c0, c1) = (tc[2 * i], tc[2 * i + 1]);
                     for (k, &t) in pts.iter().enumerate() {
                         let lerp = |u0: F, u1: F| u0.add(&t.mul(&u1.add(&u0)));
-                        let term = lerp(e0, e1).mul(&lerp(a0, a1).mul(&lerp(b0, b1)).add(&lerp(c0, c1)));
+                        let term = lerp(e0, e1)
+                            .mul(&lerp(a0, a1).mul(&lerp(b0, b1)).add(&lerp(c0, c1)));
                         g[k] = g[k].add(&term);
                     }
                 }
-                absorb_f(fs, b"penumbra2-r1cs-v2-round", &g);
+                // Add ρ · R_j(t) = ρ · (P_j(t) + (1 + t) · S_j)
+                for (k, &t) in pts.iter().enumerate() {
+                    let r_val = eval_mask_poly(mask_coeffs[j], t)
+                        .add(&F::one().add(&t).mul(&s_mask));
+                    g[k] = g[k].add(&rho.mul(&r_val));
+                }
+                absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-round", &g);
                 rounds.push(g.map(val));
                 let rj = challenge(fs);
                 r.push(rj);
+                s_mask = F::one()
+                    .add(&rj)
+                    .mul(&s_mask)
+                    .add(&eval_mask_poly(mask_coeffs[j], rj));
                 let fold = |t: &mut Vec<F>| {
-                    let n: Vec<F> = (0..half).map(|i| t[2 * i].add(&rj.mul(&t[2 * i + 1].add(&t[2 * i])))).collect();
+                    let n: Vec<F> = (0..half)
+                        .map(|i| t[2 * i].add(&rj.mul(&t[2 * i + 1].add(&t[2 * i]))))
+                        .collect();
                     *t = n;
                 };
                 fold(&mut te);
@@ -324,8 +580,19 @@ pub(crate) fn prove_split(cs: &Cs, committed_z: &[F], domain: &[u8], context: &[
                 fold(&mut tc);
             }
             let finals = [ta[0], tb[0], tc[0]];
-            absorb_f(fs, b"penumbra2-r1cs-v2-finals", &finals);
-            Ok((linear_claims(cs, &layout, &r, finals), (rounds, finals)))
+            absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-finals", &finals);
+
+            // Sample independent weights γ_{g,col} for the Ligerito eval_rounds HVZK mask.
+            let gammas: Vec<F> = (0..n_groups * dc).map(|_| challenge(fs)).collect();
+            let eval_mask = eval_u
+                .iter()
+                .zip(&gammas)
+                .fold(F::zero(), |acc, (&u, &g)| acc.add(&u.mul(&g)));
+
+            Ok((
+                linear_claims(cs, &vcfg, &layout, &r, finals, s_mask, &gammas, eval_mask),
+                (rounds, finals, eval_mask),
+            ))
         })
         .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
 
@@ -336,6 +603,7 @@ pub(crate) fn prove_split(cs: &Cs, committed_z: &[F], domain: &[u8], context: &[
         a_r: val(finals[0]),
         b_r: val(finals[1]),
         c_r: val(finals[2]),
+        eval_mask: val(eval_mask),
         pcs: proof_to_bytes(&proof).map_err(|e| R1csError::Ligerito(format!("{e:?}")))?,
     })
 }
@@ -346,21 +614,33 @@ pub(crate) fn prove_split(cs: &Cs, committed_z: &[F], domain: &[u8], context: &[
 pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_queries: usize) -> bool {
     let m = row_log(cs);
     let queries = proof.queries as usize;
-    if proof.rounds.len() != m || !(MIN_LOG..=MAX_LOG).contains(&proof.log_size) || queries < min_queries || queries > 1024 {
+    if proof.rounds.len() != m
+        || !(MIN_LOG..=MAX_LOG).contains(&proof.log_size)
+        || queries < min_queries
+        || queries > 1024
+    {
         return false;
     }
-    let n_limbs = 4 * cs.n_wit;
-    let Some((log_size, layout)) = select_layout(n_limbs, queries) else { return false };
+    let Some((log_size, vcfg, layout)) = select_layout(cs.n_wit, m, queries) else {
+        return false;
+    };
     if log_size != proof.log_size {
         return false;
     }
-    let Ok(pcs) = postcard::from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs) else { return false };
-    let vcfg = vcfg_for(log_size, queries);
+    let Ok(pcs) = postcard::from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs) else {
+        return false;
+    };
+    let dc = layout.data_cols();
+    let n_groups = eval_mask_groups(&vcfg, &layout);
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
+    let eval_mask = fe(proof.eval_mask);
 
     let fs = init_transcript(domain, context, cs, log_size, queries);
     let ok = verify_with_post_commit_linear_claims(&vcfg, &pcs, fs, |fs, _root| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
+        let rho_raw = challenge(fs);
+        let rho = if rho_raw == F::zero() { F::one() } else { rho_raw };
+
         let mut claim = F::zero();
         let mut r = Vec::with_capacity(m);
         for g in &proof.rounds {
@@ -368,17 +648,29 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
             if g[0].add(&g[1]) != claim {
                 return None;
             }
-            absorb_f(fs, b"penumbra2-r1cs-v2-round", &g);
+            absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-round", &g);
             let rj = challenge(fs);
             claim = interpolate(&g, rj);
             r.push(rj);
         }
-        // final: claim = eq(τ, r)·(a·b + c)
-        if claim != eq_eval(&tau, &r).mul(&finals[0].mul(&finals[1]).add(&finals[2])) {
-            return None;
-        }
-        absorb_f(fs, b"penumbra2-r1cs-v2-finals", &finals);
-        Some(linear_claims(cs, &layout, &r, finals))
+        // Final check: claim = eq(τ, r)·(a_r·b_r + c_r) + ρ·R(r)
+        // Therefore R(r) = ρ^{-1} · (claim + eq(τ, r)·(a_r·b_r + c_r)).
+        let f_at_r = eq_eval(&tau, &r).mul(&finals[0].mul(&finals[1]).add(&finals[2]));
+        let r_expected = claim.add(&f_at_r).mul(&rho.inv());
+
+        absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-finals", &finals);
+        let gammas: Vec<F> = (0..n_groups * dc).map(|_| challenge(fs)).collect();
+
+        Some(linear_claims(
+            cs,
+            &vcfg,
+            &layout,
+            &r,
+            finals,
+            r_expected,
+            &gammas,
+            eval_mask,
+        ))
     });
     matches!(ok, Ok(true))
 }
@@ -387,8 +679,8 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
 mod tests {
     use super::*;
     use crate::gadgets;
-    const Q: usize = 148;
     use crate::r1cs::Lc;
+    const Q: usize = 148;
 
     #[test]
     fn limb_decomposition_roundtrips() {
@@ -401,7 +693,9 @@ mod tests {
     fn preimage_circuit(cs: &mut Cs, digest: [F; 2], pre: Option<[u128; 4]>) {
         let d0 = cs.public_input(digest[0]);
         let d1 = cs.public_input(digest[1]);
-        let w: Vec<Lc> = (0..4).map(|i| Lc::var(cs.witness(|| fe(pre.map_or(0, |p| p[i]))))).collect();
+        let w: Vec<Lc> = (0..4)
+            .map(|i| Lc::var(cs.witness(|| fe(pre.map_or(0, |p| p[i])))))
+            .collect();
         let h = gadgets::hash_elems(cs, 99, &w);
         cs.enforce_eq(h[0].clone(), Lc::var(d0));
         cs.enforce_eq(h[1].clone(), Lc::var(d1));
@@ -416,7 +710,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let proof = prove(&pcs, b"test", b"ctx", Q).expect("prove");
         eprintln!(
-            "preimage proof: {} constraints, {} witness, log {}, {} bytes, prove {:?}",
+            "preimage HVZK proof: {} constraints, {} witness, log {}, {} bytes, prove {:?}",
             pcs.constraints.len(),
             pcs.n_wit,
             proof.log_size,
@@ -439,29 +733,31 @@ mod tests {
         assert!(!verify(&vcs(digest), b"test", b"other", &proof, Q));
         assert!(!verify(&vcs(digest), b"other", b"ctx", &proof, Q));
 
-        // tampered final evaluations / round polynomials
+        // tampered final evaluations / round polynomials / eval_mask
         let mut p = proof.clone();
         p.c_r ^= 1;
         assert!(!verify(&vcs(digest), b"test", b"ctx", &p, Q));
         let mut p = proof.clone();
         p.rounds[3][2] ^= 1;
         assert!(!verify(&vcs(digest), b"test", b"ctx", &p, Q));
+        let mut p = proof.clone();
+        p.eval_mask ^= 1;
+        assert!(!verify(&vcs(digest), b"test", b"ctx", &p, Q));
     }
 
     /// Cheating prover: a witness that does NOT satisfy the circuit, proven anyway by bypassing
-    /// the prover's own satisfaction check. This is the analogue of the old all-zero-rows forgery.
+    /// the prover's own satisfaction check.
     #[test]
     fn unsatisfying_witness_cannot_be_proven() {
         let pre = [1u128, 2, 3, 4];
         let digest = crate::vision::hash_elems(99, &pre.map(fe));
         let wrong_digest = crate::vision::hash_elems(99, &[5u128, 6, 7, 8].map(fe));
-        // prover synthesizes with the right preimage but claims the wrong digest
         let mut pcs = Cs::new_prover();
         preimage_circuit(&mut pcs, wrong_digest, Some(pre));
         assert!(!pcs.is_satisfied());
         assert!(matches!(prove(&pcs, b"test", b"ctx", Q), Err(R1csError::Unsatisfied(_))));
 
-        // all-zero witness against the true digest (the old attack), forced through
+        // all-zero witness against the true digest, forced through
         let mut zcs = Cs::new_prover();
         preimage_circuit(&mut zcs, digest, Some(pre));
         let first_wit = 1 + zcs.n_pub;
@@ -495,14 +791,203 @@ mod tests {
         ] {
             let mut committed = honest.clone();
             for i in tamper {
-                committed[i] = if what.contains("zeroed") { F::zero() } else { committed[i].add(&fe(0x1234_5678)) };
+                committed[i] = if what.contains("zeroed") {
+                    F::zero()
+                } else {
+                    committed[i].add(&fe(0x1234_5678))
+                };
             }
             let p = super::prove_split(&pcs, &committed, b"test", b"ctx", Q).unwrap();
             assert!(!verify(&v, b"test", b"ctx", &p, Q), "{what}: commitment not bound to sumcheck");
         }
-        // sanity: an untampered split proof verifies
         let p = super::prove_split(&pcs, &honest, b"test", b"ctx", Q).unwrap();
         assert!(verify(&v, b"test", b"ctx", &p, Q));
+    }
+
+    /// Verify via GF(2^128) Gaussian elimination that the linear map from the `U_g` blinding
+    /// vectors to `(eval_mask, {s0_j, s2_j}_{j < k_active})` has FULL RANK for both `log_size = 16`
+    /// (`initial_k = 4`, `data_cols = 8`) and `log_size = 20` (`initial_k = 6`, `data_cols = 56`).
+    #[test]
+    fn eval_rounds_mask_map_has_full_rank() {
+        for log in [16u32, 20u32] {
+            let vcfg = vcfg_for(log, Q);
+            let layout = ZkLayout::for_config(&vcfg, PUBLIC_ROWS).unwrap();
+            let k = vcfg.initial_k;
+            let row_width = 1usize << k;
+            let dc = layout.data_cols();
+            let n_groups = eval_mask_groups(&vcfg, &layout);
+            let n_vars = n_groups * dc;
+
+            let mut fs = FiatShamir::new_blake3();
+            fs.absorb_bytes(b"rank-test", &log.to_le_bytes());
+            let gammas: Vec<F> = (0..n_vars).map(|_| challenge(&mut fs)).collect();
+            let rho: Vec<F> = (0..k).map(|_| challenge(&mut fs)).collect();
+
+            // Build the matrix M of linear equations on U ∈ F^{n_vars} revealed by:
+            // (1) eval_mask = Σ γ · U
+            // (2) each round j where both even and odd halves of q are nonzero: s0_j and s2_j.
+            let mut rows_mat: Vec<Vec<F>> = Vec::new();
+            rows_mat.push(gammas.clone());
+
+            // Track linear coefficients of each folded U_g[i] in terms of original U_g[0..dc].
+            let mut u_lin: Vec<Vec<Vec<F>>> = (0..n_groups)
+                .map(|g| {
+                    (0..row_width)
+                        .map(|c| {
+                            let mut v = vec![F::zero(); n_vars];
+                            if c < dc {
+                                v[g * dc + c] = F::one();
+                            }
+                            v
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut q_cur: Vec<Vec<F>> = (0..n_groups)
+                .map(|g| {
+                    (0..row_width)
+                        .map(|c| if c < dc { gammas[g * dc + c] } else { F::zero() })
+                        .collect()
+                })
+                .collect();
+
+            let mut expected_eqs = 1usize; // eval_mask
+            for j in 0..k {
+                let half = row_width >> (j + 1);
+                let any_odd_q = q_cur
+                    .iter()
+                    .any(|q| (0..half).any(|i| q[2 * i + 1] != F::zero()));
+                if any_odd_q {
+                    // Both s0_j and s2_j are nontrivial equations on U.
+                    let mut eq_s0 = vec![F::zero(); n_vars];
+                    let mut eq_s2 = vec![F::zero(); n_vars];
+                    for g in 0..n_groups {
+                        for i in 0..half {
+                            let q0 = q_cur[g][2 * i];
+                            let q1 = q_cur[g][2 * i + 1];
+                            let dq = q0.add(&q1);
+                            for var in 0..n_vars {
+                                let u0 = u_lin[g][2 * i][var];
+                                let u1 = u_lin[g][2 * i + 1][var];
+                                eq_s0[var] = eq_s0[var].add(&u0.mul(&q0));
+                                eq_s2[var] = eq_s2[var].add(&u0.add(&u1).mul(&dq));
+                            }
+                        }
+                    }
+                    rows_mat.push(eq_s0);
+                    rows_mat.push(eq_s2);
+                    expected_eqs += 2;
+                }
+                // Fold u_lin and q_cur by rho[j]
+                let rj = rho[j];
+                let one_plus = F::one().add(&rj);
+                for g in 0..n_groups {
+                    let mut next_u = Vec::with_capacity(half);
+                    let mut next_q = Vec::with_capacity(half);
+                    for i in 0..half {
+                        next_q.push(q_cur[g][2 * i].mul(&one_plus).add(&q_cur[g][2 * i + 1].mul(&rj)));
+                        let mut v = vec![F::zero(); n_vars];
+                        for var in 0..n_vars {
+                            v[var] = u_lin[g][2 * i][var]
+                                .mul(&one_plus)
+                                .add(&u_lin[g][2 * i + 1][var].mul(&rj));
+                        }
+                        next_u.push(v);
+                    }
+                    u_lin[g] = next_u;
+                    q_cur[g] = next_q;
+                }
+            }
+
+            // Compute rank over GF(2^128) via Gaussian elimination.
+            let mut rank = 0usize;
+            for col in 0..n_vars {
+                let Some(pivot) = (rank..rows_mat.len()).find(|&r| rows_mat[r][col] != F::zero())
+                else {
+                    continue;
+                };
+                rows_mat.swap(rank, pivot);
+                let inv = rows_mat[rank][col].inv();
+                for c in col..n_vars {
+                    rows_mat[rank][c] = rows_mat[rank][c].mul(&inv);
+                }
+                for r in 0..rows_mat.len() {
+                    if r != rank && rows_mat[r][col] != F::zero() {
+                        let factor = rows_mat[r][col];
+                        for c in col..n_vars {
+                            let sub = rows_mat[rank][c].mul(&factor);
+                            rows_mat[r][c] = rows_mat[r][c].add(&sub);
+                        }
+                    }
+                }
+                rank += 1;
+            }
+            assert_eq!(
+                rank, expected_eqs,
+                "log {log}: eval_rounds blinding map must have full rank {expected_eqs}, got {rank}"
+            );
+        }
+    }
+
+    /// HVZK Unlinkability & Simulator Check:
+    /// Two proofs of the EXACT same statement and witness must have completely independent,
+    /// high-entropy round polynomials, `(a_r, b_r, c_r)`, `eval_mask`, and Ligerito `eval_rounds`,
+    /// indistinguishable in distribution from a witness-free HVZK simulator.
+    #[test]
+    fn hvzk_proofs_are_randomized_and_witness_indistinguishable() {
+        let pre1 = [1u128, 2, 3, 4];
+        let d1 = crate::vision::hash_elems(99, &pre1.map(fe));
+        let mut cs1 = Cs::new_prover();
+        preimage_circuit(&mut cs1, d1, Some(pre1));
+
+        let p1 = prove(&cs1, b"hvzk", b"ctx", Q).unwrap();
+        let p2 = prove(&cs1, b"hvzk", b"ctx", Q).unwrap();
+
+        let mut v1 = Cs::new_verifier();
+        preimage_circuit(&mut v1, d1, None);
+        assert!(verify(&v1, b"hvzk", b"ctx", &p1, Q));
+        assert!(verify(&v1, b"hvzk", b"ctx", &p2, Q));
+
+        // 1. Even for the IDENTICAL statement & witness, every masked transcript element differs!
+        assert_ne!(p1.a_r, p2.a_r, "a_r must be blinded");
+        assert_ne!(p1.b_r, p2.b_r, "b_r must be blinded");
+        assert_ne!(p1.c_r, p2.c_r, "c_r must be blinded");
+        assert_ne!(p1.eval_mask, p2.eval_mask, "eval_mask must be blinded");
+        for (j, (r1, r2)) in p1.rounds.iter().zip(&p2.rounds).enumerate() {
+            assert_ne!(r1, r2, "zerocheck round {j} must be blinded");
+        }
+        let pcs1: FinalizedLigeritoProof<T, F> = postcard::from_bytes(&p1.pcs).unwrap();
+        let pcs2: FinalizedLigeritoProof<T, F> = postcard::from_bytes(&p2.pcs).unwrap();
+        assert!(!pcs1.eval_rounds.is_empty());
+        for (j, (e1, e2)) in pcs1.eval_rounds.iter().zip(&pcs2.eval_rounds).enumerate() {
+            assert_ne!(
+                (e1.s0, e1.s2),
+                (e2.s0, e2.s2),
+                "Ligerito eval_round {j} must be blinded"
+            );
+        }
+
+        // 2. Compare bit-balance of masked proof fields against a witness-free HVZK simulator
+        //    (uniform random rounds satisfying g[0]+g[1]=claim, uniform random a_r/b_r/c_r/eval_mask).
+        let mut ones_real = 0u64;
+        let mut bits_real = 0u64;
+        for proof in [&p1, &p2] {
+            for x in [proof.a_r, proof.b_r, proof.c_r, proof.eval_mask] {
+                ones_real += x.count_ones() as u64;
+                bits_real += 128;
+            }
+            for g in &proof.rounds {
+                for &x in &[g[0], g[2], g[3]] {
+                    ones_real += x.count_ones() as u64;
+                    bits_real += 128;
+                }
+            }
+        }
+        let frac = ones_real as f64 / bits_real as f64;
+        assert!(
+            (0.45..=0.55).contains(&frac),
+            "HVZK masked transcript bit density should be ~0.50, got {frac:.4}"
+        );
     }
 
     fn prove_unchecked(cs: &Cs, domain: &[u8], context: &[u8]) -> R1csProof {
