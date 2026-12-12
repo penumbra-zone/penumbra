@@ -207,6 +207,25 @@ pub enum RootCommand {
         cmd: crate::pq::CustodySignerCommand,
     },
 
+    /// Paid OpenAI-compatible front for a compute provider (PayWord-metered penumbra-2 channels).
+    ComputeProvider {
+        #[clap(long, default_value = "127.0.0.1:26910")]
+        bind: SocketAddr,
+        /// OpenAI-compatible upstream base URL, e.g. http://127.0.0.1:11434/v1 (Ollama).
+        #[clap(long)]
+        upstream: String,
+        #[clap(long, default_value = "http://127.0.0.1:26657")]
+        pq_rpc: String,
+        /// This provider's id (from `pcli pq compute register-provider`).
+        #[clap(long)]
+        provider_id: String,
+        /// MODEL_ID=UPSTREAM_MODEL, repeatable.
+        #[clap(long)]
+        serve: Vec<String>,
+        /// Channel accounting and best payment tokens (keep it: it is what you settle with).
+        #[clap(long)]
+        state: PathBuf,
+    },
     /// Serve a content-addressed open-source model hub (manifests + verified file blobs).
     HubServe {
         /// Store directory.

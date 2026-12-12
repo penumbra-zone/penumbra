@@ -6,7 +6,7 @@
 #   cargo build --release -p pd -p pcli && deployments/scripts/compute-market-e2e.sh
 set -euo pipefail
 R=${R:-$(cd "$(dirname "$0")/../.." && pwd)/target/release}; W=${W:-$(mktemp -d)/compute-market-e2e}
-pkill -9 -f "^$R/pd simplex-start" || true; pkill -9 -f "^$R/pd hub-serve" || true; sleep 1; rm -rf $W; mkdir -p $W
+pkill -9 -f "pd simplex-start.*127.0.0.1:26757" || true; pkill -9 -f "pd hub-serve.*127.0.0.1:26901" || true; sleep 1; rm -rf $W; mkdir -p $W
 (PENUMBRA_MAINNET_MODE=1 setsid $R/pd simplex-start --home $W/pd --chain-id penumbra-local-pq --grpc-bind 127.0.0.1:18080 --pq-rpc-bind 127.0.0.1:26757 --slot-ms 1000 >$W/pd.log 2>&1 &)
 for i in $(seq 60); do curl -sf localhost:26757/status >/dev/null && break; sleep 1; done
 PQ=http://127.0.0.1:26757
@@ -51,4 +51,5 @@ $R/pcli --home $W/buyer pq --rpc $PQ balance
 $R/pcli --home $W/prov pq --rpc $PQ balance
 curl -s $PQ/compute/market | python3 -c 'import json,sys;m=json.load(sys.stdin);print("skus:",[(s["outstanding"],s["backing_um"]) for s in m["skus"]],"channels:",len(m["channels"]))'
 $P exit
-pkill -9 -f "^$R/pd hub-serve" || true
+pkill -9 -f "pd hub-serve.*127.0.0.1:26901" || true
+pkill -9 -f "pd simplex-start.*127.0.0.1:26757" || true

@@ -97,6 +97,8 @@ pub struct ComputeProvider {
     pub bond_um: u64,
     pub skus: Vec<Hash32>,
     pub exited: bool,
+    /// Where the provider serves requests (OpenAI-compatible, with PayWord headers).
+    pub endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +372,13 @@ impl ComputeMarket {
                     return Err(bad("publish fee too low"));
                 }
             }
+            F::ComputeProviderEndpoint { provider_id, provider_nft_in, provider_nft_out, endpoint } => {
+                self.provider_authority(provider_id, provider_nft_in, provider_nft_out)?;
+                let ok_scheme = endpoint.starts_with("https://") || endpoint.starts_with("http://");
+                if !ok_scheme || endpoint.len() > 200 || !endpoint.chars().all(|c| c.is_ascii_graphic()) {
+                    return Err(bad("endpoint must be an http(s) URL of at most 200 printable chars"));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -382,7 +391,7 @@ impl ComputeMarket {
             F::ComputeProviderRegister { provider_id, bond_um, .. } => {
                 self.providers.insert(
                     *provider_id,
-                    ComputeProvider { provider_id: *provider_id, nft_seq: 0, bond_um: *bond_um, skus: Vec::new(), exited: false },
+                    ComputeProvider { provider_id: *provider_id, nft_seq: 0, bond_um: *bond_um, skus: Vec::new(), exited: false, endpoint: None },
                 );
             }
             F::ComputeSkuRegister { provider_id, sku_id, model_id, ai_tokens_per_credit, price_um, capacity_per_epoch, .. } => {
@@ -450,6 +459,12 @@ impl ComputeMarket {
                     p.exited = true;
                 }
             }
+            F::ComputeProviderEndpoint { provider_id, endpoint, .. } => {
+                if let Some(p) = self.providers.get_mut(provider_id) {
+                    p.nft_seq += 1;
+                    p.endpoint = Some(endpoint.clone());
+                }
+            }
             F::ComputeModelPublish { model_id, name, license, format, total_bytes, parent_model_id, .. } => {
                 self.models.insert(
                     *model_id,
@@ -503,6 +518,9 @@ pub fn compute_flow_items(flow: &crate::ExternalValueFlow) -> Option<Vec<(AssetI
             vec![(*provider_nft_in, 1, false), (*um_asset_id, *bond_um, true)]
         }
         F::ComputeModelPublish { um_asset_id, fee_um, .. } => vec![(*um_asset_id, *fee_um, false)],
+        F::ComputeProviderEndpoint { provider_nft_in, provider_nft_out, .. } => {
+            vec![(*provider_nft_in, 1, false), (*provider_nft_out, 1, true)]
+        }
         _ => return None,
     })
 }
@@ -512,7 +530,8 @@ pub fn compute_flow_static_ok(flow: &crate::ExternalValueFlow) -> bool {
     use crate::ExternalValueFlow as F;
     match flow {
         F::ComputeSkuRegister { provider_nft_in, provider_nft_out, .. }
-        | F::ComputeChannelSettle { provider_nft_in, provider_nft_out, .. } => provider_nft_in != provider_nft_out,
+        | F::ComputeChannelSettle { provider_nft_in, provider_nft_out, .. }
+        | F::ComputeProviderEndpoint { provider_nft_in, provider_nft_out, .. } => provider_nft_in != provider_nft_out,
         F::ComputeCreditMint { um_asset_id, credit_asset_id, .. }
         | F::ComputeCreditRefund { um_asset_id, credit_asset_id, .. } => um_asset_id != credit_asset_id,
         _ => true,

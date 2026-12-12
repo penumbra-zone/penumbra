@@ -611,6 +611,9 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
+        RootCommand::ComputeProvider { bind, upstream, pq_rpc, provider_id, serve, state } => {
+            pd::compute_provider::run(bind, upstream, pq_rpc, provider_id, serve, state).await?;
+        }
         RootCommand::HubServe { store, bind, pq_rpc } => {
             pd::hub::serve(store, bind, pq_rpc).await?;
         }

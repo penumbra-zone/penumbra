@@ -8,6 +8,7 @@
 pub mod metrics;
 
 pub mod cli;
+pub mod compute_provider;
 pub mod hub;
 pub mod migrate;
 pub mod network;

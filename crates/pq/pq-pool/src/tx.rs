@@ -457,6 +457,8 @@ pub enum ExternalValueFlow {
         um_asset_id: AssetId,
         fee_um: u64,
     },
+    /// Provider announces (or changes) the HTTPS endpoint its SKUs are served at: NFT seq n -> n+1.
+    ComputeProviderEndpoint { provider_id: Hash32, provider_nft_in: AssetId, provider_nft_out: AssetId, endpoint: String },
 }
 
 /// Private witness for a non-spending zero-knowledge `GovernanceDelegatorVote` action.
@@ -1119,7 +1121,8 @@ fn compute_and_check_balance(
             | ExternalValueFlow::ComputeChannelSettle { .. }
             | ExternalValueFlow::ComputeChannelClose { .. }
             | ExternalValueFlow::ComputeProviderExit { .. }
-            | ExternalValueFlow::ComputeModelPublish { .. }) => {
+            | ExternalValueFlow::ComputeModelPublish { .. }
+            | ExternalValueFlow::ComputeProviderEndpoint { .. }) => {
                 if !crate::compute::compute_flow_static_ok(f) {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -1934,7 +1937,8 @@ pub fn verify_tx_independent_with_min_profile(
             | ExternalValueFlow::ComputeChannelSettle { .. }
             | ExternalValueFlow::ComputeChannelClose { .. }
             | ExternalValueFlow::ComputeProviderExit { .. }
-            | ExternalValueFlow::ComputeModelPublish { .. }) => {
+            | ExternalValueFlow::ComputeModelPublish { .. }
+            | ExternalValueFlow::ComputeProviderEndpoint { .. }) => {
                 if !crate::compute::compute_flow_static_ok(f) {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }

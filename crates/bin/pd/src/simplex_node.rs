@@ -907,6 +907,7 @@ async fn handle_compute_market(
             "bond_um": p.bond_um,
             "skus": p.skus.iter().map(hex::encode).collect::<Vec<_>>(),
             "exited": p.exited,
+            "endpoint": p.endpoint,
         }))
         .collect();
     let channels: Vec<_> = m
@@ -944,6 +945,7 @@ async fn handle_compute_models(
                     "ai_tokens_per_credit": s.ai_tokens_per_credit,
                     "price_um": s.price_um,
                     "available_credits": s.mint_cap().saturating_sub(s.outstanding),
+                    "endpoint": m.providers.get(&s.provider_id).and_then(|p| p.endpoint.clone()),
                 }))
                 .collect();
             serde_json::json!({

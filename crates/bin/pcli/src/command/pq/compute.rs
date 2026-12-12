@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{get_status, get_witness, random_32, submit_tx};
 
+mod gateway;
+
 #[derive(Debug, clap::Subcommand)]
 pub enum ComputeCmd {
     /// Show providers, SKUs and open channels.
@@ -116,6 +118,29 @@ pub enum ComputeCmd {
     },
     /// List models in the hub registry with the providers serving them.
     Models,
+    /// Announce this provider's endpoint (where `pd compute-provider` is reachable).
+    SetEndpoint {
+        #[clap(long)]
+        url: String,
+    },
+    /// Settle every channel `pd compute-provider` holds payment tokens for.
+    SettleProxy {
+        /// Base URL of the provider proxy.
+        #[clap(long)]
+        proxy: String,
+    },
+    /// Local OpenAI-compatible gateway paying providers from this wallet: `model` may be a hub
+    /// model name or id; picks the cheapest provider, mints credits and opens channels as needed.
+    Gateway {
+        #[clap(long, default_value = "127.0.0.1:8787")]
+        bind: std::net::SocketAddr,
+        /// Credits to buy and lock per channel when a new channel is needed.
+        #[clap(long, default_value_t = 200)]
+        channel_credits: u64,
+        /// Channel lifetime in blocks.
+        #[clap(long, default_value_t = 43_200)]
+        channel_blocks: u64,
+    },
 }
 
 /// Local compute bookkeeping next to the PQ wallet.
@@ -131,6 +156,12 @@ struct BuyerChannel {
     sku: String,
     credits: u64,
     seed: String,
+    /// Units the provider reported consumed (paid with the next request).
+    #[serde(default)]
+    consumed: u64,
+    /// The provider refused further requests (exhausted or near expiry): close it.
+    #[serde(default)]
+    done: bool,
 }
 
 impl ComputeBook {
@@ -257,6 +288,38 @@ impl Ctx<'_> {
     }
 }
 
+async fn settle(cx: &Ctx<'_>, pid: &Hash32, channel: &str, units: u64, token: &str) -> Result<()> {
+    let cid = parse_id(channel)?;
+    let m = cx.market().await?;
+    let ch = m.channels.iter().find(|c| c.channel_id == *channel).ok_or_else(|| anyhow!("unknown channel"))?;
+    let s = m.skus.iter().find(|s| s.sku_id == ch.sku_id).ok_or_else(|| anyhow!("unknown sku"))?;
+    if s.provider_id != hex::encode(pid) {
+        bail!("channel belongs to another provider");
+    }
+    let (nft_in_denom, seq) = cx.provider_nft(pid)?;
+    let (nft_in, nft_out) = (provider_nft_asset_id(pid, seq), provider_nft_asset_id(pid, seq + 1));
+    let um = asset_id_from_denom(UM);
+    let um_out = units * s.price_um;
+    let h = cx
+        .run(
+            &[(&nft_in_denom, 1)],
+            vec![(nft_denom(pid, seq + 1), 1, nft_out), (UM.to_string(), um_out, um)],
+            vec![ExternalValueFlow::ComputeChannelSettle {
+                channel_id: cid,
+                provider_id: *pid,
+                provider_nft_in: nft_in,
+                provider_nft_out: nft_out,
+                preimage: parse_id(token)?,
+                units,
+                um_asset_id: um,
+                um_out,
+            }],
+        )
+        .await?;
+    println!("settled {units} units of channel {channel} for {um_out} upenumbra at height {h} (of {} locked)", ch.credits);
+    Ok(())
+}
+
 fn nft_denom(pid: &Hash32, seq: u64) -> String {
     format!("computeprovider_{}_{seq}", hex::encode(pid))
 }
@@ -358,7 +421,7 @@ pub async fn exec(cmd: &ComputeCmd, client: &reqwest::Client, rpc: &str, wallet_
                     }],
                 )
                 .await?;
-            book.channels.insert(hex::encode(cid), BuyerChannel { sku: sku.clone(), credits: *credits, seed: hex::encode(seed) });
+            book.channels.insert(hex::encode(cid), BuyerChannel { sku: sku.clone(), credits: *credits, seed: hex::encode(seed), consumed: 0, done: false });
             book.save(&book_path)?;
             println!("channel {} open at height {h}: {credits} credits, expires at {expiry}", hex::encode(cid));
         }
@@ -371,34 +434,7 @@ pub async fn exec(cmd: &ComputeCmd, client: &reqwest::Client, rpc: &str, wallet_
             println!("{}", hex::encode(payword_token(&seed, c.credits, *units)));
         }
         ComputeCmd::Settle { channel, units, token } => {
-            let pid = book.provider()?;
-            let cid = parse_id(channel)?;
-            let m = cx.market().await?;
-            let ch = m.channels.iter().find(|c| c.channel_id == *channel).ok_or_else(|| anyhow!("unknown channel"))?;
-            let s = m.skus.iter().find(|s| s.sku_id == ch.sku_id).ok_or_else(|| anyhow!("unknown sku"))?;
-            if s.provider_id != hex::encode(pid) {
-                bail!("channel belongs to another provider");
-            }
-            let (nft_in_denom, seq) = cx.provider_nft(&pid)?;
-            let (nft_in, nft_out) = (provider_nft_asset_id(&pid, seq), provider_nft_asset_id(&pid, seq + 1));
-            let um_out = units * s.price_um;
-            let h = cx
-                .run(
-                    &[(&nft_in_denom, 1)],
-                    vec![(nft_denom(&pid, seq + 1), 1, nft_out), (UM.to_string(), um_out, um)],
-                    vec![ExternalValueFlow::ComputeChannelSettle {
-                        channel_id: cid,
-                        provider_id: pid,
-                        provider_nft_in: nft_in,
-                        provider_nft_out: nft_out,
-                        preimage: parse_id(token)?,
-                        units: *units,
-                        um_asset_id: um,
-                        um_out,
-                    }],
-                )
-                .await?;
-            println!("settled {units} units of channel {channel} for {um_out} upenumbra at height {h} (of {} locked)", ch.credits);
+            settle(&cx, &book.provider()?, channel, *units, token).await?;
         }
         ComputeCmd::Close { channel } => {
             let cid = parse_id(channel)?;
@@ -494,6 +530,42 @@ pub async fn exec(cmd: &ComputeCmd, client: &reqwest::Client, rpc: &str, wallet_
                 println!("  {} ok ({} bytes)", f.path, f.size);
             }
             println!("model {model} verified in {}", out.display());
+        }
+        ComputeCmd::SetEndpoint { url } => {
+            let pid = book.provider()?;
+            let (nft_in_denom, seq) = cx.provider_nft(&pid)?;
+            let (nft_in, nft_out) = (provider_nft_asset_id(&pid, seq), provider_nft_asset_id(&pid, seq + 1));
+            let h = cx
+                .run(&[(&nft_in_denom, 1)], vec![(nft_denom(&pid, seq + 1), 1, nft_out)], vec![ExternalValueFlow::ComputeProviderEndpoint { provider_id: pid, provider_nft_in: nft_in, provider_nft_out: nft_out, endpoint: url.clone() }])
+                .await?;
+            println!("endpoint {url} announced at height {h}");
+        }
+        ComputeCmd::SettleProxy { proxy } => {
+            let pid = book.provider()?;
+            let v: serde_json::Value = client.get(format!("{proxy}/provider/channels")).send().await?.error_for_status()?.json().await?;
+            let on_chain = cx.market().await?;
+            for c in v["channels"].as_array().cloned().unwrap_or_default() {
+                let (Some(id), Some(units), Some(token)) = (c["channel_id"].as_str(), c["paid_units"].as_u64(), c["token"].as_str()) else { continue };
+                let open = on_chain.channels.iter().any(|x| x.channel_id == id && x.settled_units.is_none());
+                if units == 0 || !open {
+                    continue;
+                }
+                if let Err(e) = settle(&cx, &pid, id, units, token).await {
+                    println!("channel {id}: {e:#}");
+                }
+            }
+        }
+        ComputeCmd::Gateway { bind, channel_credits, channel_blocks } => {
+            gateway::serve(gateway::Gw {
+                client: client.clone(),
+                rpc: rpc.to_string(),
+                wallet_path: wallet_path.to_path_buf(),
+                book_path: book_path.clone(),
+                profile,
+                channel_credits: *channel_credits,
+                channel_blocks: *channel_blocks,
+            }, *bind)
+            .await?;
         }
         ComputeCmd::Exit => {
             let pid = book.provider()?;

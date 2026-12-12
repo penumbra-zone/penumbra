@@ -5070,6 +5070,7 @@ dependencies = [
  "ark-ff",
  "assert_cmd",
  "async-stream",
+ "axum",
  "base64 0.21.7",
  "bincode",
  "blake2b_simd 1.0.2",
