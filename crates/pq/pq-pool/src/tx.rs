@@ -444,6 +444,19 @@ pub enum ExternalValueFlow {
     ComputeChannelClose { channel_id: Hash32, channel_nft_id: AssetId, credit_asset_id: AssetId, credits_back: u64 },
     /// Provider with no outstanding credits burns its NFT and takes its bond back.
     ComputeProviderExit { provider_id: Hash32, provider_nft_in: AssetId, um_asset_id: AssetId, bond_um: u64 },
+    /// Publish an open-source model to the hub registry: `model_id` = BLAKE3 of its file manifest
+    /// (`hub.rs`). Burns `fee_um` against spam. Entries are immutable; a new version is a new model.
+    ComputeModelPublish {
+        model_id: Hash32,
+        name: String,
+        license: String,
+        format: String,
+        total_bytes: u64,
+        /// Base model this one derives from (fine-tune, quantization); all zero for none.
+        parent_model_id: Hash32,
+        um_asset_id: AssetId,
+        fee_um: u64,
+    },
 }
 
 /// Private witness for a non-spending zero-knowledge `GovernanceDelegatorVote` action.
@@ -1105,7 +1118,8 @@ fn compute_and_check_balance(
             | ExternalValueFlow::ComputeChannelOpen { .. }
             | ExternalValueFlow::ComputeChannelSettle { .. }
             | ExternalValueFlow::ComputeChannelClose { .. }
-            | ExternalValueFlow::ComputeProviderExit { .. }) => {
+            | ExternalValueFlow::ComputeProviderExit { .. }
+            | ExternalValueFlow::ComputeModelPublish { .. }) => {
                 if !crate::compute::compute_flow_static_ok(f) {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -1919,7 +1933,8 @@ pub fn verify_tx_independent_with_min_profile(
             | ExternalValueFlow::ComputeChannelOpen { .. }
             | ExternalValueFlow::ComputeChannelSettle { .. }
             | ExternalValueFlow::ComputeChannelClose { .. }
-            | ExternalValueFlow::ComputeProviderExit { .. }) => {
+            | ExternalValueFlow::ComputeProviderExit { .. }
+            | ExternalValueFlow::ComputeModelPublish { .. }) => {
                 if !crate::compute::compute_flow_static_ok(f) {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }

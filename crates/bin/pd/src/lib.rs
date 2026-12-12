@@ -8,6 +8,7 @@
 pub mod metrics;
 
 pub mod cli;
+pub mod hub;
 pub mod migrate;
 pub mod network;
 pub mod pq;

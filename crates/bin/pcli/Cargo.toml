@@ -92,7 +92,7 @@ rand = {workspace = true}
 rand_chacha = {workspace = true}
 rand_core = {workspace = true, features = ["getrandom"]}
 regex = {workspace = true}
-reqwest = {workspace = true}
+reqwest = {workspace = true, features = ["stream"]}
 rpassword = {workspace = true}
 rustls = {workspace = true}
 serde = {workspace = true, features = ["derive"]}
@@ -103,7 +103,8 @@ simple-base64 = "0.23"
 tendermint = {workspace = true, features = ["rust-crypto"], default-features = true}
 tokio = {workspace = true, features = ["full"]}
 tokio-stream = {workspace = true}
-tokio-util = {workspace = true}
+tokio-util = {workspace = true, features = ["io"]}
+blake3 = "1.5"
 toml = {workspace = true, features = ["preserve_order"]}
 tonic = {workspace = true, features = ["tls-webpki-roots", "tls"]}
 tower = {workspace = true, features = ["full"]}

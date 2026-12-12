@@ -1,6 +1,7 @@
 //! `penumbra-pq-pool`: the `penumbra-2` coexisting post-quantum shielded pool & DEX tx engine.
 
 pub mod compute;
+pub mod hub;
 pub mod keys;
 pub mod memo;
 pub mod pool;
@@ -24,7 +25,7 @@ pub use keys::{
     unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqAddress,
     PqFullViewingKey, PqNote, PqSpendKey,
 };
-pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku};
+pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku, ModelRecord};
 pub use memo::{
     DaMemoTier, MemoError, PqEncryptedMemo, MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD,
 };

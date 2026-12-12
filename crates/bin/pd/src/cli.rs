@@ -207,6 +207,17 @@ pub enum RootCommand {
         cmd: crate::pq::CustodySignerCommand,
     },
 
+    /// Serve a content-addressed open-source model hub (manifests + verified file blobs).
+    HubServe {
+        /// Store directory.
+        #[clap(long)]
+        store: PathBuf,
+        #[clap(long, default_value = "127.0.0.1:26900")]
+        bind: SocketAddr,
+        /// penumbra-2 PQ RPC; when set, only models published on chain are accepted.
+        #[clap(long)]
+        pq_rpc: Option<String>,
+    },
     /// Start a FULL Penumbra node (`penumbra_sdk_app::App` + full gRPC/gRPC-Web `:8080` + DEX +
     /// `penumbra-2` PQ pool) driven directly by Commonware-style Simplex BFT + ZODA DA (NO CometBFT!).
     SimplexStart {

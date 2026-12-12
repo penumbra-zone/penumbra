@@ -87,6 +87,35 @@ pub enum ComputeCmd {
     },
     /// Leave the market and take the bond back (no credits may be outstanding).
     Exit,
+    /// Publish a local open-source model directory to the hub registry (burns 10 UM), and upload
+    /// its files to a hub if `--hub` is given.
+    PublishModel {
+        #[clap(long)]
+        dir: PathBuf,
+        #[clap(long)]
+        name: String,
+        /// SPDX-style license id, e.g. apache-2.0, mit, llama3.1.
+        #[clap(long)]
+        license: String,
+        #[clap(long, default_value = "safetensors")]
+        format: String,
+        /// Base model id (for fine-tunes and quantizations).
+        #[clap(long)]
+        parent: Option<String>,
+        #[clap(long)]
+        hub: Option<String>,
+    },
+    /// Download a model from a hub and verify every file against its content-addressed manifest.
+    FetchModel {
+        #[clap(long)]
+        model: String,
+        #[clap(long)]
+        hub: String,
+        #[clap(long)]
+        out: PathBuf,
+    },
+    /// List models in the hub registry with the providers serving them.
+    Models,
 }
 
 /// Local compute bookkeeping next to the PQ wallet.
@@ -388,6 +417,83 @@ pub async fn exec(cmd: &ComputeCmd, client: &reqwest::Client, rpc: &str, wallet_
             book.channels.remove(channel);
             book.save(&book_path)?;
             println!("closed channel {channel} at height {h} (market height {}): {back} credits back", m.height);
+        }
+        ComputeCmd::Models => {
+            let v: serde_json::Value = client.get(format!("{rpc}/compute/models")).send().await?.error_for_status()?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        ComputeCmd::PublishModel { dir, name, license, format, parent, hub } => {
+            let m = penumbra_pq_pool::hub::manifest_of_dir(dir).with_context(|| format!("hash {}", dir.display()))?;
+            let model_id = m.model_id();
+            let parent_model_id = match parent {
+                Some(p) => parse_id(p)?,
+                None => [0u8; 32],
+            };
+            let fee = penumbra_pq_pool::compute::MODEL_PUBLISH_FEE_UM;
+            let h = cx
+                .run(
+                    &[(UM, fee)],
+                    vec![],
+                    vec![ExternalValueFlow::ComputeModelPublish {
+                        model_id,
+                        name: name.clone(),
+                        license: license.clone(),
+                        format: format.clone(),
+                        total_bytes: m.total_bytes(),
+                        parent_model_id,
+                        um_asset_id: um,
+                        fee_um: fee,
+                    }],
+                )
+                .await?;
+            println!("model {} ({name}, {} files, {} bytes) published at height {h}", hex::encode(model_id), m.files.len(), m.total_bytes());
+            if let Some(hub) = hub {
+                let id = hex::encode(model_id);
+                client.put(format!("{hub}/manifests/{id}")).body(m.canonical_bytes()).send().await?.error_for_status().context("upload manifest")?;
+                for f in &m.files {
+                    let file = tokio::fs::File::open(dir.join(&f.path)).await?;
+                    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::with_capacity(file, 1 << 20));
+                    client.put(format!("{hub}/blobs/{}", f.blake3)).body(body).send().await?.error_for_status().with_context(|| format!("upload {}", f.path))?;
+                    println!("  uploaded {} ({} bytes)", f.path, f.size);
+                }
+            }
+        }
+        ComputeCmd::FetchModel { model, hub, out } => {
+            let id = parse_id(model)?;
+            let bytes = client.get(format!("{hub}/manifests/{model}")).send().await?.error_for_status()?.bytes().await?;
+            let m = penumbra_pq_pool::hub::ModelManifest::from_canonical_bytes(&bytes).map_err(|e| anyhow!(e))?;
+            if m.model_id() != id {
+                bail!("hub served a manifest for a different model");
+            }
+            for f in &m.files {
+                let dest = out.join(&f.path);
+                if let Some(d) = dest.parent() {
+                    tokio::fs::create_dir_all(d).await?;
+                }
+                if penumbra_pq_pool::hub::hash_file(&dest).map_or(false, |(h, s)| h == f.blake3 && s == f.size) {
+                    continue; // already have it
+                }
+                let mut resp = client.get(format!("{hub}/blobs/{}", f.blake3)).send().await?.error_for_status()?;
+                let tmp = dest.with_extension("part");
+                let mut file = tokio::fs::File::create(&tmp).await?;
+                let mut hasher = blake3::Hasher::new();
+                let mut n = 0u64;
+                while let Some(chunk) = resp.chunk().await? {
+                    n += chunk.len() as u64;
+                    if n > f.size {
+                        bail!("{} is larger than the manifest says", f.path);
+                    }
+                    hasher.update(&chunk);
+                    tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+                }
+                if n != f.size || hasher.finalize().to_hex().as_str() != f.blake3 {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    bail!("{} does not match the manifest", f.path);
+                }
+                tokio::fs::rename(&tmp, &dest).await?;
+                println!("  {} ok ({} bytes)", f.path, f.size);
+            }
+            println!("model {model} verified in {}", out.display());
         }
         ComputeCmd::Exit => {
             let pid = book.provider()?;

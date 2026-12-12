@@ -29,6 +29,8 @@ use crate::{AssetId, Hash32};
 pub const BACKLOG_EPOCHS: u64 = 4;
 /// Minimum provider bond (1,000 UM in base units).
 pub const MIN_PROVIDER_BOND_UM: u64 = 1_000 * 1_000_000;
+/// UM burned to publish a model (10 UM).
+pub const MODEL_PUBLISH_FEE_UM: u64 = 10 * 1_000_000;
 /// Longest hash chain (credits) a channel may lock; bounds settlement verification work.
 pub const MAX_CHANNEL_CREDITS: u64 = 100_000;
 
@@ -130,6 +132,22 @@ pub struct ComputeChannel {
     pub settled_units: Option<u64>,
 }
 
+/// A model in the hub registry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRecord {
+    pub model_id: Hash32,
+    pub name: String,
+    pub license: String,
+    pub format: String,
+    pub total_bytes: u64,
+    pub parent_model_id: Option<Hash32>,
+    pub published_height: u64,
+}
+
+fn text_ok(s: &str, max: usize, extra: &str) -> bool {
+    !s.is_empty() && s.len() <= max && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
 /// The compute market's consensus state. Kept next to (not inside) the pool's persisted layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputeMarket {
@@ -139,6 +157,8 @@ pub struct ComputeMarket {
     pub skus: BTreeMap<Hash32, ComputeSku>,
     pub channels: BTreeMap<Hash32, ComputeChannel>,
     pub closed_channels: BTreeSet<Hash32>,
+    /// Hub registry of open-source models, by model id.
+    pub models: BTreeMap<Hash32, ModelRecord>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -156,7 +176,7 @@ impl ComputeMarket {
     /// Commitment to the whole market (BTree-ordered, so deterministic). `None` while empty, so
     /// chains without compute activity keep their existing pool state root.
     pub fn commitment(&self) -> Option<Hash32> {
-        if self.providers.is_empty() && self.channels.is_empty() && self.closed_channels.is_empty() {
+        if self.providers.is_empty() && self.channels.is_empty() && self.closed_channels.is_empty() && self.models.is_empty() {
             return None;
         }
         let mut m = self.clone();
@@ -207,15 +227,18 @@ impl ComputeMarket {
                 provider_nft_in,
                 provider_nft_out,
                 sku_id,
+                model_id,
                 credit_asset_id: credit,
                 ai_tokens_per_credit,
                 price_um,
                 capacity_per_epoch,
-                ..
             } => {
                 self.provider_authority(provider_id, provider_nft_in, provider_nft_out)?;
                 if self.skus.contains_key(sku_id) {
                     return Err(bad("sku id already registered"));
+                }
+                if !self.models.contains_key(model_id) {
+                    return Err(bad("model is not in the hub registry"));
                 }
                 if *credit != credit_asset_id(sku_id) {
                     return Err(bad("credit asset id mismatch"));
@@ -330,6 +353,23 @@ impl ComputeMarket {
                     return Err(bad("credits still outstanding"));
                 }
             }
+            F::ComputeModelPublish { model_id, name, license, format, total_bytes, parent_model_id, um_asset_id, fee_um } => {
+                if self.models.contains_key(model_id) {
+                    return Err(bad("model already published"));
+                }
+                if !text_ok(name, 96, "-_./: ()") || !text_ok(license, 32, "-.+") || !text_ok(format, 16, "-_.") {
+                    return Err(bad("name, license or format malformed"));
+                }
+                if *total_bytes == 0 {
+                    return Err(bad("model has no bytes"));
+                }
+                if *parent_model_id != [0u8; 32] && !self.models.contains_key(parent_model_id) {
+                    return Err(bad("parent model is not registered"));
+                }
+                if um_asset_id != um || *fee_um < MODEL_PUBLISH_FEE_UM {
+                    return Err(bad("publish fee too low"));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -410,6 +450,20 @@ impl ComputeMarket {
                     p.exited = true;
                 }
             }
+            F::ComputeModelPublish { model_id, name, license, format, total_bytes, parent_model_id, .. } => {
+                self.models.insert(
+                    *model_id,
+                    ModelRecord {
+                        model_id: *model_id,
+                        name: name.clone(),
+                        license: license.clone(),
+                        format: format.clone(),
+                        total_bytes: *total_bytes,
+                        parent_model_id: (*parent_model_id != [0u8; 32]).then_some(*parent_model_id),
+                        published_height: self.height,
+                    },
+                );
+            }
             _ => {}
         }
     }
@@ -448,6 +502,7 @@ pub fn compute_flow_items(flow: &crate::ExternalValueFlow) -> Option<Vec<(AssetI
         F::ComputeProviderExit { provider_nft_in, um_asset_id, bond_um, .. } => {
             vec![(*provider_nft_in, 1, false), (*um_asset_id, *bond_um, true)]
         }
+        F::ComputeModelPublish { um_asset_id, fee_um, .. } => vec![(*um_asset_id, *fee_um, false)],
         _ => return None,
     })
 }
@@ -526,7 +581,7 @@ mod tests {
 
         // provider: register with a bond and one SKU in ONE tx (nft seq 0 -> 1)
         let bond = MIN_PROVIDER_BOND_UM;
-        let funds = net.fund(&provider, um, bond);
+        let funds = net.fund(&provider, um, bond + MODEL_PUBLISH_FEE_UM);
         let pid = provider_id_from_nonce(&[7; 32]);
         let sid = sku_id(&pid, &[8; 32]);
         let model = blake3_hash(b"model", b"llama-3.1-70b weights manifest");
@@ -540,6 +595,16 @@ mod tests {
                 vec![funds],
                 vec![nft_note],
                 vec![
+                    F::ComputeModelPublish {
+                        model_id: model,
+                        name: "Llama-3.1-70B-Instruct".into(),
+                        license: "llama3.1".into(),
+                        format: "safetensors".into(),
+                        total_bytes: 141_000_000_000,
+                        parent_model_id: [0; 32],
+                        um_asset_id: um,
+                        fee_um: MODEL_PUBLISH_FEE_UM,
+                    },
                     F::ComputeProviderRegister { provider_id: pid, um_asset_id: um, bond_um: bond, provider_nft_id: nft0 },
                     F::ComputeSkuRegister {
                         provider_id: pid,

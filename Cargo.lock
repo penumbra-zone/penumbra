@@ -5073,6 +5073,7 @@ dependencies = [
  "base64 0.21.7",
  "bincode",
  "blake2b_simd 1.0.2",
+ "blake3",
  "bytes",
  "camino",
  "clap",
@@ -5219,6 +5220,7 @@ dependencies = [
  "base64 0.21.7",
  "bincode",
  "blake2b_simd 1.0.2",
+ "blake3",
  "bytes",
  "chrono",
  "clap",
@@ -5408,6 +5410,7 @@ dependencies = [
 name = "penumbra-pq-pool"
 version = "2.1.1"
 dependencies = [
+ "blake3",
  "hex",
  "ligerito",
  "ligerito-binary-fields",

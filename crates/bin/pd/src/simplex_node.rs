@@ -924,6 +924,43 @@ async fn handle_compute_market(
     Ok(Json(serde_json::json!({ "height": m.height, "providers": providers, "skus": skus, "channels": channels })))
 }
 
+/// Hub registry of open-source models, each with the SKUs (providers) that serve it.
+async fn handle_compute_models(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st.bridge.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let m = &g.pool.compute;
+    let models: Vec<_> = m
+        .models
+        .values()
+        .map(|r| {
+            let skus: Vec<_> = m
+                .skus
+                .values()
+                .filter(|s| s.model_id == r.model_id && m.providers.get(&s.provider_id).map_or(false, |p| !p.exited))
+                .map(|s| serde_json::json!({
+                    "sku_id": hex::encode(s.sku_id),
+                    "provider_id": hex::encode(s.provider_id),
+                    "ai_tokens_per_credit": s.ai_tokens_per_credit,
+                    "price_um": s.price_um,
+                    "available_credits": s.mint_cap().saturating_sub(s.outstanding),
+                }))
+                .collect();
+            serde_json::json!({
+                "model_id": hex::encode(r.model_id),
+                "name": r.name,
+                "license": r.license,
+                "format": r.format,
+                "total_bytes": r.total_bytes,
+                "parent_model_id": r.parent_model_id.map(hex::encode),
+                "published_height": r.published_height,
+                "skus": skus,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "models": models })))
+}
+
 fn persist_pq_pool_fsync(path: &std::path::Path, bytes: &[u8]) {
     let tmp = path.with_extension("postcard.tmp");
     if let Ok(mut f) = std::fs::File::create(&tmp) {
@@ -7704,6 +7741,7 @@ pub async fn run_simplex_node(
     let mut pq_router = Router::new()
         .route("/status", get(handle_pq_status))
         .route("/compute/market", get(handle_compute_market))
+        .route("/compute/models", get(handle_compute_models))
         .route("/witness/:pos", get(handle_pq_witness))
         .route("/submit_tx", post(handle_pq_submit_tx))
         .route("/zoda_verify_latest", get(handle_pq_zoda_verify_latest))

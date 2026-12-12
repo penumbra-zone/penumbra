@@ -45,6 +45,7 @@ ed25519-consensus                = { workspace = true }
 flate2                           = "1.0.28"
 fs_extra                         = "1.3.0"
 futures                          = { workspace = true }
+blake3                           = "1.5"
 hex                              = { workspace = true }
 http                             = { workspace = true }
 ibc-proto                        = { workspace = true, default-features = false, features = ["server"] }
@@ -107,7 +108,7 @@ tendermint-proto = { workspace = true }
 tendermint-rpc = { workspace = true, features = ["http-client"] }
 tokio = { workspace = true, features = ["full"] }
 tokio-stream = { workspace = true }
-tokio-util = { workspace = true, features = ["compat"] }
+tokio-util = { workspace = true, features = ["compat", "io"] }
 toml = { workspace = true }
 tonic = { workspace = true }
 tonic-reflection = { workspace = true }

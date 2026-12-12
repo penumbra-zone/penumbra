@@ -611,6 +611,9 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
+        RootCommand::HubServe { store, bind, pq_rpc } => {
+            pd::hub::serve(store, bind, pq_rpc).await?;
+        }
         RootCommand::CustodySigner { cmd } => {
             pd::pq::run_custody_signer(cmd).await?;
         }
