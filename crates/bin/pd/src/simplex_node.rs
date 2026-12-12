@@ -900,7 +900,13 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn make_begin_block(chain_id: &str, height: u64, timestamp_ms: u64, app_hash: [u8; 32]) -> Result<request::BeginBlock> {
+fn make_begin_block(
+    chain_id: &str,
+    height: u64,
+    timestamp_ms: u64,
+    app_hash: [u8; 32],
+    v1_votes: &[tendermint::abci::types::VoteInfo],
+) -> Result<request::BeginBlock> {
     let time = Time::from_unix_timestamp(
         (timestamp_ms / 1000) as i64,
         ((timestamp_ms % 1000) * 1_000_000) as u32,
@@ -934,15 +940,109 @@ fn make_begin_block(chain_id: &str, height: u64, timestamp_ms: u64, app_hash: [u
             evidence_hash: None,
             proposer_address: account::Id::new([0u8; 20]),
         },
+        // The simplex quorum finalized the previous block. penumbra-1 counts uptime from these
+        // votes, so its genesis validators (one per simplex validator) are reported as having
+        // signed; without this they would be jailed for downtime.
         last_commit_info: CommitInfo {
             round: 0u16.into(),
-            votes: vec![],
+            votes: v1_votes.to_vec(),
         },
         byzantine_validators: vec![],
     })
 }
 
-/// Seed realistic multi-level DEX orderbooks (`UM/USDC`, `opZEC/USDC`, `pBTC/USDC`, `UM/opZEC`)
+/// penumbra-1 genesis validators of a simplex chain, one per simplex validator.
+///
+/// penumbra-1 governance only passes proposals with validator votes, so a simplex chain needs
+/// v1 validators. Their spend keys are generated on first start and kept in
+/// `<home>/v1-validators/validator-<i>.seed` (BIP-39 phrase, account 0): the identity and
+/// governance key is the wallet's spend verification key, as `pcli validator` expects, so
+/// `pcli init soft-kms import-phrase` with that phrase can `pcli validator vote cast`.
+struct V1GenesisValidator {
+    validator: penumbra_sdk_stake::validator::Validator,
+    address: SdkAddress,
+}
+
+/// Self-delegated stake of each v1 genesis validator (1M UM).
+const V1_VALIDATOR_STAKE: u128 = 1_000_000 * 1_000_000;
+/// UM each v1 genesis validator wallet holds for vote transaction fees (1k UM).
+const V1_VALIDATOR_FEE_UM: u128 = 1_000 * 1_000_000;
+
+fn v1_validator_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("v1-validators")
+}
+
+/// Load the v1 validator keys from `data_dir`, creating them when `create` is set.
+fn load_v1_validators(data_dir: &std::path::Path, n: usize, create: bool) -> Result<Vec<V1GenesisValidator>> {
+    use penumbra_sdk_keys::keys::{Bip44Path, SeedPhrase, SpendKey};
+    use penumbra_sdk_stake::{FundingStreams, GovernanceKey, IdentityKey};
+    let dir = v1_validator_dir(data_dir);
+    if !dir.exists() {
+        if !create {
+            return Ok(Vec::new());
+        }
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        for i in 0..n {
+            let path = dir.join(format!("validator-{i}.seed"));
+            std::fs::write(&path, SeedPhrase::generate(OsRng).to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        let path = dir.join(format!("validator-{i}.seed"));
+        let phrase: SeedPhrase = std::fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?
+            .trim()
+            .parse()
+            .with_context(|| format!("parse {}", path.display()))?;
+        let sk = SpendKey::from_seed_phrase_bip44(phrase.clone(), &Bip44Path::new(0));
+        let fvk = sk.full_viewing_key();
+        let vk = fvk.spend_verification_key().clone();
+        // simplex does the consensus signing; the v1 consensus key only names the validator in
+        // `last_commit_info`, derived from the phrase so it is stable across restarts
+        let mut h = Sha256::new();
+        h.update(b"penumbra2-simplex-v1-consensus-key");
+        h.update(phrase.to_string().as_bytes());
+        let seed: [u8; 32] = h.finalize().into();
+        let cons = ed25519_consensus::SigningKey::from(seed).verification_key();
+        let consensus_key = tendermint::PublicKey::from_raw_ed25519(cons.as_bytes())
+            .ok_or_else(|| anyhow!("bad ed25519 consensus key"))?;
+        let validator = penumbra_sdk_stake::validator::Validator {
+            identity_key: IdentityKey(vk.into()),
+            governance_key: GovernanceKey(vk),
+            consensus_key,
+            name: format!("simplex-validator-{i}"),
+            website: String::new(),
+            description: format!("penumbra-1 identity of simplex validator {i}"),
+            enabled: true,
+            funding_streams: FundingStreams::default(),
+            sequence_number: 0,
+        };
+        out.push(V1GenesisValidator { validator, address: fvk.payment_address(0u32.into()).0 });
+    }
+    Ok(out)
+}
+
+/// `last_commit_info` votes for the v1 validators: every one signed.
+fn v1_commit_votes(vals: &[V1GenesisValidator]) -> Vec<tendermint::abci::types::VoteInfo> {
+    use tendermint::abci::types::{BlockSignatureInfo, Validator, VoteInfo};
+    vals.iter()
+        .map(|v| VoteInfo {
+            validator: Validator {
+                address: account::Id::from(v.validator.consensus_key).as_bytes().try_into().expect("20-byte address"),
+                power: tendermint::vote::Power::from(1u8),
+            },
+            sig_info: BlockSignatureInfo::Flag(tendermint::block::BlockIdFlag::Commit),
+        })
+        .collect()
+}
+
+/// Seed DEX realistic multi-level DEX orderbooks (`UM/USDC`, `opZEC/USDC`, `pBTC/USDC`, `UM/opZEC`)
 /// directly into `penumbra_sdk_dex` so Veil `/trade`, `/api/book/v2`, and `SimulateTrade`
 /// immediately display live concentrated liquidity!
 async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
@@ -5349,9 +5449,30 @@ pub async fn run_simplex_node(
         .map(|r| r.0)
         .unwrap_or([0u8; 32]);
 
+    let v1_validators = load_v1_validators(&data_dir, validators, existing_height.is_none())?;
+    let v1_commit_votes = v1_commit_votes(&v1_validators);
     if existing_height.is_none() {
         let mut genesis = GenesisContent::default();
         genesis.chain_id = chain_id.clone();
+        for v in &v1_validators {
+            let delegation = penumbra_sdk_stake::DelegationToken::from(&v.validator.identity_key).denom();
+            genesis.shielded_pool_content.allocations.push(penumbra_sdk_shielded_pool::genesis::Allocation {
+                raw_amount: V1_VALIDATOR_STAKE.into(),
+                raw_denom: delegation.to_string(),
+                address: v.address.clone(),
+            });
+            genesis.shielded_pool_content.allocations.push(penumbra_sdk_shielded_pool::genesis::Allocation {
+                raw_amount: V1_VALIDATOR_FEE_UM.into(),
+                raw_denom: "upenumbra".to_string(),
+                address: v.address.clone(),
+            });
+            genesis.stake_content.validators.push(v.validator.clone().into());
+        }
+        tracing::info!(n = v1_validators.len(), dir = %v1_validator_dir(&data_dir).display(), "penumbra-1 genesis validators");
+        // genesis-only override of the governance voting period (blocks), for test networks
+        if let Some(b) = std::env::var("PENUMBRA_SIMPLEX_PROPOSAL_VOTING_BLOCKS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            genesis.governance_content.governance_params.proposal_voting_blocks = b;
+        }
         // Ensure USDC is a fixed DEX routing candidate alongside UM!
         if let Some(usdc) = REGISTRY.parse_denom(NOBLE_USDC_DENOM) {
             genesis.dex_content.dex_params.fixed_candidates.push(usdc.id());
@@ -6476,7 +6597,7 @@ pub async fn run_simplex_node(
                 ibc_relay_batch.push(item);
             }
 
-            let begin_req = match make_begin_block(&driver_chain_id, next_height, slot_time_ms, last_app_hash) {
+            let begin_req = match make_begin_block(&driver_chain_id, next_height, slot_time_ms, last_app_hash, &v1_commit_votes) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(?e, "failed to construct BeginBlock");
