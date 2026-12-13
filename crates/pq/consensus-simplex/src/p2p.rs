@@ -1530,38 +1530,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_jam_slot_batching_and_offline_leader_nullify() {
-        // Spawn ONLY 6 of 7 validators (validator 0 — the view 0 leader — is OFFLINE!).
-        let mut ports = Vec::new();
-        for _ in 0..7 {
-            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            ports.push(l.local_addr().expect("addr"));
-            drop(l);
-        }
-        let genesis = now_unix_ms() + 300; // slot 0 opens in 300ms
-        let mut handles = Vec::new();
-        for i in 1..7 {
-            let h = spawn_p2p_simplex_node(P2pNodeConfig {
-                validator_index: i,
-                p2p_bind: ports[i],
-                peers: ports.clone(),
-                zoda_k: 3,
-                blocks_per_epoch: 4,
-                slot_ms: 400,
-                genesis_unix_ms: genesis,
-                nullify_timeout_ms: 250,
-                data_dir: None,
-                zoda_retain_blocks: 16,
-                validator_seed: None,
-                validator_identities: None,
-                mainnet_mode: false,
-            })
-            .await
-            .expect("spawn p2p node");
-            handles.push(h);
-        }
-
-        // Submit TWO txs concurrently before slot 0 opens -> leader 0 is OFFLINE ->
-        // 6 honest peers cast 144 B NullifyVote(0) -> skip to slot 1 -> leader 1 batches BOTH txs!
+        // Prove BOTH txs BEFORE starting the slot clock so heavy parallel CPU load during
+        // `cargo test` never shifts the slot 0/1 timing window.
         let um = asset_id_from_denom("upenumbra");
         let alice = PqSpendKey::from_seed([0xAAu8; 32]);
         let bob = PqSpendKey::from_seed([0xBBu8; 32]);
@@ -1608,10 +1578,41 @@ mod tests {
                 &bob,
             )
             .expect("prove2");
-
         let b1 = postcard::to_allocvec(&tx1).expect("enc1");
         let b2 = postcard::to_allocvec(&tx2).expect("enc2");
 
+        // Spawn ONLY 6 of 7 validators (validator 0 — the view 0 leader — is OFFLINE!).
+        let mut ports = Vec::new();
+        for _ in 0..7 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+        let genesis = now_unix_ms() + 300; // slot 0 opens in 300ms
+        let mut handles = Vec::new();
+        for i in 1..7 {
+            let h = spawn_p2p_simplex_node(P2pNodeConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 3,
+                blocks_per_epoch: 4,
+                slot_ms: 400,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: 250,
+                data_dir: None,
+                zoda_retain_blocks: 16,
+                validator_seed: None,
+                validator_identities: None,
+                mainnet_mode: false,
+            })
+            .await
+            .expect("spawn p2p node");
+            handles.push(h);
+        }
+
+        // Submit TWO txs concurrently before slot 0 opens -> leader 0 is OFFLINE ->
+        // 6 honest peers cast 144 B NullifyVote(0) -> skip to slot 1 -> leader 1 batches BOTH txs!
         let (r1, r2) = tokio::join!(handles[1].submit_tx(b1), handles[4].submit_tx(b2));
         let c1 = r1.expect("tx1 committed");
         let c2 = r2.expect("tx2 committed");

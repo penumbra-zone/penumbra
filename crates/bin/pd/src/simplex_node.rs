@@ -19,22 +19,24 @@ use axum::{
 };
 use cnidarium::Storage;
 use penumbra_consensus_simplex::{
-    encode_block_da, reconstruct_and_verify, verify_deposit_quorum_via_proxy, verify_finality_cert,
-    BatchFillReceipt, BatchOrder, BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, ChainTapeEvent,
-    ChannelSnapshot, CharterMode, CurveType, CustodyChain, CustodyEpochInfo, DepositAttestation,
-    DepositQuorumCert, DerivativeKind, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry,
-    EscrowProxyScope, EscrowSecurityBudget, EscrowSlashFault, FrostCustodySignature,
-    GovernanceAction, LaunchedToken, OnChainRegistry, OnChainRegistrySnapshot, OwnershipTierProof,
+    encode_block_da, reconstruct_and_verify, spawn_replicated_simplex_driver,
+    verify_deposit_quorum_via_proxy, verify_finality_cert, BatchFillReceipt, BatchOrder,
+    BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, ChainTapeEvent, ChannelSnapshot,
+    CharterMode, CurveType, CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert,
+    DerivativeKind, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry, EscrowProxyScope,
+    EscrowSecurityBudget, EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken,
+    OnChainRegistry, OnChainRegistrySnapshot, OwnershipTierProof, ReplicatedP2pConfig,
     SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation,
-    TieredSyndicateChat, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig,
-    ZodaEncodedBlock, RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt,
-    CreateListingParams, EncryptedListing, EncryptedMarketplace, EscrowFloatMetrics,
-    EscrowGovernanceConfig, JurorProfile, LendingMarginEngine, LqtSnapshot, MarginSnapshot,
-    MarketOrder, PerpSnapshot, PqLiquidityTournamentEngine, RegisterGuildParams,
-    ShieldedPerpEngine, SubcourtInfo, SyndicateGuild, VendorProfile, swap_asset_to_quote,
-    R1_FEE_BPS, R1_JURORS, R2_FEE_BPS, R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS,
-    PokerHandSpec, ZkVmPokerProof, commit_poker_initial_state, poker_pvm_program_id,
-    prove_poker_pvm_escrow, verify_poker_pvm_escrow,
+    TieredSyndicateChat, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity,
+    ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, EPOCH_UPPER_DEPTH,
+    RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt, CreateListingParams,
+    EncryptedListing, EncryptedMarketplace, EscrowFloatMetrics, EscrowGovernanceConfig,
+    JurorProfile, LendingMarginEngine, LqtSnapshot, MarginSnapshot, MarketOrder, PerpSnapshot,
+    PqLiquidityTournamentEngine, RegisterGuildParams, ShieldedPerpEngine, SubcourtInfo,
+    SyndicateGuild, VendorProfile, swap_asset_to_quote, R1_FEE_BPS, R1_JURORS, R2_FEE_BPS,
+    R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS, PokerHandSpec, ZkVmPokerProof,
+    commit_poker_initial_state, poker_pvm_program_id, prove_poker_pvm_escrow,
+    verify_poker_pvm_escrow,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -57,7 +59,8 @@ use penumbra_sdk_proto::util::tendermint_proxy::v1::{
     GetStatusResponse, GetTxRequest, GetTxResponse, SyncInfo,
 };
 use penumbra_sdk_sct::component::clock::EpochRead as _;
-use rand_core::OsRng;
+use rand_chacha::ChaCha20Rng;
+use rand_core::{OsRng, SeedableRng};
 use sha2::{Digest, Sha256};
 use tendermint::{
     abci::types::CommitInfo,
@@ -788,6 +791,8 @@ struct PqBridgeState {
     height: u64,
     view: u64,
     slot_ms: u64,
+    nullified_slots: u64,
+    last_app_hash: Hash32,
     last_block_time_ms: u64,
     last_block_tx_count: usize,
     last_zoda_root: Hash32,
@@ -801,6 +806,21 @@ struct PqBridgeState {
     da_stored_bytes: u64,
     ibc_relayed_msgs: u64,
     encrypted_notes: Vec<PqEncryptedNoteEntry>,
+}
+
+/// Options for running `pd simplex-start` as one isolated-secret validator in a real
+/// multi-process X25519+ML-KEM-768 TCP P2P Simplex BFT + ZODA DA cluster replicating
+/// BOTH Penumbra v1 `App` (gRPC/DEX/Cnidarium) AND `penumbra-2` PQ shielded pool state.
+#[derive(Clone, Debug)]
+pub struct SimplexP2pOptions {
+    pub validator_index: usize,
+    pub p2p_bind: SocketAddr,
+    pub peers: Vec<SocketAddr>,
+    pub zoda_k: usize,
+    pub genesis_unix_ms: u64,
+    pub nullify_timeout_ms: u64,
+    pub validator_seed_file: Option<PathBuf>,
+    pub validators_public_file: Option<PathBuf>,
 }
 
 /// Detect whether `pd` is running in strict Penumbra Mainnet lockdown mode.
@@ -1134,6 +1154,53 @@ fn load_v1_validators(data_dir: &std::path::Path, n: usize, create: bool) -> Res
     Ok(out)
 }
 
+/// Derive deterministic public Penumbra v1 genesis validator descriptors solely from `chain_id`
+/// and the shared public `ValidatorIdentity` list (ZERO private validator keys shared across peers).
+/// Guarantees bit-for-bit identical v1 `GenesisContent` and genesis Cnidarium JMT `app_hash` across
+/// all independent validator processes in a multi-process P2P cluster.
+fn load_deterministic_v1_validators(
+    chain_id: &str,
+    public_ids: &[ValidatorIdentity],
+) -> Result<Vec<V1GenesisValidator>> {
+    use penumbra_sdk_keys::keys::{Bip44Path, SeedPhrase, SpendKey};
+    use penumbra_sdk_stake::{FundingStreams, GovernanceKey, IdentityKey};
+
+    let mut out = Vec::with_capacity(public_ids.len());
+    for id in public_ids {
+        let mut pre = Vec::with_capacity(chain_id.len() + 40);
+        pre.extend_from_slice(chain_id.as_bytes());
+        pre.extend_from_slice(&(id.index as u64).to_le_bytes());
+        pre.extend_from_slice(&id.validator_id);
+        pre.extend_from_slice(&id.epoch_root);
+        let rng_seed = blake3_hash(b"penumbra2-v1-genesis-val-rng-v1", &pre);
+        let mut rng = ChaCha20Rng::from_seed(rng_seed);
+        let phrase = SeedPhrase::generate(&mut rng);
+        let sk = SpendKey::from_seed_phrase_bip44(phrase, &Bip44Path::new(0));
+        let fvk = sk.full_viewing_key();
+        let vk = fvk.spend_verification_key().clone();
+        let cons_seed = blake3_hash(b"penumbra2-v1-genesis-cons-key-v1", &pre);
+        let cons = ed25519_consensus::SigningKey::from(cons_seed).verification_key();
+        let consensus_key = tendermint::PublicKey::from_raw_ed25519(cons.as_bytes())
+            .ok_or_else(|| anyhow!("bad deterministic ed25519 consensus key"))?;
+        let validator = penumbra_sdk_stake::validator::Validator {
+            identity_key: IdentityKey(vk.into()),
+            governance_key: GovernanceKey(vk),
+            consensus_key,
+            name: format!("simplex-validator-{}", id.index),
+            website: String::new(),
+            description: format!("penumbra-1 identity of replicated simplex validator {}", id.index),
+            enabled: true,
+            funding_streams: FundingStreams::default(),
+            sequence_number: 0,
+        };
+        out.push(V1GenesisValidator {
+            validator,
+            address: fvk.payment_address(0u32.into()).0,
+        });
+    }
+    Ok(out)
+}
+
 /// `last_commit_info` votes for the v1 validators: every one signed.
 fn v1_commit_votes(vals: &[V1GenesisValidator]) -> Vec<tendermint::abci::types::VoteInfo> {
     use tendermint::abci::types::{BlockSignatureInfo, Validator, VoteInfo};
@@ -1151,7 +1218,31 @@ fn v1_commit_votes(vals: &[V1GenesisValidator]) -> Vec<tendermint::abci::types::
 /// Seed DEX realistic multi-level DEX orderbooks (`UM/USDC`, `opZEC/USDC`, `pBTC/USDC`, `UM/opZEC`)
 /// directly into `penumbra_sdk_dex` so Veil `/trade`, `/api/book/v2`, and `SimulateTrade`
 /// immediately display live concentrated liquidity!
-async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
+async fn seed_initial_dex_liquidity(
+    app: &mut App,
+    chain_id: &str,
+    deterministic: bool,
+) -> Result<()> {
+    let mut det_rng = ChaCha20Rng::from_seed(blake3_hash(
+        b"penumbra2-genesis-dex-liquidity-v1",
+        chain_id.as_bytes(),
+    ));
+    let mut next_pos = |pair: DirectedTradingPair,
+                        fee: u32,
+                        p: u128,
+                        q: u128,
+                        r1: u128,
+                        r2: u128| {
+        let reserves = Reserves {
+            r1: Amount::from(r1),
+            r2: Amount::from(r2),
+        };
+        if deterministic {
+            Position::new(&mut det_rng, pair, fee, Amount::from(p), Amount::from(q), reserves)
+        } else {
+            Position::new(OsRng, pair, fee, Amount::from(p), Amount::from(q), reserves)
+        }
+    };
     let um = REGISTRY
         .parse_denom("upenumbra")
         .ok_or_else(|| anyhow!("failed to parse upenumbra"))?;
@@ -1175,34 +1266,12 @@ async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
     // 1. UM / USDC orderbook (6 decimals each): bids $0.36..$0.45, asks $0.46..$0.55
     let um_to_usdc = DirectedTradingPair::new(um.id(), usdc.id());
     for i in 0..10u128 {
-        // Bid: offers USDC to buy UM at price (45 - i) / 100
         let bid_cents = 45 - i;
-        let bid = Position::new(
-            OsRng,
-            um_to_usdc,
-            15, // 15 bps fee
-            Amount::from(bid_cents),
-            Amount::from(100u128),
-            Reserves {
-                r1: Amount::from(0u128),
-                r2: Amount::from((25_000 + i * 10_000) * 1_000_000u128), // USDC
-            },
-        );
+        let bid = next_pos(um_to_usdc, 15, bid_cents, 100, 0, (25_000 + i * 10_000) * 1_000_000);
         app.seed_dex_position(bid).await?;
 
-        // Ask: offers UM to receive USDC at price (46 + i) / 100
         let ask_cents = 46 + i;
-        let ask = Position::new(
-            OsRng,
-            um_to_usdc,
-            15,
-            Amount::from(ask_cents),
-            Amount::from(100u128),
-            Reserves {
-                r1: Amount::from((50_000 + i * 20_000) * 1_000_000u128), // UM
-                r2: Amount::from(0u128),
-            },
-        );
+        let ask = next_pos(um_to_usdc, 15, ask_cents, 100, (50_000 + i * 20_000) * 1_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
@@ -1210,29 +1279,9 @@ async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
     // 2. opZEC / USDC orderbook: bids $44..$47, asks $49..$52
     let pzec_to_usdc = DirectedTradingPair::new(pzec.id(), usdc.id());
     for i in 0..4u128 {
-        let bid = Position::new(
-            OsRng,
-            pzec_to_usdc,
-            20,
-            Amount::from(47 - i),
-            Amount::from(1u128),
-            Reserves {
-                r1: Amount::from(0u128),
-                r2: Amount::from(50_000 * 1_000_000u128),
-            },
-        );
+        let bid = next_pos(pzec_to_usdc, 20, 47 - i, 1, 0, 50_000 * 1_000_000);
         app.seed_dex_position(bid).await?;
-        let ask = Position::new(
-            OsRng,
-            pzec_to_usdc,
-            20,
-            Amount::from(49 + i),
-            Amount::from(1u128),
-            Reserves {
-                r1: Amount::from(1_000 * 1_000_000u128),
-                r2: Amount::from(0u128),
-            },
-        );
+        let ask = next_pos(pzec_to_usdc, 20, 49 + i, 1, 1_000 * 1_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
@@ -1240,29 +1289,9 @@ async fn seed_initial_dex_liquidity(app: &mut App) -> Result<()> {
     // 3. pBTC / USDC orderbook: bids $91k..$94k, asks $96k..$99k
     let pbtc_to_usdc = DirectedTradingPair::new(pbtc.id(), usdc.id());
     for i in 0..4u128 {
-        let bid = Position::new(
-            OsRng,
-            pbtc_to_usdc,
-            20,
-            Amount::from(94_000 - i * 1_000),
-            Amount::from(1u128),
-            Reserves {
-                r1: Amount::from(0u128),
-                r2: Amount::from(200_000 * 1_000_000u128),
-            },
-        );
+        let bid = next_pos(pbtc_to_usdc, 20, 94_000 - i * 1_000, 1, 0, 200_000 * 1_000_000);
         app.seed_dex_position(bid).await?;
-        let ask = Position::new(
-            OsRng,
-            pbtc_to_usdc,
-            20,
-            Amount::from(96_000 + i * 1_000),
-            Amount::from(1u128),
-            Reserves {
-                r1: Amount::from(5 * 1_000_000u128),
-                r2: Amount::from(0u128),
-            },
-        );
+        let ask = next_pos(pbtc_to_usdc, 20, 96_000 + i * 1_000, 1, 5 * 1_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
@@ -1342,8 +1371,8 @@ async fn handle_pq_status(
         slot_ms: g.slot_ms,
         last_block_time_ms: g.last_block_time_ms,
         last_block_tx_count: g.last_block_tx_count,
-        nullified_slots: 0,
-        qmdb_root: String::new(),
+        nullified_slots: g.nullified_slots,
+        qmdb_root: hex::encode(g.last_app_hash),
         qmdb_log_bytes: 0,
         pending_withdrawals: g
             .pool
@@ -5745,6 +5774,9 @@ async fn handle_da_blob_get(
 
 /// Start the FULL Penumbra node (`penumbra_sdk_app::App` + gRPC/gRPC-Web `:8080` + DEX + `penumbra-2`
 /// PQ shielded pool) driven directly by Commonware-style Simplex BFT + ZODA DA (no CometBFT!).
+///
+/// When `p2p_opts` is `Some(...)`, runs as ONE isolated-secret validator in a multi-process
+/// X25519+ML-KEM-768 TCP P2P Simplex BFT + ZODA cluster replicating BOTH v1 `App` AND v2 PQ pool!
 #[allow(clippy::too_many_arguments)]
 pub async fn run_simplex_node(
     home: Option<PathBuf>,
@@ -5754,6 +5786,7 @@ pub async fn run_simplex_node(
     slot_ms: u64,
     validators: usize,
     seed_dex: bool,
+    p2p_opts: Option<SimplexP2pOptions>,
 ) -> Result<()> {
     let data_dir = match home {
         Some(h) => h,
@@ -5762,6 +5795,61 @@ pub async fn run_simplex_node(
     let rocksdb_dir = data_dir.join("rocksdb");
     std::fs::create_dir_all(&rocksdb_dir)
         .with_context(|| format!("failed to create {}", rocksdb_dir.display()))?;
+
+    let mainnet_mode = is_mainnet_mode(&chain_id);
+
+    // Resolve validator set & keys BEFORE genesis so multi-process P2P validators derive a
+    // bit-for-bit identical v1+v2 genesis JMT root without sharing any private keys.
+    let (validators, mut simplex_nodes, mut identities, zoda_cfg, p2p_loaded) =
+        if let Some(ref opts) = p2p_opts {
+            let n = opts.peers.len();
+            let validator_seed = match opts.validator_seed_file.as_deref() {
+                Some(p) => Some(crate::pq::load_validator_seed_file(p, mainnet_mode)?),
+                None => None,
+            };
+            let validator_identities = match opts.validators_public_file.as_deref() {
+                Some(p) => Some(crate::pq::load_validators_public_file(p)?),
+                None => None,
+            };
+            let pub_ids: Vec<ValidatorIdentity> = if let Some(ref ids) = validator_identities {
+                ids.clone()
+            } else {
+                (0..n)
+                    .map(|i| {
+                        SimplexValidatorNode::new(
+                            i,
+                            [0x10u8.wrapping_add(i as u8); 32],
+                            0,
+                            EPOCH_UPPER_DEPTH,
+                        )
+                        .public_identity()
+                    })
+                    .collect()
+            };
+            let zoda = ZodaConfig {
+                k: opts.zoda_k.clamp(1, n),
+                n,
+            };
+            // ZERO other validators' private signers in memory in P2P mode!
+            (
+                n,
+                Vec::new(),
+                pub_ids,
+                zoda,
+                Some((opts.clone(), validator_seed, validator_identities)),
+            )
+        } else {
+            let nodes: Vec<SimplexValidatorNode> = (0..validators)
+                .map(|i| SimplexValidatorNode::new(i, [0x10u8 + i as u8; 32], 0, 4))
+                .collect();
+            let ids: Vec<ValidatorIdentity> =
+                nodes.iter().map(|n| n.public_identity()).collect();
+            let zoda = ZodaConfig {
+                k: 3.min(validators),
+                n: validators,
+            };
+            (validators, nodes, ids, zoda, None)
+        };
 
     let storage = Storage::load(rocksdb_dir, SUBSTORE_PREFIXES.to_vec())
         .await
@@ -5777,7 +5865,11 @@ pub async fn run_simplex_node(
         .map(|r| r.0)
         .unwrap_or([0u8; 32]);
 
-    let v1_validators = load_v1_validators(&data_dir, validators, existing_height.is_none())?;
+    let v1_validators = if p2p_loaded.is_some() {
+        load_deterministic_v1_validators(&chain_id, &identities)?
+    } else {
+        load_v1_validators(&data_dir, validators, existing_height.is_none())?
+    };
     let v1_commit_votes = v1_commit_votes(&v1_validators);
     if existing_height.is_none() {
         let mut genesis = GenesisContent::default();
@@ -5813,7 +5905,7 @@ pub async fn run_simplex_node(
         }
         app.init_chain(&AppState::Content(genesis)).await;
         if seed_dex {
-            seed_initial_dex_liquidity(&mut app).await?;
+            seed_initial_dex_liquidity(&mut app, &chain_id, p2p_loaded.is_some()).await?;
         }
         let root = app.commit(storage.clone()).await;
         last_app_hash = root.0;
@@ -5821,22 +5913,38 @@ pub async fn run_simplex_node(
             %chain_id,
             app_hash = %hex::encode(last_app_hash),
             data_dir = %data_dir.display(),
+            replicated_p2p = p2p_loaded.is_some(),
             "initialized full Penumbra App genesis for Simplex BFT"
         );
     }
 
-    // Initialize 7-validator PQ Simplex BFT + ZODA + Stake-Weighted 67-of-100 FROST + Keyless Escrow Vaults
-    let mut simplex_nodes: Vec<SimplexValidatorNode> = (0..validators)
-        .map(|i| SimplexValidatorNode::new(i, [0x10u8 + i as u8; 32], 0, 4))
-        .collect();
-    let mut identities: Vec<ValidatorIdentity> =
-        simplex_nodes.iter().map(|n| n.public_identity()).collect();
+    // Spawn the real multi-process replicated Simplex BFT + ZODA P2P driver if configured.
+    let mut replicated_driver = if let Some((opts, validator_seed, validator_identities)) =
+        p2p_loaded
+    {
+        let (handle, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+            validator_index: opts.validator_index,
+            p2p_bind: opts.p2p_bind,
+            peers: opts.peers,
+            zoda_k: opts.zoda_k,
+            slot_ms,
+            genesis_unix_ms: opts.genesis_unix_ms,
+            nullify_timeout_ms: opts.nullify_timeout_ms,
+            validator_seed,
+            validator_identities,
+            mainnet_mode,
+            initial_height: current_height,
+            initial_app_hash: last_app_hash,
+        })
+        .await
+        .map_err(|e| anyhow!("start replicated Simplex P2P driver: {e}"))?;
+        Some((handle, rx))
+    } else {
+        None
+    };
+
     let custody_info =
         CustodyEpochInfo::for_validators(0, identities.iter().map(|v| v.validator_id).collect());
-    let zoda_cfg = ZodaConfig {
-        k: 3.min(validators),
-        n: validators,
-    };
 
     let default_stakes: Vec<u64> = if validators == 7 {
         vec![30_000, 22_000, 16_000, 12_000, 10_000, 6_000, 4_000]
@@ -5928,7 +6036,6 @@ pub async fn run_simplex_node(
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let mainnet_mode = is_mainnet_mode(&chain_id);
     let compute_state_path = data_dir.join("compute_market.postcard");
     // P0-C Atomic Recovery: prefer Cnidarium's JMT-committed `pq_pool/snapshot` + `pq_pool/compute_snapshot`
     // (written inside the exact same RocksDB WriteBatch as `Header.app_hash` & `pq_pool/state_root`)
@@ -6935,6 +7042,8 @@ pub async fn run_simplex_node(
         height: current_height,
         view: 0,
         slot_ms,
+        nullified_slots: 0,
+        last_app_hash,
         last_block_time_ms: now_unix_ms(),
         last_block_tx_count: 0,
         last_zoda_root: [0u8; 32],
@@ -6950,7 +7059,7 @@ pub async fn run_simplex_node(
         encrypted_notes: restored_encrypted_notes,
     }));
 
-    // Spawn the 3s JAM-slot Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
+    // Spawn the Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
     let driver_storage = storage.clone();
     let driver_proxy = proxy_state.clone();
     let driver_bridge = pq_bridge.clone();
@@ -6961,37 +7070,158 @@ pub async fn run_simplex_node(
         let mut last_slot_time_ms: u64 = 0;
         let mut tick = tokio::time::interval(Duration::from_millis(slot_ms.max(200)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut p2p_v1_waiters: HashMap<Hash32, Vec<oneshot::Sender<Result<(), String>>>> =
+            HashMap::new();
+        let mut p2p_pq_waiters: HashMap<
+            Hash32,
+            Vec<(Vec<String>, oneshot::Sender<PqSubmitTxResponse>)>,
+        > = HashMap::new();
 
         loop {
-            tick.tick().await;
+            let (
+                next_height,
+                block_view,
+                slot_time_ms,
+                header_app_hash,
+                v1_batch,
+                pq_batch,
+                faucet_batch,
+                ibc_relay_batch,
+                p2p_finalized,
+            ): (
+                u64,
+                u64,
+                u64,
+                Hash32,
+                Vec<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
+                Vec<(Vec<u8>, Vec<String>, Option<oneshot::Sender<PqSubmitTxResponse>>)>,
+                Vec<PendingFaucetMint>,
+                Vec<PendingIbcRelay>,
+                Option<(Hash32, Hash32, usize, usize, u64, oneshot::Sender<Hash32>)>,
+            ) = if let Some((ref p2p_handle, ref mut p2p_block_rx)) = replicated_driver {
+                let blk = loop {
+                    tokio::select! {
+                        Some((tx_bytes, reply)) = v1_tx_rx.recv() => {
+                            let k = blake3_hash(b"penumbra2-p2p-v1-waiter", &tx_bytes);
+                            if let Some(r) = reply {
+                                p2p_v1_waiters.entry(k).or_default().push(r);
+                            }
+                            p2p_handle.gossip_v1_tx(tx_bytes);
+                        }
+                        Some(item) = pq_tx_rx.recv() => {
+                            let k = blake3_hash(b"penumbra2-p2p-pq-waiter", &item.tx_bytes);
+                            p2p_pq_waiters
+                                .entry(k)
+                                .or_default()
+                                .push((item.encrypted_memos, item.reply));
+                            p2p_handle.gossip_pq_tx(item.tx_bytes);
+                        }
+                        Some(item) = faucet_rx.recv() => {
+                            let _ = item.reply.send(Err(
+                                "local faucet mint disabled in replicated multi-process P2P consensus mode".to_string()
+                            ));
+                        }
+                        Some(item) = ibc_relay_rx.recv() => {
+                            let _ = item.reply.send(Err(
+                                "local-only ibc relay disabled in replicated multi-process P2P consensus mode".to_string()
+                            ));
+                        }
+                        maybe_blk = p2p_block_rx.recv() => {
+                            match maybe_blk {
+                                Some(b) => break b,
+                                None => return,
+                            }
+                        }
+                    }
+                };
+                let mut v1_items = Vec::with_capacity(blk.v1_txs.len());
+                for tx_bytes in blk.v1_txs {
+                    let k = blake3_hash(b"penumbra2-p2p-v1-waiter", &tx_bytes);
+                    let reply = p2p_v1_waiters
+                        .get_mut(&k)
+                        .and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) });
+                    if p2p_v1_waiters.get(&k).map(|v| v.is_empty()).unwrap_or(false) {
+                        p2p_v1_waiters.remove(&k);
+                    }
+                    v1_items.push((tx_bytes, reply));
+                }
+                let mut pq_items = Vec::with_capacity(blk.pq_txs.len());
+                for tx_bytes in blk.pq_txs {
+                    let k = blake3_hash(b"penumbra2-p2p-pq-waiter", &tx_bytes);
+                    let (memos, reply) = match p2p_pq_waiters
+                        .get_mut(&k)
+                        .and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) })
+                    {
+                        Some((m, r)) => (m, Some(r)),
+                        None => (Vec::new(), None),
+                    };
+                    if p2p_pq_waiters.get(&k).map(|v| v.is_empty()).unwrap_or(false) {
+                        p2p_pq_waiters.remove(&k);
+                    }
+                    pq_items.push((tx_bytes, memos, reply));
+                }
+                last_slot_time_ms = blk.slot_time_ms;
+                (
+                    blk.height,
+                    blk.view,
+                    blk.slot_time_ms,
+                    blk.prev_app_hash,
+                    v1_items,
+                    pq_items,
+                    Vec::new(),
+                    Vec::new(),
+                    Some((
+                        blk.header_digest,
+                        blk.zoda_root,
+                        blk.notarize_bytes,
+                        blk.finalize_bytes,
+                        blk.nullified_slots,
+                        blk.commit_ack,
+                    )),
+                )
+            } else {
+                tick.tick().await;
+                let next_height = current_height + 1;
+                // Enforce strictly monotonic block timestamps for 07-tendermint light client safety
+                let slot_time_ms = now_unix_ms().max(last_slot_time_ms.saturating_add(1));
+                last_slot_time_ms = slot_time_ms;
+                // Capture pre-commit JMT root (JMT(H-1)): CometBFT ABCI embeds JMT(H-1) in Header(H).app_hash
+                // so Header(H+1).app_hash == JMT(H), matching Penumbra IBC proof_height = H + 1!
+                let header_app_hash = last_app_hash;
+
+                // Drain all queued v1 gRPC txs & penumbra-2 PQ txs into this 3s JAM slot batch!
+                let mut v1_batch = Vec::new();
+                while let Ok(item) = v1_tx_rx.try_recv() {
+                    v1_batch.push(item);
+                }
+                let mut pq_batch = Vec::new();
+                while let Ok(item) = pq_tx_rx.try_recv() {
+                    pq_batch.push((item.tx_bytes, item.encrypted_memos, Some(item.reply)));
+                }
+                let mut faucet_batch = Vec::new();
+                while let Ok(item) = faucet_rx.try_recv() {
+                    faucet_batch.push(item);
+                }
+                let mut ibc_relay_batch = Vec::new();
+                while let Ok(item) = ibc_relay_rx.try_recv() {
+                    ibc_relay_batch.push(item);
+                }
+                (
+                    next_height,
+                    view,
+                    slot_time_ms,
+                    header_app_hash,
+                    v1_batch,
+                    pq_batch,
+                    faucet_batch,
+                    ibc_relay_batch,
+                    None,
+                )
+            };
+            view = block_view;
             let t0 = Instant::now();
-            let next_height = current_height + 1;
-            // Enforce strictly monotonic block timestamps for 07-tendermint light client safety
-            let slot_time_ms = now_unix_ms().max(last_slot_time_ms.saturating_add(1));
-            last_slot_time_ms = slot_time_ms;
-            // Capture pre-commit JMT root (JMT(H-1)): CometBFT ABCI embeds JMT(H-1) in Header(H).app_hash
-            // so Header(H+1).app_hash == JMT(H), matching Penumbra IBC proof_height = H + 1!
-            let header_app_hash = last_app_hash;
 
-            // Drain all queued v1 gRPC txs & penumbra-2 PQ txs into this 3s JAM slot batch!
-            let mut v1_batch = Vec::new();
-            while let Ok(item) = v1_tx_rx.try_recv() {
-                v1_batch.push(item);
-            }
-            let mut pq_batch = Vec::new();
-            while let Ok(item) = pq_tx_rx.try_recv() {
-                pq_batch.push(item);
-            }
-            let mut faucet_batch = Vec::new();
-            while let Ok(item) = faucet_rx.try_recv() {
-                faucet_batch.push(item);
-            }
-            let mut ibc_relay_batch = Vec::new();
-            while let Ok(item) = ibc_relay_rx.try_recv() {
-                ibc_relay_batch.push(item);
-            }
-
-            let begin_req = match make_begin_block(&driver_chain_id, next_height, slot_time_ms, last_app_hash, &v1_commit_votes) {
+            let begin_req = match make_begin_block(&driver_chain_id, next_height, slot_time_ms, header_app_hash, &v1_commit_votes) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(?e, "failed to construct BeginBlock");
@@ -7099,21 +7329,23 @@ pub async fn run_simplex_node(
                     .unwrap_or(false)
             };
             // 2. Execute penumbra-2 PQ transactions (Ligerito HVZK + 272 B WOTS+C) & route PQ swaps into real DEX!
-            let mut pq_results: Vec<(oneshot::Sender<PqSubmitTxResponse>, Result<(u64, usize), String>)> =
-                Vec::with_capacity(pq_batch.len());
-            for item in pq_batch {
+            let mut pq_results: Vec<(
+                Option<oneshot::Sender<PqSubmitTxResponse>>,
+                Result<(u64, usize), String>,
+            )> = Vec::with_capacity(pq_batch.len());
+            for (pq_tx_bytes, pq_encrypted_memos, pq_reply) in pq_batch {
                 let mut dex_swaps_to_route = Vec::new();
                 let mut dex_positions_to_open = Vec::new();
                 let mut ibc_packets_to_commit: Vec<(String, u64, [u8; 32], String, u64, u64, u64, String, u64)> =
                     Vec::new();
-                let apply_res = if item.tx_bytes.len() > 512 * 1024 {
+                let apply_res = if pq_tx_bytes.len() > 512 * 1024 {
                     Err("PQ transaction exceeds 512 KB byte cap".to_string())
                 } else {
                     match driver_bridge.lock() {
                         Ok(mut g) => {
                             let first_pos = g.pool.state_tree.len();
                             let prev_ibc_len = g.pool.pending_ibcv1_packets.len();
-                            match postcard::from_bytes::<PqTransaction>(&item.tx_bytes) {
+                            match postcard::from_bytes::<PqTransaction>(&pq_tx_bytes) {
                                 Ok(pq_tx) => {
                                     let out_count = pq_tx.body.output_commitments.len();
                                     let mut apply_policy = if mainnet_mode {
@@ -7127,7 +7359,7 @@ pub async fn run_simplex_node(
                                     g.pool.compute.height = next_height;
                                     match g.pool.apply_tx_with_policy(&pq_tx, apply_policy) {
                                         Ok(_) => {
-                                            if !item.encrypted_memos.is_empty() {
+                                            if !pq_encrypted_memos.is_empty() {
                                                 for (idx, cm) in pq_tx
                                                     .body
                                                     .output_commitments
@@ -7135,7 +7367,7 @@ pub async fn run_simplex_node(
                                                     .enumerate()
                                                 {
                                                     if let Some(memo_hex) =
-                                                        item.encrypted_memos.get(idx)
+                                                        pq_encrypted_memos.get(idx)
                                                     {
                                                         if !memo_hex.trim().is_empty() {
                                                             g.encrypted_notes.push(
@@ -7445,7 +7677,7 @@ pub async fn run_simplex_node(
                                                     _ => {}
                                                 }
                                             }
-                                            included_tx_blobs.push(item.tx_bytes);
+                                            included_tx_blobs.push(pq_tx_bytes);
                                             Ok((first_pos, out_count))
                                         }
                                         Err(e) => Err(e.to_string()),
@@ -7514,7 +7746,7 @@ pub async fn run_simplex_node(
                         }
                     }
                 }
-                pq_results.push((item.reply, apply_res));
+                pq_results.push((pq_reply, apply_res));
             }
 
             // 2b. Execute any queued Hermes PQ-direct `IbcRelay` batches against real Penumbra IBC!
@@ -7658,63 +7890,86 @@ pub async fn run_simplex_node(
             last_app_hash = jmt_root.0;
             current_height = next_height;
 
-            // 4. ZODA-encode block payload & collect 7-validator PQ Simplex BFT Notarize + Finalize!
-            let da_payload = postcard::to_allocvec(&included_tx_blobs).unwrap_or_default();
-            let encoded_da = match encode_block_da(&da_payload, zoda_cfg) {
-                Ok(da) => da,
-                Err(e) => {
-                    tracing::error!(?e, "ZODA DA encode failed");
-                    continue;
-                }
-            };
-            let header = SimplexBlockHeader {
-                height: current_height,
-                view,
-                parent_hash: last_header_digest,
-                app_state_root: last_app_hash,
-                zoda_root: encoded_da.zoda_root,
-                da_payload_bytes: da_payload.len() as u64,
-                tx_count: included_tx_blobs.len() as u32,
-            };
+            // 4. Finality certificate: in replicated multi-process P2P mode, consensus + ZODA DA
+            //    was ALREADY finalized by >= 2f+1 remote validators; ACK the new JMT root back!
+            let (final_zoda_root, notarize_bytes, finalize_bytes, block_nullified_slots, local_encoded_da) =
+                if let Some((
+                    p2p_header_digest,
+                    p2p_zoda_root,
+                    p2p_notarize_bytes,
+                    p2p_finalize_bytes,
+                    p2p_nullified,
+                    commit_ack,
+                )) = p2p_finalized
+                {
+                    last_header_digest = p2p_header_digest;
+                    let _ = commit_ack.send(last_app_hash);
+                    (
+                        p2p_zoda_root,
+                        p2p_notarize_bytes,
+                        p2p_finalize_bytes,
+                        p2p_nullified,
+                        None,
+                    )
+                } else {
+                    let da_payload = postcard::to_allocvec(&included_tx_blobs).unwrap_or_default();
+                    let encoded_da = match encode_block_da(&da_payload, zoda_cfg) {
+                        Ok(da) => da,
+                        Err(e) => {
+                            tracing::error!(?e, "ZODA DA encode failed");
+                            continue;
+                        }
+                    };
+                    let header = SimplexBlockHeader {
+                        height: current_height,
+                        view,
+                        parent_hash: last_header_digest,
+                        app_state_root: last_app_hash,
+                        zoda_root: encoded_da.zoda_root,
+                        da_payload_bytes: da_payload.len() as u64,
+                        tx_count: included_tx_blobs.len() as u32,
+                    };
 
-            // Rotate EpochTree cleanly every 512 views (16 subtrees * 32 views) so devnet runs indefinitely!
-            if view > 0 && view % 512 == 0 {
-                let epoch_idx = view / 512;
-                for (i, node) in simplex_nodes.iter_mut().enumerate() {
-                    let seed = blake3_hash(
-                        b"penumbra2-simplex-epoch-seed",
-                        format!("{i}:{epoch_idx}").as_bytes(),
-                    );
-                    *node = SimplexValidatorNode::new(i, seed, view, 4);
-                }
-            }
+                    // Rotate EpochTree cleanly every 512 views (16 subtrees * 32 views) so devnet runs indefinitely!
+                    if view > 0 && view % 512 == 0 {
+                        let epoch_idx = view / 512;
+                        for (i, node) in simplex_nodes.iter_mut().enumerate() {
+                            let seed = blake3_hash(
+                                b"penumbra2-simplex-epoch-seed",
+                                format!("{i}:{epoch_idx}").as_bytes(),
+                            );
+                            *node = SimplexValidatorNode::new(i, seed, view, 4);
+                        }
+                    }
 
-            let mut notarizations = Vec::with_capacity(simplex_nodes.len());
-            let mut finalizations = Vec::with_capacity(simplex_nodes.len());
-            for (i, node) in simplex_nodes.iter_mut().enumerate() {
-                if let Ok(nvote) = node.verify_da_and_notarize(&header, &encoded_da.shards[i]) {
-                    notarizations.push((i, nvote));
-                }
-                let (fvote, _) = node.sign_finalize_fast(&header);
-                finalizations.push((i, fvote));
-                // Keep cached_subtree_root synced across 32-view subtree boundaries!
-                identities[i] = node.public_identity();
-            }
-            let cert = SimplexFinalityCert {
-                header: header.clone(),
-                notarizations,
-                finalizations,
-                notarize_verify_ms: 0.0,
-                finalize_verify_ms: 0.0,
-            };
-            if let Err(e) = verify_finality_cert(&cert, &identities) {
-                tracing::error!(?e, "PQ Simplex finality cert failed");
-                continue;
-            }
+                    let mut notarizations = Vec::with_capacity(simplex_nodes.len());
+                    let mut finalizations = Vec::with_capacity(simplex_nodes.len());
+                    for (i, node) in simplex_nodes.iter_mut().enumerate() {
+                        if let Ok(nvote) = node.verify_da_and_notarize(&header, &encoded_da.shards[i]) {
+                            notarizations.push((i, nvote));
+                        }
+                        let (fvote, _) = node.sign_finalize_fast(&header);
+                        finalizations.push((i, fvote));
+                        identities[i] = node.public_identity();
+                    }
+                    let cert = SimplexFinalityCert {
+                        header: header.clone(),
+                        notarizations,
+                        finalizations,
+                        notarize_verify_ms: 0.0,
+                        finalize_verify_ms: 0.0,
+                    };
+                    if let Err(e) = verify_finality_cert(&cert, &identities) {
+                        tracing::error!(?e, "PQ Simplex finality cert failed");
+                        continue;
+                    }
+                    last_header_digest = header.digest();
+                    let zroot = encoded_da.zoda_root;
+                    let nb = cert.notarize_wire_bytes();
+                    let fb = cert.finalize_wire_bytes();
+                    (zroot, nb, fb, 0u64, Some(encoded_da))
+                };
             let block_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            last_header_digest = header.digest();
-            let notarize_bytes = cert.notarize_wire_bytes();
-            let finalize_bytes = cert.finalize_wire_bytes();
 
             // Update TendermintProxy state for gRPC/Veil/Zafu
             if let Ok(mut pg) = driver_proxy.write() {
@@ -7747,9 +8002,11 @@ pub async fn run_simplex_node(
                 pq_epoch = bg.pool.nullifiers.current_epoch;
                 bg.height = current_height;
                 bg.view = view;
+                bg.nullified_slots = block_nullified_slots;
+                bg.last_app_hash = last_app_hash;
                 bg.last_block_time_ms = slot_time_ms;
                 bg.last_block_tx_count = included_tx_blobs.len();
-                bg.last_zoda_root = encoded_da.zoda_root;
+                bg.last_zoda_root = final_zoda_root;
                 bg.last_notarize_bytes = notarize_bytes;
                 bg.last_finalize_bytes = finalize_bytes;
                 bg.last_block_ms = block_ms;
@@ -7770,9 +8027,11 @@ pub async fn run_simplex_node(
                 if let Err(e) = bg.tm_bridge.save_checkpoint(&tm_checkpoint_path) {
                     tracing::warn!(?e, "failed to save simplex_ibc_checkpoint.json");
                 }
-                bg.da_blocks.push(encoded_da);
-                if bg.da_blocks.len() > 16 {
-                    bg.da_blocks.remove(0);
+                if let Some(encoded_da) = local_encoded_da {
+                    bg.da_blocks.push(encoded_da);
+                    if bg.da_blocks.len() > 16 {
+                        bg.da_blocks.remove(0);
+                    }
                 }
             }
             // compute market first: a crash between the two writes leaves the market at least as
@@ -7792,6 +8051,7 @@ pub async fn run_simplex_node(
             }
 
             for (reply, res) in pq_results {
+                let Some(reply) = reply else { continue };
                 let resp = match res {
                     Ok((first_output_pos, output_count)) => PqSubmitTxResponse {
                         ok: true,
@@ -7801,7 +8061,7 @@ pub async fn run_simplex_node(
                         first_output_pos,
                         output_count,
                         block_ms,
-                        zoda_root: hex::encode(header.zoda_root),
+                        zoda_root: hex::encode(final_zoda_root),
                         notarize_bytes,
                         finalize_bytes,
                         error: None,

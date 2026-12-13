@@ -646,50 +646,45 @@ async fn main() -> anyhow::Result<()> {
             validator_seed_file,
             validators_public_file,
             zoda_k,
+            genesis_unix_ms,
             nullify_timeout_ms,
         } => {
-            if let Some(idx) = validator_index {
+            let p2p_opts = if let Some(idx) = validator_index {
                 let bind = p2p_bind.ok_or_else(|| {
                     anyhow::anyhow!(
-                        "--p2p-bind is required when --validator-index is set for single-validator P2P mode"
+                        "--p2p-bind is required when --validator-index is set for replicated P2P mode"
                     )
                 })?;
                 if peers.len() < 4 {
                     anyhow::bail!(
-                        "--peers must list at least 4 validator socket addresses in single-validator P2P mode (got {})",
+                        "--peers must list at least 4 validator socket addresses in replicated P2P mode (got {})",
                         peers.len()
                     );
                 }
-                let mainnet_mode = pd::simplex_node::is_mainnet_mode(&chain_id);
-                pd::pq::run_pq_node(
-                    idx,
-                    bind,
+                Some(pd::simplex_node::SimplexP2pOptions {
+                    validator_index: idx,
+                    p2p_bind: bind,
                     peers,
                     zoda_k,
-                    4,
-                    slot_ms,
-                    0,
+                    genesis_unix_ms,
                     nullify_timeout_ms,
-                    home,
-                    64,
-                    pq_rpc_bind,
                     validator_seed_file,
                     validators_public_file,
-                    mainnet_mode,
-                )
-                .await?;
+                })
             } else {
-                pd::simplex_node::run_simplex_node(
-                    home,
-                    chain_id,
-                    grpc_bind,
-                    pq_rpc_bind,
-                    slot_ms,
-                    validators,
-                    seed_dex,
-                )
-                .await?;
-            }
+                None
+            };
+            pd::simplex_node::run_simplex_node(
+                home,
+                chain_id,
+                grpc_bind,
+                pq_rpc_bind,
+                slot_ms,
+                validators,
+                seed_dex,
+                p2p_opts,
+            )
+            .await?;
         }
     }
     Ok(())

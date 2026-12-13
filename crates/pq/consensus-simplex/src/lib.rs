@@ -15,6 +15,7 @@ pub mod proxy;
 pub mod qmdb;
 pub mod quantum_recovery;
 pub mod registry;
+pub mod replicated;
 pub mod simplex;
 pub mod tournament;
 pub mod watcher;
@@ -66,6 +67,10 @@ pub use market::{
 pub use p2p::{
     EPOCH_UPPER_DEPTH, P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig,
     P2pNodeSnapshot, spawn_p2p_simplex_node,
+};
+pub use replicated::{
+    spawn_replicated_simplex_driver, ReplicatedConsensusHandle, ReplicatedFinalizedBlock,
+    ReplicatedP2pConfig, ReplicatedWireMsg,
 };
 pub use perps::{
     PerpError, PerpMarket, PerpPositionHandle, PerpProofSummary, PerpSnapshot, ShieldedPerpEngine,

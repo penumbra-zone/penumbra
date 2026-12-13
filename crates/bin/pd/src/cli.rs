@@ -301,6 +301,9 @@ pub enum RootCommand {
         /// ZODA systematic shard count `k` for P2P single-validator mode (default 3).
         #[clap(long, default_value_t = 3)]
         zoda_k: usize,
+        /// Shared JAM genesis Unix timestamp in ms for multi-process P2P slot alignment (`0` = align to next slot).
+        #[clap(long, default_value_t = 0)]
+        genesis_unix_ms: u64,
         /// Nullify vote timeout in ms for P2P single-validator mode (default 2000).
         #[clap(long, default_value_t = 2000)]
         nullify_timeout_ms: u64,
