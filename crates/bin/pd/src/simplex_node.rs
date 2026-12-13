@@ -798,12 +798,13 @@ struct PqBridgeState {
     tm_bridge: SimplexTendermintBridge,
     pq_state_path: PathBuf,
     da_pins_dir: PathBuf,
+    da_stored_bytes: u64,
     ibc_relayed_msgs: u64,
     encrypted_notes: Vec<PqEncryptedNoteEntry>,
 }
 
 /// Detect whether `pd` is running in strict Penumbra Mainnet lockdown mode.
-fn is_mainnet_mode(chain_id: &str) -> bool {
+pub fn is_mainnet_mode(chain_id: &str) -> bool {
     if std::env::var("PENUMBRA_MAINNET_MODE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
@@ -5526,6 +5527,10 @@ struct DaBlobUploadRequest {
     payload_hex: String,
 }
 
+/// Global on-disk quota for stored encrypted ZODA DA pin blobs (256 MiB).
+/// Prevents unbounded disk exhaustion even under coordinated max-bucket pinning.
+const MAX_DA_PINS_BYTES: u64 = 256 * 1024 * 1024;
+
 /// `GET /da/pins` — public ZODA DA pinning buckets, locked deposit solvency, and active anonymous pins.
 async fn handle_da_pins(
     State(st): State<PqHttpState>,
@@ -5556,6 +5561,8 @@ async fn handle_da_pins(
     Ok(Json(serde_json::json!({
         "active_count": pins.len(),
         "total_locked_deposit_uum": g.pool.da_pins.total_locked_deposit_uum,
+        "stored_bytes": g.da_stored_bytes,
+        "max_stored_bytes": MAX_DA_PINS_BYTES,
         "buckets": [
             { "name": "Small4Kb", "label": "4KB", "max_bytes": 4096, "deposit_uum": 1_000_000 },
             { "name": "Medium64Kb", "label": "64KB", "max_bytes": 65536, "deposit_uum": 10_000_000 },
@@ -5566,7 +5573,9 @@ async fn handle_da_pins(
 }
 
 /// `POST /da/blob` — upload encrypted padded ciphertext for an ALREADY-PINNED `blob_hash`.
-/// Rejects unpinned blobs (anti-spam), oversized blobs, and hash mismatches; ZODA-encodes and persists.
+/// Rejects unpinned blobs (`403`), already-stored pins (`409`, anti-reupload CPU/fsync DoS),
+/// oversized blobs (`413`), global disk cap overflow (`507`), and hash mismatches (`400`);
+/// ZODA-encodes and persists once per pin.
 async fn handle_da_blob_upload(
     State(st): State<PqHttpState>,
     Json(req): Json<DaBlobUploadRequest>,
@@ -5577,9 +5586,11 @@ async fn handle_da_blob_upload(
         .as_slice()
         .try_into()
         .map_err(|_| (StatusCode::BAD_REQUEST, "blob_hash must be 32 bytes".into()))?;
-    let payload = hex::decode(req.payload_hex.trim())
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid payload_hex".into()))?;
+    let hash_hex = hex::encode(blob_hash);
 
+    // Gate BEFORE hex-decoding or ZODA-encoding: must have an active on-chain pin,
+    // must NOT already be uploaded (prevents infinite re-upload CPU/disk DoS), and
+    // hex length must fit within the paid bucket.
     let (max_bytes, zoda_cfg, da_dir) = {
         let g = st
             .bridge
@@ -5591,8 +5602,29 @@ async fn handle_da_blob_upload(
                 "blob_hash has no active shielded PinReceipt on-chain".into(),
             )
         })?;
+        let blob_path = g.da_pins_dir.join(format!("{hash_hex}.bin"));
+        if rec.zoda_root.is_some() || blob_path.exists() {
+            return Err((
+                StatusCode::CONFLICT,
+                "blob already stored and ZODA-encoded for this pin".into(),
+            ));
+        }
         (rec.bucket.max_bytes(), g.zoda_cfg, g.da_pins_dir.clone())
     };
+
+    let payload_hex = req.payload_hex.trim();
+    if payload_hex.is_empty() || payload_hex.len() > max_bytes.saturating_mul(2) {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "payload hex length {} exceeds bucket max {} bytes",
+                payload_hex.len(),
+                max_bytes
+            ),
+        ));
+    }
+    let payload = hex::decode(payload_hex)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid payload_hex".into()))?;
 
     if payload.is_empty() || payload.len() > max_bytes {
         return Err((
@@ -5608,16 +5640,63 @@ async fn handle_da_blob_upload(
         ));
     }
 
+    // Pre-check global disk quota before burning CPU on ZODA RS encoding.
+    {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        if g.da_stored_bytes.saturating_add(payload.len() as u64) > MAX_DA_PINS_BYTES {
+            return Err((
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!(
+                    "DA pin disk quota exceeded ({} + {} > {} bytes)",
+                    g.da_stored_bytes,
+                    payload.len(),
+                    MAX_DA_PINS_BYTES
+                ),
+            ));
+        }
+    }
+
     let encoded = encode_block_da(&payload, zoda_cfg)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("ZODA encode failed: {e}")))?;
-    let hash_hex = hex::encode(blob_hash);
     let blob_path = da_dir.join(format!("{hash_hex}.bin"));
-    persist_pq_pool_fsync(&blob_path, &payload);
 
-    if let Ok(mut g) = st.bridge.lock() {
+    // Re-check pin status, duplicate guard, and disk quota under lock to close TOCTOU races.
+    {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let Some(rec) = g.pool.da_pins.active.get(&blob_hash) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "blob_hash pin was removed before upload completed".into(),
+            ));
+        };
+        if rec.zoda_root.is_some() || blob_path.exists() {
+            return Err((
+                StatusCode::CONFLICT,
+                "blob already stored and ZODA-encoded for this pin".into(),
+            ));
+        }
+        if g.da_stored_bytes.saturating_add(payload.len() as u64) > MAX_DA_PINS_BYTES {
+            return Err((
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!(
+                    "DA pin disk quota exceeded ({} + {} > {} bytes)",
+                    g.da_stored_bytes,
+                    payload.len(),
+                    MAX_DA_PINS_BYTES
+                ),
+            ));
+        }
+        persist_pq_pool_fsync(&blob_path, &payload);
         if let Some(rec) = g.pool.da_pins.active.get_mut(&blob_hash) {
             rec.zoda_root = Some(encoded.zoda_root);
         }
+        g.da_stored_bytes = g.da_stored_bytes.saturating_add(payload.len() as u64);
     }
 
     Ok(Json(serde_json::json!({
@@ -5917,6 +5996,14 @@ pub async fn run_simplex_node(
     }
     let da_pins_dir = data_dir.join("da_pins");
     let _ = std::fs::create_dir_all(&da_pins_dir);
+    let initial_da_stored_bytes: u64 = std::fs::read_dir(&da_pins_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .fold(0u64, u64::saturating_add);
     if mainnet_mode {
         pq_pool.min_security_profile = penumbra_pq_pool::SecurityProfile::Qrom128;
         if pq_pool.turnstile_window_bps == 0 {
@@ -6858,6 +6945,7 @@ pub async fn run_simplex_node(
         tm_bridge,
         pq_state_path: pq_state_path.clone(),
         da_pins_dir: da_pins_dir.clone(),
+        da_stored_bytes: initial_da_stored_bytes,
         ibc_relayed_msgs: 0,
         encrypted_notes: restored_encrypted_notes,
     }));
@@ -7232,7 +7320,14 @@ pub async fn run_simplex_node(
                                                         let blob_path = g
                                                             .da_pins_dir
                                                             .join(format!("{}.bin", hex::encode(blob_hash)));
-                                                        let _ = std::fs::remove_file(&blob_path);
+                                                        let removed_bytes = std::fs::metadata(&blob_path)
+                                                            .map(|m| m.len())
+                                                            .unwrap_or(0);
+                                                        if std::fs::remove_file(&blob_path).is_ok() {
+                                                            g.da_stored_bytes = g
+                                                                .da_stored_bytes
+                                                                .saturating_sub(removed_bytes);
+                                                        }
                                                         push_tape(
                                                             &mut g,
                                                             "da",

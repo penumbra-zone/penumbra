@@ -161,6 +161,30 @@ impl ValidatorIdentity {
             voting_power,
         }
     }
+
+    /// Construct a peer's public `ValidatorIdentity` purely from published genesis/epoch fields
+    /// (zero private seed material required or held in memory).
+    pub fn from_public_parts(
+        index: usize,
+        validator_id: Hash16,
+        epoch_root: Hash16,
+        base_view: u64,
+        upper_depth: u8,
+        voting_power: u64,
+    ) -> Self {
+        Self {
+            index,
+            validator_id,
+            epoch_root,
+            registration: EpochRegistration {
+                validator_id,
+                base_view,
+                upper_depth,
+                root: epoch_root,
+            },
+            voting_power,
+        }
+    }
 }
 
 /// Local signing state of one PQ Simplex validator (never shared).

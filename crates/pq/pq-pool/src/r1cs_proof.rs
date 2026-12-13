@@ -33,7 +33,8 @@ use ligerito::{
     FinalizedLigeritoProof, LinearClaim, Transcript, ZkLayout,
 };
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
-use rand::RngCore;
+use rand::{CryptoRng, RngCore};
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 
 use crate::r1cs::Cs;
@@ -82,26 +83,27 @@ fn beta() -> [F; 4] {
 }
 
 /// Row-echelon form of the 128 GF(2)-vectors `lift(1 << i)·β_j`, with the combination of basis
-/// vectors that produced each row: decomposes any element into 4 GF(2^32) limbs.
-fn echelon() -> &'static Vec<(u128, u128)> {
-    static E: OnceLock<Vec<(u128, u128)>> = OnceLock::new();
+/// vectors that produced each row and precomputed pivot bit index: decomposes any element into
+/// 4 GF(2^32) limbs in constant time (zero secret-dependent branches).
+fn echelon() -> &'static Vec<(u128, u128, u32)> {
+    static E: OnceLock<Vec<(u128, u128, u32)>> = OnceLock::new();
     E.get_or_init(|| {
         let b = beta();
-        let mut rows: Vec<(u128, u128)> = Vec::new();
+        let mut rows: Vec<(u128, u128, u32)> = Vec::new();
         for j in 0..4 {
             for i in 0..32 {
                 let k = 32 * j + i;
                 let mut v = val(F::from(T::from(1u32 << i)).mul(&b[j]));
                 let mut c = 1u128 << k;
-                for &(rv, rc) in &rows {
-                    let pivot = 127 - rv.leading_zeros();
+                for &(rv, rc, pivot) in &rows {
                     if (v >> pivot) & 1 == 1 {
                         v ^= rv;
                         c ^= rc;
                     }
                 }
                 assert!(v != 0, "basis is not independent");
-                rows.push((v, c));
+                let pivot = 127 - v.leading_zeros();
+                rows.push((v, c, pivot));
                 rows.sort_by(|a, b| b.0.cmp(&a.0));
             }
         }
@@ -109,19 +111,27 @@ fn echelon() -> &'static Vec<(u128, u128)> {
     })
 }
 
-/// `x = Σ_j lift(t_j)·β_j`.
+/// Constant-time (branchless) decomposition `x = Σ_j lift(t_j)·β_j`.
 pub fn decompose(x: F) -> [u32; 4] {
     let mut v = val(x);
     let mut c = 0u128;
-    for &(rv, rc) in echelon() {
-        let pivot = 127 - rv.leading_zeros();
-        if (v >> pivot) & 1 == 1 {
-            v ^= rv;
-            c ^= rc;
-        }
+    for &(rv, rc, pivot) in echelon() {
+        let bit = (v >> pivot) & 1;
+        let mask = 0u128.wrapping_sub(bit);
+        v ^= rv & mask;
+        c ^= rc & mask;
     }
     debug_assert_eq!(v, 0);
     [c as u32, (c >> 32) as u32, (c >> 64) as u32, (c >> 96) as u32]
+}
+
+#[inline]
+fn zeroize_slice<X: Copy>(buf: &mut [X], zero: X) {
+    for x in buf.iter_mut() {
+        // SAFETY: `x` is a valid, aligned mutable reference into `buf`.
+        unsafe { core::ptr::write_volatile(x, zero) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn recompose(t: [u32; 4]) -> F {
@@ -129,13 +139,13 @@ pub fn recompose(t: [u32; 4]) -> F {
     (0..4).fold(F::zero(), |acc, j| acc.add(&F::from(T::from(t[j])).mul(&b[j])))
 }
 
-fn random_f(rng: &mut impl RngCore) -> F {
+fn random_f(rng: &mut (impl RngCore + CryptoRng)) -> F {
     let lo = rng.next_u64() as u128;
     let hi = rng.next_u64() as u128;
     fe(lo | (hi << 64))
 }
 
-fn random_nonzero_f(rng: &mut impl RngCore) -> F {
+fn random_nonzero_f(rng: &mut (impl RngCore + CryptoRng)) -> F {
     loop {
         let x = random_f(rng);
         if x != F::zero() {
@@ -448,7 +458,7 @@ pub(crate) fn prove_split(
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(&vcfg, &layout);
 
-    let mut rng = rand::thread_rng();
+    let mut rng = OsRng;
 
     // 1. Sample Ligerito `eval_rounds` blinding vectors U_g[0..data_cols] (each as 4 GF(2^32) limbs
     //    stacked vertically across 4 consecutive rows at the same column).
@@ -488,7 +498,7 @@ pub(crate) fn prove_split(
     }
 
     // 4. Sample zerocheck masking polynomial R(X) coefficients (c_{ℓ,0}, c_{ℓ,2}, c_{ℓ,3}).
-    let mask_coeffs: Vec<[F; 3]> = (0..m)
+    let mut mask_coeffs: Vec<[F; 3]> = (0..m)
         .map(|_| [random_f(&mut rng), random_f(&mut rng), random_f(&mut rng)])
         .collect();
     for c in &mask_coeffs {
@@ -500,8 +510,9 @@ pub(crate) fn prove_split(
     }
 
     let cfg = prover_config_narrow_r8::<T, F>(log_size, queries);
-    let poly = ligerito::pack_zk_poly(&layout, &[], &limbs, &mut rng)
+    let mut poly = ligerito::pack_zk_poly(&layout, &[], &limbs, &mut rng)
         .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
+    zeroize_slice(&mut limbs, T::zero());
 
     // Row values (Az)_x, (Bz)_x, (Cz)_x plus the 3 virtual blinding rows at M, M+1, M+2.
     let ev = |lc: &crate::r1cs::Lc| {
@@ -524,7 +535,7 @@ pub(crate) fn prove_split(
     tc[m0 + 2] = b_w;
 
     let fs = init_transcript(domain, context, cs, log_size, queries);
-    let (proof, (rounds, finals, eval_mask)) =
+    let res =
         prove_with_post_commit_linear_claims(&cfg, &poly, fs, |fs, _root| {
             let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
             let rho_raw = challenge(fs);
@@ -577,6 +588,9 @@ pub(crate) fn prove_split(
                 fold(&mut tc);
             }
             let finals = [ta[0], tb[0], tc[0]];
+            zeroize_slice(&mut ta, F::zero());
+            zeroize_slice(&mut tb, F::zero());
+            zeroize_slice(&mut tc, F::zero());
             absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-finals", &finals);
 
             // Sample independent weights γ_{g,col} for the Ligerito eval_rounds HVZK mask.
@@ -591,7 +605,11 @@ pub(crate) fn prove_split(
                 (rounds, finals, eval_mask),
             ))
         })
-        .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
+        .map_err(|e| R1csError::Ligerito(format!("{e:?}")));
+    zeroize_slice(&mut poly, T::zero());
+    zeroize_slice(&mut eval_u, F::zero());
+    zeroize_slice(&mut mask_coeffs, [F::zero(); 3]);
+    let (proof, (rounds, finals, eval_mask)) = res?;
 
     Ok(R1csProof {
         log_size,
@@ -696,7 +714,7 @@ pub(crate) fn prove_with_cfg(
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(&vcfg, &layout);
 
-    let mut rng = rand::thread_rng();
+    let mut rng = OsRng;
     let mut eval_u: Vec<F> = Vec::with_capacity(n_groups * dc);
     let mut limbs: Vec<T> = Vec::with_capacity(needed);
     for _ in 0..n_groups {

@@ -164,6 +164,17 @@ pub enum RootCommand {
         rpc_bind: SocketAddr,
     },
 
+    /// Generate a fresh `OsRng` 32-byte validator seed file (`chmod 0600`) and print ONLY its
+    /// public `ValidatorPublicEntry` JSON (for assembling `validators-public.json` without sharing secrets).
+    PqKeygen {
+        /// Zero-based validator index in the validator set (`0..n-1`).
+        #[clap(long)]
+        validator_id: usize,
+        /// Output path for the private 32-byte hex seed file (refuses to overwrite existing files).
+        #[clap(long)]
+        seed_out: PathBuf,
+    },
+
     /// Run one independent multi-process TCP P2P Simplex BFT + ZODA + QMDB validator node.
     PqNode {
         /// Zero-based validator index in `--peers` (0..n-1).
@@ -199,6 +210,15 @@ pub enum RootCommand {
         /// HTTP RPC bind address for `pcli pq` and ZODA shard queries.
         #[clap(long)]
         rpc_bind: SocketAddr,
+        /// Path to THIS validator's 32-byte hex private seed file (`chmod 0600`).
+        #[clap(long)]
+        validator_seed_file: Option<PathBuf>,
+        /// Path to the shared public `validators-public.json` registry (zero private keys).
+        #[clap(long)]
+        validators_public_file: Option<PathBuf>,
+        /// Enforce mainnet lockdown (forbids devnet seeds, requires explicit seed/public files & Qrom128).
+        #[clap(long)]
+        mainnet: bool,
     },
 
     /// Isolated validator `frostito` threshold-custody signer for `pZEC` (Orchard) & `pBTC` (Taproot).
@@ -261,6 +281,29 @@ pub enum RootCommand {
         /// Seed realistic DEX liquidity positions (UM/USDC, pZEC/USDC, pBTC/USDC, UM/pZEC) at genesis.
         #[clap(long)]
         seed_dex: bool,
+        /// Optional single-validator P2P index (`0..peers.len()-1`). When set, runs ONLY this
+        /// single validator over X25519+ML-KEM-768 TCP P2P (`penumbra-consensus-simplex::p2p`)
+        /// instead of running an in-process multi-validator devnet committee.
+        #[clap(long)]
+        validator_index: Option<usize>,
+        /// Local TCP P2P listen address (required when `--validator-index` is set).
+        #[clap(long)]
+        p2p_bind: Option<SocketAddr>,
+        /// Comma-separated ordered validator P2P peer addresses `0..n-1` (required when `--validator-index` is set).
+        #[clap(long, use_value_delimiter = true, value_delimiter = ',')]
+        peers: Vec<SocketAddr>,
+        /// Path to THIS single validator's 32-byte hex private seed file (`chmod 0600`).
+        #[clap(long)]
+        validator_seed_file: Option<PathBuf>,
+        /// Path to the shared public `validators-public.json` registry (zero other validators' secrets).
+        #[clap(long)]
+        validators_public_file: Option<PathBuf>,
+        /// ZODA systematic shard count `k` for P2P single-validator mode (default 3).
+        #[clap(long, default_value_t = 3)]
+        zoda_k: usize,
+        /// Nullify vote timeout in ms for P2P single-validator mode (default 2000).
+        #[clap(long, default_value_t = 2000)]
+        nullify_timeout_ms: u64,
     },
 }
 

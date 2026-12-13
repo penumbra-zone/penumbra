@@ -42,7 +42,7 @@ use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaShard};
 
 const MAX_P2P_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEMPOOL_TXS: usize = 1024;
-const EPOCH_UPPER_DEPTH: usize = 4; // 16 subtrees * 32 views = 512 views per epoch
+pub const EPOCH_UPPER_DEPTH: usize = 4; // 16 subtrees * 32 views = 512 views per epoch
 const MAX_CLOCK_SKEW_MS: u64 = 250;
 
 /// Length-prefixed TCP P2P Simplex BFT + ZODA wire message.
@@ -100,8 +100,15 @@ pub struct P2pNodeConfig {
     pub data_dir: Option<PathBuf>,
     /// Number of recent ZODA DA shards retained on disk (bounded rolling window).
     pub zoda_retain_blocks: usize,
-    /// Optional deterministic validator seed override; defaults to `[0x10 + validator_index; 32]`.
+    /// Optional deterministic validator seed override; defaults to `[0x10 + validator_index; 32]`
+    /// ONLY when `mainnet_mode == false`.
     pub validator_seed: Option<Hash32>,
+    /// Public identities for all `0..peers.len()` validators (zero other validators' private keys).
+    /// Required when `mainnet_mode == true` or when validators use distinct private seeds.
+    pub validator_identities: Option<Vec<ValidatorIdentity>>,
+    /// Mainnet lockdown: forbids default devnet seeds, requires explicit `validator_seed` +
+    /// `validator_identities`, and enforces `SecurityProfile::Qrom128` + 10% turnstile breaker.
+    pub mainnet_mode: bool,
 }
 
 /// Result returned to RPC callers once a submitted transaction finalizes across `>= 2f + 1` peers.
@@ -314,22 +321,58 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         now_unix_ms()
     };
 
-    // Derive deterministic epoch validator identities (matching all peers).
-    let mut identities = Vec::with_capacity(n);
-    let mut my_node = None;
-    for i in 0..n {
-        let seed = if i == cfg.validator_index {
-            cfg.validator_seed.unwrap_or_else(|| default_validator_seed(i))
-        } else {
-            default_validator_seed(i)
-        };
-        let node = SimplexValidatorNode::new(i, seed, 0, EPOCH_UPPER_DEPTH);
-        identities.push(node.public_identity());
-        if i == cfg.validator_index {
-            my_node = Some(node);
-        }
+    // Build ONLY this validator's private signer; load peer public identities without ever
+    // deriving or holding any other validator's private seed when `validator_identities` is set.
+    if cfg.mainnet_mode && (cfg.validator_seed.is_none() || cfg.validator_identities.is_none()) {
+        return Err(
+            "mainnet_mode requires explicit validator_seed and validator_identities (devnet seeds forbidden)"
+                .to_string(),
+        );
     }
-    let my_node = my_node.ok_or_else(|| "missing local validator node".to_string())?;
+    let my_seed = cfg
+        .validator_seed
+        .unwrap_or_else(|| default_validator_seed(cfg.validator_index));
+    let my_node = SimplexValidatorNode::new(cfg.validator_index, my_seed, 0, EPOCH_UPPER_DEPTH);
+    let my_public = my_node.public_identity();
+
+    let identities: Vec<ValidatorIdentity> = if let Some(pub_ids) = cfg.validator_identities.clone() {
+        if pub_ids.len() != n {
+            return Err(format!(
+                "validator_identities length {} does not match peers length {}",
+                pub_ids.len(),
+                n
+            ));
+        }
+        let expected = &pub_ids[cfg.validator_index];
+        if expected.validator_id != my_public.validator_id
+            || expected.epoch_root != my_public.epoch_root
+            || expected.registration.base_view != my_public.registration.base_view
+            || expected.registration.upper_depth != my_public.registration.upper_depth
+        {
+            return Err(format!(
+                "local validator_seed at index {} does not match published validator_identities entry",
+                cfg.validator_index
+            ));
+        }
+        pub_ids
+    } else {
+        if cfg.validator_seed.is_some() {
+            return Err(
+                "custom validator_seed requires validator_identities so peers share the matching public epoch_root"
+                    .to_string(),
+            );
+        }
+        (0..n)
+            .map(|i| {
+                if i == cfg.validator_index {
+                    my_public.clone()
+                } else {
+                    SimplexValidatorNode::new(i, default_validator_seed(i), 0, EPOCH_UPPER_DEPTH)
+                        .public_identity()
+                }
+            })
+            .collect()
+    };
     let custody = CustodyEpochInfo::for_validators(
         0,
         identities.iter().map(|v| v.validator_id).collect(),
@@ -385,6 +428,10 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
             )
         } else {
             let mut pool = PqShieldedPool::new();
+            if cfg.mainnet_mode {
+                pool.min_security_profile = penumbra_pq_pool::SecurityProfile::Qrom128;
+                pool.turnstile_window_bps = 1000;
+            }
             pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
             pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
             pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
@@ -404,6 +451,10 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         }
     } else {
         let mut pool = PqShieldedPool::new();
+        if cfg.mainnet_mode {
+            pool.min_security_profile = penumbra_pq_pool::SecurityProfile::Qrom128;
+            pool.turnstile_window_bps = 1000;
+        }
         pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
         pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
         pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
@@ -1416,6 +1467,8 @@ mod tests {
                 data_dir: None,
                 zoda_retain_blocks: 16,
                 validator_seed: None,
+                validator_identities: None,
+                mainnet_mode: false,
             })
             .await
             .expect("spawn p2p node");
@@ -1499,6 +1552,8 @@ mod tests {
                 data_dir: None,
                 zoda_retain_blocks: 16,
                 validator_seed: None,
+                validator_identities: None,
+                mainnet_mode: false,
             })
             .await
             .expect("spawn p2p node");
@@ -1577,6 +1632,115 @@ mod tests {
             assert_eq!(s.height, 1);
             assert_eq!(s.nullified_slots, 1);
             assert_eq!(s.last_block_tx_count, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_isolated_secret_mainnet_p2p_consensus_and_fail_closed() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+
+        // Fail-closed check: mainnet_mode MUST refuse default devnet seeds.
+        let fail_res = spawn_p2p_simplex_node(P2pNodeConfig {
+            validator_index: 0,
+            p2p_bind: ports[0],
+            peers: ports.clone(),
+            zoda_k: 2,
+            blocks_per_epoch: 4,
+            slot_ms: 0,
+            genesis_unix_ms: 0,
+            nullify_timeout_ms: 500,
+            data_dir: None,
+            zoda_retain_blocks: 8,
+            validator_seed: None,
+            validator_identities: None,
+            mainnet_mode: true,
+        })
+        .await;
+        assert!(fail_res.is_err(), "mainnet_mode must fail closed without explicit seed/identities");
+
+        // Four completely independent secret seeds; each validator ONLY receives its own seed
+        // plus the shared PUBLIC ValidatorIdentity list (zero other validators' private keys).
+        let seeds: [Hash32; 4] = [[0xA1u8; 32], [0xB2u8; 32], [0xC3u8; 32], [0xD4u8; 32]];
+        let public_ids: Vec<ValidatorIdentity> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let id = SimplexValidatorNode::new(i, s, 0, EPOCH_UPPER_DEPTH).public_identity();
+                ValidatorIdentity::from_public_parts(
+                    id.index,
+                    id.validator_id,
+                    id.epoch_root,
+                    id.registration.base_view,
+                    id.registration.upper_depth,
+                    id.voting_power,
+                )
+            })
+            .collect();
+
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let h = spawn_p2p_simplex_node(P2pNodeConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 2,
+                blocks_per_epoch: 4,
+                slot_ms: 0,
+                genesis_unix_ms: 0,
+                nullify_timeout_ms: 500,
+                data_dir: None,
+                zoda_retain_blocks: 8,
+                validator_seed: Some(seeds[i]),
+                validator_identities: Some(public_ids.clone()),
+                mainnet_mode: true,
+            })
+            .await
+            .expect("spawn isolated-secret mainnet validator");
+            handles.push(h);
+        }
+
+        // Submit a Qrom128-proved transaction to validator 2 and verify all 4 isolated validators finalize.
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0xEEu8; 32]);
+        let prover = PqTxProver::with_profile(penumbra_pq_pool::SecurityProfile::Qrom128);
+        let note = PqNote::new(um, 25_000, alice.address(0), [9u8; 32]);
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![],
+            outputs: vec![note],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::IbcV1Mint {
+                channel_id: "channel-0".to_string(),
+                packet_seq: 99,
+                denom: "upenumbra".to_string(),
+                asset_id: um,
+                amount: 25_000,
+                sender: "osmo1mainnet".to_string(),
+            }],
+        };
+        let tmp_pool = PqShieldedPool::new();
+        let (tx, _) = prover
+            .prove_tx(&plan, &tmp_pool.state_tree, &alice)
+            .expect("prove Qrom128 tx");
+        let tx_bytes = postcard::to_allocvec(&tx).expect("encode");
+
+        let commit = handles[2]
+            .submit_tx(tx_bytes)
+            .await
+            .expect("isolated-secret mainnet P2P finality");
+        assert_eq!(commit.height, 1);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let expected_root = handles[0].snapshot().expect("s0").state_root;
+        for (i, h) in handles.iter().enumerate() {
+            let s = h.snapshot().expect("snap");
+            assert_eq!(s.height, 1, "isolated validator {i} height");
+            assert_eq!(s.state_root, expected_root, "isolated validator {i} state_root");
         }
     }
 }

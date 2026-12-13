@@ -66,6 +66,23 @@ impl PqFullViewingKey {
     }
 }
 
+impl Drop for PqSpendKey {
+    fn drop(&mut self) {
+        fn scrub(buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                // SAFETY: `b` is a valid, aligned mutable reference into `buf`.
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+        }
+        scrub(&mut self.seed);
+        scrub(&mut self.spend_auth_seed);
+        scrub(&mut self.ivk);
+        scrub(&mut self.nk);
+        scrub(&mut self.spend_tag);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl std::fmt::Debug for PqSpendKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PqSpendKey")

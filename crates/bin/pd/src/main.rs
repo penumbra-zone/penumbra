@@ -583,6 +583,12 @@ async fn main() -> anyhow::Result<()> {
         } => {
             pd::pq::run_pq_devnet(validators, zoda_k, blocks_per_epoch, rpc_bind).await?;
         }
+        RootCommand::PqKeygen {
+            validator_id,
+            seed_out,
+        } => {
+            pd::pq::run_pq_keygen(validator_id, seed_out)?;
+        }
         RootCommand::PqNode {
             validator_id,
             p2p_bind,
@@ -595,6 +601,9 @@ async fn main() -> anyhow::Result<()> {
             data_dir,
             zoda_retain_blocks,
             rpc_bind,
+            validator_seed_file,
+            validators_public_file,
+            mainnet,
         } => {
             pd::pq::run_pq_node(
                 validator_id,
@@ -608,6 +617,9 @@ async fn main() -> anyhow::Result<()> {
                 data_dir,
                 zoda_retain_blocks,
                 rpc_bind,
+                validator_seed_file,
+                validators_public_file,
+                mainnet,
             )
             .await?;
         }
@@ -628,17 +640,56 @@ async fn main() -> anyhow::Result<()> {
             slot_ms,
             validators,
             seed_dex,
+            validator_index,
+            p2p_bind,
+            peers,
+            validator_seed_file,
+            validators_public_file,
+            zoda_k,
+            nullify_timeout_ms,
         } => {
-            pd::simplex_node::run_simplex_node(
-                home,
-                chain_id,
-                grpc_bind,
-                pq_rpc_bind,
-                slot_ms,
-                validators,
-                seed_dex,
-            )
-            .await?;
+            if let Some(idx) = validator_index {
+                let bind = p2p_bind.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--p2p-bind is required when --validator-index is set for single-validator P2P mode"
+                    )
+                })?;
+                if peers.len() < 4 {
+                    anyhow::bail!(
+                        "--peers must list at least 4 validator socket addresses in single-validator P2P mode (got {})",
+                        peers.len()
+                    );
+                }
+                let mainnet_mode = pd::simplex_node::is_mainnet_mode(&chain_id);
+                pd::pq::run_pq_node(
+                    idx,
+                    bind,
+                    peers,
+                    zoda_k,
+                    4,
+                    slot_ms,
+                    0,
+                    nullify_timeout_ms,
+                    home,
+                    64,
+                    pq_rpc_bind,
+                    validator_seed_file,
+                    validators_public_file,
+                    mainnet_mode,
+                )
+                .await?;
+            } else {
+                pd::simplex_node::run_simplex_node(
+                    home,
+                    chain_id,
+                    grpc_bind,
+                    pq_rpc_bind,
+                    slot_ms,
+                    validators,
+                    seed_dex,
+                )
+                .await?;
+            }
         }
     }
     Ok(())

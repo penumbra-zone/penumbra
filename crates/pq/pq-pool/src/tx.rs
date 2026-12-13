@@ -556,9 +556,14 @@ pub struct PqTransactionPlan {
 /// Soundness security profile for `penumbra-2` Ligerito HVZK proofs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SecurityProfile {
-    /// 100-bit classical UDR soundness (`num_queries = 121`, narrow rate `1/8`, ~91 KB proof).
+    /// 100-bit classical UDR row-test soundness (`num_queries = 121`, narrow rate `1/8`, ~91 KB proof;
+    /// total union-bounded UDR soundness `99.4 bits` at `log 17`).
     Classical100,
-    /// Post-quantum 128-bit UDR soundness (`num_queries = 155`, narrow rate `1/8`, ~111 KB proof).
+    /// Hardened mainnet profile (`num_queries = 155`, narrow rate `1/8`, ~111 KB proof):
+    /// `128.6-bit` row-test query soundness (`(9/16)^155 < 2^{-128}`), `110.6-bit` total classical
+    /// UDR soundness over `GF(2^128)` (bounded by the `k·n / 2^128` proximity-gap term).
+    /// Note: variant name retained for wire/serde compatibility; formal QROM BCS proof over
+    /// `GF(2^128)` remains an open external-audit deliverable.
     Qrom128,
 }
 
@@ -575,6 +580,11 @@ impl SecurityProfile {
             Self::Classical100 => 121,
             Self::Qrom128 => 155,
         }
+    }
+
+    /// Per-level auditable soundness accounting report for this profile at `log_size`.
+    pub fn security_report(self, log_size: u32) -> ligerito::security::SecurityReport {
+        ligerito::verifier_config_narrow_r8(log_size, self.num_queries()).security_report()
     }
 
     pub fn prover_config_16(self) -> ProverConfig<BinaryElem32, BinaryElem128> {

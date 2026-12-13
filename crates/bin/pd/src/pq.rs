@@ -19,9 +19,11 @@ use penumbra_consensus_simplex::{
     BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo, DisputeClaim, DisputeVerdictCert,
     FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig, PqPoolApp, SimplexValidatorNode,
     StakeWeightedAllocation, ValidatorIdentity, ZcashChainSpec, ZcashFrostCommittee,
-    ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, ZodaShard, SEAT_ALICE, SEAT_BOB,
+    ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, ZodaShard, EPOCH_UPPER_DEPTH,
+    SEAT_ALICE, SEAT_BOB,
 };
 use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, clap::Subcommand)]
@@ -651,6 +653,153 @@ async fn handle_p2p_zoda_shard(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "no finalized ZODA shard yet".to_string()))
 }
 
+/// Public validator genesis/epoch registry entry (contains ZERO private key material).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidatorPublicEntry {
+    pub index: usize,
+    pub validator_id_hex: String,
+    pub epoch_root_hex: String,
+    pub base_view: u64,
+    pub upper_depth: u8,
+    pub voting_power: u64,
+}
+
+impl ValidatorPublicEntry {
+    pub fn from_identity(id: &ValidatorIdentity) -> Self {
+        Self {
+            index: id.index,
+            validator_id_hex: hex::encode(id.validator_id),
+            epoch_root_hex: hex::encode(id.epoch_root),
+            base_view: id.registration.base_view,
+            upper_depth: id.registration.upper_depth,
+            voting_power: id.voting_power,
+        }
+    }
+
+    pub fn to_identity(&self) -> Result<ValidatorIdentity> {
+        let vid_raw = hex::decode(self.validator_id_hex.trim())
+            .context("decode validator_id_hex")?;
+        let validator_id: [u8; 16] = vid_raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("validator_id_hex must be 16 bytes (32 hex chars)"))?;
+        let root_raw = hex::decode(self.epoch_root_hex.trim())
+            .context("decode epoch_root_hex")?;
+        let epoch_root: [u8; 16] = root_raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("epoch_root_hex must be 16 bytes (32 hex chars)"))?;
+        Ok(ValidatorIdentity::from_public_parts(
+            self.index,
+            validator_id,
+            epoch_root,
+            self.base_view,
+            self.upper_depth,
+            self.voting_power.max(1),
+        ))
+    }
+}
+
+/// Load a single validator's 32-byte hex private seed from disk (`chmod 0600` recommended).
+pub fn load_validator_seed_file(path: &std::path::Path, mainnet_mode: bool) -> Result<Hash32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("stat validator seed file {}", path.display()))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            if mainnet_mode {
+                anyhow::bail!(
+                    "validator seed file {} has unsafe permissions {:04o}; mainnet requires chmod 0600",
+                    path.display(),
+                    mode
+                );
+            }
+            tracing::warn!(
+                path = %path.display(),
+                mode = format!("{mode:04o}"),
+                "validator seed file is readable by group/other; run chmod 0600"
+            );
+        }
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read validator seed file {}", path.display()))?;
+    let trimmed = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
+    let bytes = hex::decode(trimmed)
+        .with_context(|| format!("decode hex seed in {}", path.display()))?;
+    let seed: Hash32 = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("validator seed file must contain exactly 32 bytes (64 hex chars)"))?;
+    if seed == [0u8; 32] {
+        anyhow::bail!("validator seed must not be all-zero");
+    }
+    Ok(seed)
+}
+
+/// Load the shared public validator set JSON file (`Vec<ValidatorPublicEntry>`) with zero private keys.
+pub fn load_validators_public_file(path: &std::path::Path) -> Result<Vec<ValidatorIdentity>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read validators public file {}", path.display()))?;
+    let entries: Vec<ValidatorPublicEntry> = serde_json::from_str(&raw)
+        .with_context(|| format!("parse validators public JSON in {}", path.display()))?;
+    if entries.len() < 4 {
+        anyhow::bail!(
+            "validators public file must contain at least 4 validators, found {}",
+            entries.len()
+        );
+    }
+    let mut ids = Vec::with_capacity(entries.len());
+    for (expected_idx, entry) in entries.iter().enumerate() {
+        if entry.index != expected_idx {
+            anyhow::bail!(
+                "validators public file must be ordered 0..n-1 (expected index {expected_idx}, found {})",
+                entry.index
+            );
+        }
+        ids.push(entry.to_identity()?);
+    }
+    Ok(ids)
+}
+
+/// Generate a fresh `OsRng` 32-byte validator seed on disk (`chmod 0600`, refusing to overwrite)
+/// and print ONLY the public `ValidatorPublicEntry` JSON to stdout.
+pub fn run_pq_keygen(validator_id: usize, seed_out: PathBuf) -> Result<ValidatorPublicEntry> {
+    if seed_out.exists() {
+        anyhow::bail!(
+            "refusing to overwrite existing validator seed file: {}",
+            seed_out.display()
+        );
+    }
+    if let Some(parent) = seed_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dir {}", parent.display()))?;
+        }
+    }
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let hex_seed = format!("{}\n", hex::encode(seed));
+    std::fs::write(&seed_out, hex_seed.as_bytes())
+        .with_context(|| format!("write validator seed to {}", seed_out.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&seed_out, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", seed_out.display()))?;
+    }
+    let node = SimplexValidatorNode::new(validator_id, seed, 0, EPOCH_UPPER_DEPTH);
+    let entry = ValidatorPublicEntry::from_identity(&node.public_identity());
+    // Scrub local stack seed buffer before returning.
+    for b in &mut seed {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    println!("{}", serde_json::to_string_pretty(&entry)?);
+    Ok(entry)
+}
+
 /// Start one independent multi-process TCP P2P PQ Simplex BFT + ZODA + QMDB validator (`pd pq-node`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pq_node(
@@ -665,7 +814,18 @@ pub async fn run_pq_node(
     data_dir: Option<PathBuf>,
     zoda_retain_blocks: usize,
     rpc_bind: SocketAddr,
+    validator_seed_file: Option<PathBuf>,
+    validators_public_file: Option<PathBuf>,
+    mainnet_mode: bool,
 ) -> Result<()> {
+    let validator_seed = match validator_seed_file.as_deref() {
+        Some(p) => Some(load_validator_seed_file(p, mainnet_mode)?),
+        None => None,
+    };
+    let validator_identities = match validators_public_file.as_deref() {
+        Some(p) => Some(load_validators_public_file(p)?),
+        None => None,
+    };
     let handle = spawn_p2p_simplex_node(P2pNodeConfig {
         validator_index: validator_id,
         p2p_bind,
@@ -677,7 +837,9 @@ pub async fn run_pq_node(
         nullify_timeout_ms,
         data_dir,
         zoda_retain_blocks,
-        validator_seed: None,
+        validator_seed,
+        validator_identities,
+        mainnet_mode,
     })
     .await
     .map_err(|e| anyhow!("{e}"))?;
@@ -1006,5 +1168,49 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pq_keygen_isolated_seed_and_public_set_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd-pq-keygen-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut entries = Vec::new();
+        let mut seeds = Vec::new();
+        for i in 0..4 {
+            let seed_path = dir.join(format!("val-{i}.seed"));
+            let entry = run_pq_keygen(i, seed_path.clone()).expect("keygen");
+            assert_eq!(entry.index, i);
+            // Refusing overwrite protects live validator keys.
+            assert!(run_pq_keygen(i, seed_path.clone()).is_err());
+            let loaded_seed = load_validator_seed_file(&seed_path, true).expect("load seed");
+            seeds.push(loaded_seed);
+            entries.push(entry);
+        }
+        let pub_path = dir.join("validators-public.json");
+        std::fs::write(
+            &pub_path,
+            serde_json::to_string_pretty(&entries).expect("json"),
+        )
+        .expect("write public");
+        let loaded_ids = load_validators_public_file(&pub_path).expect("load public");
+        assert_eq!(loaded_ids.len(), 4);
+        for i in 0..4 {
+            let derived = SimplexValidatorNode::new(i, seeds[i], 0, EPOCH_UPPER_DEPTH)
+                .public_identity();
+            assert_eq!(loaded_ids[i].validator_id, derived.validator_id);
+            assert_eq!(loaded_ids[i].epoch_root, derived.epoch_root);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

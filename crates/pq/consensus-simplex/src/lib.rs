@@ -64,8 +64,8 @@ pub use market::{
     SETTLEMENT_FEE_BPS,
 };
 pub use p2p::{
-    P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig, P2pNodeSnapshot,
-    spawn_p2p_simplex_node,
+    EPOCH_UPPER_DEPTH, P2pCommitInfo, P2pConsensusHandle, P2pMessage, P2pNodeConfig,
+    P2pNodeSnapshot, spawn_p2p_simplex_node,
 };
 pub use perps::{
     PerpError, PerpMarket, PerpPositionHandle, PerpProofSummary, PerpSnapshot, ShieldedPerpEngine,
