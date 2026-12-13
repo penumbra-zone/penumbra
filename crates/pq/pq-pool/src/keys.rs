@@ -407,6 +407,15 @@ pub fn escrow_nft_asset_id(escrow_id: &Hash32) -> AssetId {
     blake3_hash(b"penumbra2-escrow-nft-v1", escrow_id)
 }
 
+/// Deterministic `AssetId` for a shielded `PinReceipt` NFT backing a refundable ZODA DA pin.
+/// Binds both `blob_hash` and `bucket_tag` so a `Small4Kb` receipt can never claim a `Large1Mb` refund.
+pub fn da_pin_receipt_asset_id(blob_hash: &Hash32, bucket_tag: u8) -> AssetId {
+    let mut buf = [0u8; 33];
+    buf[..32].copy_from_slice(blob_hash);
+    buf[32] = bucket_tag;
+    blake3_hash(b"penumbra2-da-pin-receipt-v1", &buf)
+}
+
 /// Deterministic `AssetId` for a shielded `LoanOfferNFT` backing a real P2P lending offer.
 pub fn loan_offer_nft_asset_id(offer_id: &Hash32) -> AssetId {
     blake3_hash(b"penumbra2-loan-offer-nft-v1", offer_id)

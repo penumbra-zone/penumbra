@@ -4,7 +4,6 @@
 //! - Per-note 272 B BLAKE3 WOTS+C spend authorization (`ligerito-wots`)
 
 use std::collections::{BTreeMap, HashSet};
-use std::marker::PhantomData;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -35,7 +34,7 @@ impl PerfTimer {
     }
 }
 
-use ligerito::{ProverConfig, VerifierConfig, hardcoded_config_16, hardcoded_config_16_verifier};
+use ligerito::{ProverConfig, VerifierConfig};
 use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -462,6 +461,69 @@ pub enum ExternalValueFlow {
     ComputeProviderEndpoint { provider_id: Hash32, provider_nft_in: AssetId, provider_nft_out: AssetId, endpoint: String },
     /// Exit ticket holder takes the bond back once the exit delay has passed.
     ComputeProviderClaimBond { provider_id: Hash32, exit_ticket_id: AssetId, um_asset_id: AssetId, bond_um: u64 },
+    /// Pin an encrypted, bucket-padded blob to ZODA DA by locking a flat 100% refundable UM deposit
+    /// and minting a shielded `PinReceipt` NFT (`da_pin_receipt_asset_id(blob_hash, bucket)`).
+    DaPin {
+        blob_hash: Hash32,
+        bucket: DaPinBucket,
+        um_asset_id: AssetId,
+        receipt_nft_id: AssetId,
+    },
+    /// Unpin a ZODA DA blob by burning its shielded `PinReceipt` NFT in-circuit, releasing the blob
+    /// for ZODA garbage collection and refunding 100% of the UM deposit into a fresh shielded note.
+    DaUnpin {
+        blob_hash: Hash32,
+        bucket: DaPinBucket,
+        um_asset_id: AssetId,
+        receipt_nft_id: AssetId,
+    },
+}
+
+/// Fixed-size encrypted ZODA DA pinning buckets with flat 100% refundable UM deposits.
+/// Fixed buckets eliminate blob-size and refund-amount fingerprinting on-chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DaPinBucket {
+    /// Up to 4 KiB padded ciphertext — 1 UM (`1_000_000` uUM) refundable deposit.
+    Small4Kb,
+    /// Up to 64 KiB padded ciphertext — 10 UM (`10_000_000` uUM) refundable deposit.
+    Medium64Kb,
+    /// Up to 1 MiB padded ciphertext — 100 UM (`100_000_000` uUM) refundable deposit.
+    Large1Mb,
+}
+
+impl DaPinBucket {
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Small4Kb => 1,
+            Self::Medium64Kb => 2,
+            Self::Large1Mb => 3,
+        }
+    }
+
+    pub const fn max_bytes(self) -> usize {
+        match self {
+            Self::Small4Kb => 4 * 1024,
+            Self::Medium64Kb => 64 * 1024,
+            Self::Large1Mb => 1024 * 1024,
+        }
+    }
+
+    /// Flat 100% refundable UM deposit in base `upenumbra` units (`1 UM = 1_000_000 uUM`).
+    pub const fn deposit_uum(self) -> u64 {
+        match self {
+            Self::Small4Kb => 1_000_000,
+            Self::Medium64Kb => 10_000_000,
+            Self::Large1Mb => 100_000_000,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small4Kb => "4KB",
+            Self::Medium64Kb => "64KB",
+            Self::Large1Mb => "1MB",
+        }
+    }
 }
 
 /// Private witness for a non-spending zero-knowledge `GovernanceDelegatorVote` action.
@@ -494,9 +556,9 @@ pub struct PqTransactionPlan {
 /// Soundness security profile for `penumbra-2` Ligerito HVZK proofs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SecurityProfile {
-    /// 100-bit classical BCS soundness (`num_queries = 148`, rate `1/4`, ~97 KB proof).
+    /// 100-bit classical UDR soundness (`num_queries = 121`, narrow rate `1/8`, ~91 KB proof).
     Classical100,
-    /// Post-quantum QROM-hardened soundness (`num_queries = 220`, rate `1/4`, ~143 KB proof).
+    /// Post-quantum 128-bit UDR soundness (`num_queries = 155`, narrow rate `1/8`, ~111 KB proof).
     Qrom128,
 }
 
@@ -507,24 +569,20 @@ impl Default for SecurityProfile {
 }
 
 impl SecurityProfile {
+    /// Minimum Ligerito query count at rate `1/8` (`log_inv_rate = 3`) in the proven unique-decoding regime.
     pub const fn num_queries(self) -> usize {
         match self {
-            Self::Classical100 => 148,
-            Self::Qrom128 => 220,
+            Self::Classical100 => 121,
+            Self::Qrom128 => 155,
         }
     }
 
     pub fn prover_config_16(self) -> ProverConfig<BinaryElem32, BinaryElem128> {
-        let mut cfg =
-            hardcoded_config_16(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-        cfg.num_queries = self.num_queries();
-        cfg
+        ligerito::prover_config_narrow_r8(16, self.num_queries())
     }
 
     pub fn verifier_config_16(self) -> VerifierConfig {
-        let mut cfg = hardcoded_config_16_verifier();
-        cfg.num_queries = self.num_queries();
-        cfg
+        ligerito::verifier_config_narrow_r8(16, self.num_queries())
     }
 }
 
@@ -941,6 +999,52 @@ fn compute_and_check_balance(
                     .ok_or(PqPoolError::BalanceMismatch)?;
                 let e_nft = visible.entry(*escrow_nft_id).or_default();
                 *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DaPin {
+                blob_hash,
+                bucket,
+                um_asset_id,
+                receipt_nft_id,
+            } => {
+                let expected_um = crate::keys::asset_id_from_denom("upenumbra");
+                let expected_nft = crate::keys::da_pin_receipt_asset_id(blob_hash, bucket.tag());
+                if *blob_hash == [0u8; 32]
+                    || *um_asset_id != expected_um
+                    || *receipt_nft_id != expected_nft
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid DaPin blob_hash, um_asset_id, or receipt_nft_id".into(),
+                    ));
+                }
+                let e_um = visible.entry(*um_asset_id).or_default();
+                *e_um = e_um
+                    .checked_sub(bucket.deposit_uum() as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = visible.entry(*receipt_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DaUnpin {
+                blob_hash,
+                bucket,
+                um_asset_id,
+                receipt_nft_id,
+            } => {
+                let expected_um = crate::keys::asset_id_from_denom("upenumbra");
+                let expected_nft = crate::keys::da_pin_receipt_asset_id(blob_hash, bucket.tag());
+                if *blob_hash == [0u8; 32]
+                    || *um_asset_id != expected_um
+                    || *receipt_nft_id != expected_nft
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid DaUnpin blob_hash, um_asset_id, or receipt_nft_id".into(),
+                    ));
+                }
+                let e_nft = visible.entry(*receipt_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_um = visible.entry(*um_asset_id).or_default();
+                *e_um = e_um
+                    .checked_add(bucket.deposit_uum() as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::EscrowRelease {
                 escrow_id,
@@ -1759,6 +1863,52 @@ pub fn verify_tx_independent_with_min_profile(
                 let e_nft = expected_vis.entry(*escrow_nft_id).or_default();
                 *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
             }
+            ExternalValueFlow::DaPin {
+                blob_hash,
+                bucket,
+                um_asset_id,
+                receipt_nft_id,
+            } => {
+                let expected_um = crate::keys::asset_id_from_denom("upenumbra");
+                let expected_nft = crate::keys::da_pin_receipt_asset_id(blob_hash, bucket.tag());
+                if *blob_hash == [0u8; 32]
+                    || *um_asset_id != expected_um
+                    || *receipt_nft_id != expected_nft
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid DaPin blob_hash, um_asset_id, or receipt_nft_id".into(),
+                    ));
+                }
+                let e_um = expected_vis.entry(*um_asset_id).or_default();
+                *e_um = e_um
+                    .checked_sub(bucket.deposit_uum() as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+                let e_nft = expected_vis.entry(*receipt_nft_id).or_default();
+                *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
+            }
+            ExternalValueFlow::DaUnpin {
+                blob_hash,
+                bucket,
+                um_asset_id,
+                receipt_nft_id,
+            } => {
+                let expected_um = crate::keys::asset_id_from_denom("upenumbra");
+                let expected_nft = crate::keys::da_pin_receipt_asset_id(blob_hash, bucket.tag());
+                if *blob_hash == [0u8; 32]
+                    || *um_asset_id != expected_um
+                    || *receipt_nft_id != expected_nft
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid DaUnpin blob_hash, um_asset_id, or receipt_nft_id".into(),
+                    ));
+                }
+                let e_nft = expected_vis.entry(*receipt_nft_id).or_default();
+                *e_nft = e_nft.checked_sub(1).ok_or(PqPoolError::BalanceMismatch)?;
+                let e_um = expected_vis.entry(*um_asset_id).or_default();
+                *e_um = e_um
+                    .checked_add(bucket.deposit_uum() as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
             ExternalValueFlow::EscrowRelease {
                 escrow_id,
                 escrow_nft_id,
@@ -2194,6 +2344,24 @@ pub fn public_flow_items(swaps: &[PqSwapBody], external_flows: &[ExternalValueFl
                 } => {
                     items.push((*asset_id, *amount, false));
                     items.push((*escrow_nft_id, 1, true));
+                }
+                ExternalValueFlow::DaPin {
+                    bucket,
+                    um_asset_id,
+                    receipt_nft_id,
+                    ..
+                } => {
+                    items.push((*um_asset_id, bucket.deposit_uum(), false));
+                    items.push((*receipt_nft_id, 1, true));
+                }
+                ExternalValueFlow::DaUnpin {
+                    bucket,
+                    um_asset_id,
+                    receipt_nft_id,
+                    ..
+                } => {
+                    items.push((*receipt_nft_id, 1, false));
+                    items.push((*um_asset_id, bucket.deposit_uum(), true));
                 }
                 ExternalValueFlow::EscrowRelease {
                     escrow_nft_id,

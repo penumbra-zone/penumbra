@@ -201,6 +201,26 @@ pub struct ShieldedMarginPositionRecord {
     pub position_nft_id: AssetId,
 }
 
+/// An active ZODA DA pin backed by a locked 100% refundable UM deposit and a shielded `PinReceipt` NFT.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaPinRecord {
+    pub blob_hash: Hash32,
+    pub bucket: crate::tx::DaPinBucket,
+    pub deposit_uum: u64,
+    pub receipt_nft_id: AssetId,
+    pub pinned_epoch: u64,
+    #[serde(default)]
+    pub zoda_root: Option<Hash32>,
+}
+
+/// Active ZODA DA pin registry (persisted atomically alongside `PqShieldedPool` in Cnidarium JMT
+/// `pq_pool/da_pins_snapshot`, preserving backwards compatibility with existing pool snapshots).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaPinRegistry {
+    pub active: BTreeMap<Hash32, DaPinRecord>,
+    pub total_locked_deposit_uum: u64,
+}
+
 /// Live `penumbra-2` post-quantum shielded pool state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqShieldedPool {
@@ -302,6 +322,10 @@ pub struct PqShieldedPool {
     /// file, so adding it does not break decoding of existing pool state.
     #[serde(skip)]
     pub compute: crate::compute::ComputeMarket,
+    /// Shielded `PinReceipt` ZODA DA pin registry (persisted atomically in Cnidarium JMT under
+    /// `pq_pool/da_pins_snapshot` so existing `PqShieldedPool` postcard decoding stays compatible).
+    #[serde(skip)]
+    pub da_pins: DaPinRegistry,
 }
 
 impl Default for PqShieldedPool {
@@ -451,6 +475,7 @@ impl PqShieldedPool {
             anchor_history,
             min_security_profile: SecurityProfile::Classical100,
             compute: Default::default(),
+            da_pins: Default::default(),
         }
     }
 
@@ -575,6 +600,7 @@ impl PqShieldedPool {
                 anchor_history: v5.anchor_history,
                 min_security_profile: v5.min_security_profile,
                 compute: Default::default(),
+            da_pins: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -654,6 +680,7 @@ impl PqShieldedPool {
                 anchor_history: v4.anchor_history,
                 min_security_profile: v4.min_security_profile,
                 compute: Default::default(),
+            da_pins: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -727,6 +754,7 @@ impl PqShieldedPool {
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
+            da_pins: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -795,6 +823,7 @@ impl PqShieldedPool {
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
+            da_pins: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -856,6 +885,7 @@ impl PqShieldedPool {
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
+            da_pins: Default::default(),
             })
     }
 
@@ -994,6 +1024,8 @@ impl PqShieldedPool {
         let mut seen_withdrawn_auctions: HashSet<Hash32> = HashSet::new();
         let mut seen_opened_escrows: HashSet<Hash32> = HashSet::new();
         let mut seen_settled_escrows: HashSet<Hash32> = HashSet::new();
+        let mut seen_da_pins: HashSet<Hash32> = HashSet::new();
+        let mut seen_da_unpins: HashSet<Hash32> = HashSet::new();
         let mut seen_opened_loans: HashSet<Hash32> = HashSet::new();
         let mut seen_cancelled_loans: HashSet<Hash32> = HashSet::new();
         let mut seen_opened_margin: HashSet<Hash32> = HashSet::new();
@@ -1154,6 +1186,33 @@ impl PqShieldedPool {
                         || !seen_opened_escrows.insert(*escrow_id)
                     {
                         return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::DaPin { blob_hash, .. } => {
+                    if self.da_pins.active.contains_key(blob_hash)
+                        || !seen_da_pins.insert(*blob_hash)
+                    {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "duplicate active ZODA DA pin for blob_hash".into(),
+                        ));
+                    }
+                }
+                ExternalValueFlow::DaUnpin {
+                    blob_hash,
+                    bucket,
+                    receipt_nft_id,
+                    ..
+                } => {
+                    if !seen_da_unpins.insert(*blob_hash) {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    let rec = self.da_pins.active.get(blob_hash).ok_or_else(|| {
+                        PqPoolError::ConstraintUnsatisfied("unknown active ZODA DA pin".into())
+                    })?;
+                    if rec.bucket != *bucket || rec.receipt_nft_id != *receipt_nft_id {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "DaUnpin bucket or receipt_nft_id mismatch".into(),
+                        ));
                     }
                 }
                 ExternalValueFlow::EscrowRelease {
@@ -1620,6 +1679,37 @@ impl PqShieldedPool {
                     self.active_escrows.remove(escrow_id);
                     self.verified_zkvm_verdicts.remove(escrow_id);
                     self.settled_escrows.insert(*escrow_id);
+                }
+                ExternalValueFlow::DaPin {
+                    blob_hash,
+                    bucket,
+                    receipt_nft_id,
+                    ..
+                } => {
+                    let deposit_uum = bucket.deposit_uum();
+                    self.da_pins.active.insert(
+                        *blob_hash,
+                        DaPinRecord {
+                            blob_hash: *blob_hash,
+                            bucket: *bucket,
+                            deposit_uum,
+                            receipt_nft_id: *receipt_nft_id,
+                            pinned_epoch: self.nullifiers.current_epoch,
+                            zoda_root: None,
+                        },
+                    );
+                    self.da_pins.total_locked_deposit_uum = self
+                        .da_pins
+                        .total_locked_deposit_uum
+                        .saturating_add(deposit_uum);
+                }
+                ExternalValueFlow::DaUnpin { blob_hash, .. } => {
+                    if let Some(rec) = self.da_pins.active.remove(blob_hash) {
+                        self.da_pins.total_locked_deposit_uum = self
+                            .da_pins
+                            .total_locked_deposit_uum
+                            .saturating_sub(rec.deposit_uum);
+                    }
                 }
                 ExternalValueFlow::LoanOfferOpen {
                     offer_id,

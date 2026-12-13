@@ -7,10 +7,9 @@
 use std::time::Instant;
 
 use ligerito_wots::consensus::{
-    EpochTree, FinalizeFastVote, FinalizeFullVote, NotarizeVote, NullifyFinalizeFault, NullifyVote,
-    ValidatorSubtree, verify_finalize_fast, verify_notarize_batch, verify_nullify,
-    verify_nullify_finalize_fault, verify_upper_path, FINALIZE_FAST_BYTES, NOTARIZE_VOTE_BYTES,
-    VIEWS_PER_SUBTREE,
+    EpochRegistration, EpochSigner, EpochTree, FinalizeFastVote, FinalizeFullVote, NotarizeVote,
+    NullifyFinalizeFault, NullifyVote, verify_finalize_fast, verify_notarize_batch, verify_nullify,
+    verify_nullify_finalize_fault, VIEWS_PER_SUBTREE,
 };
 use ligerito_wots::Hash16;
 use penumbra_pq_pool::{blake3_hash, Hash32, PqShieldedPool, PqTransaction};
@@ -131,14 +130,13 @@ impl SimplexBlockHeader {
     }
 }
 
-/// Public registry entry for one PQ validator in an epoch (`16 B epoch_root` + active subtree cache + bonded voting power).
+/// Public registry entry for one PQ validator in an epoch (`EpochRegistration` + bonded voting power).
 #[derive(Clone, Debug)]
 pub struct ValidatorIdentity {
     pub index: usize,
     pub validator_id: Hash16,
     pub epoch_root: Hash16,
-    pub cached_base_view: u64,
-    pub cached_subtree_root: Hash16,
+    pub registration: EpochRegistration,
     /// Exact bonded voting power from Penumbra staking (defaults to `1` for equal-weight devnets).
     pub voting_power: u64,
 }
@@ -148,15 +146,28 @@ impl ValidatorIdentity {
         self.voting_power = voting_power;
         self
     }
+
+    pub fn inert(index: usize, voting_power: u64) -> Self {
+        Self {
+            index,
+            validator_id: [0u8; 16],
+            epoch_root: [0u8; 16],
+            registration: EpochRegistration {
+                validator_id: [0u8; 16],
+                base_view: u64::MAX,
+                upper_depth: 0,
+                root: [0u8; 16],
+            },
+            voting_power,
+        }
+    }
 }
 
 /// Local signing state of one PQ Simplex validator (never shared).
 pub struct SimplexValidatorNode {
     pub index: usize,
     pub validator_id: Hash16,
-    seed: Hash32,
-    pub epoch_tree: EpochTree,
-    active_subtree: ValidatorSubtree,
+    pub signer: EpochSigner,
 }
 
 impl SimplexValidatorNode {
@@ -165,37 +176,36 @@ impl SimplexValidatorNode {
         let h = blake3_hash(b"penumbra2-validator-id", &seed);
         validator_id.copy_from_slice(&h[..16]);
         let epoch_tree = EpochTree::build_sequential(seed, validator_id, epoch_base_view, upper_depth);
-        let active_subtree = epoch_tree.derive_subtree_for_view(seed, epoch_base_view);
+        let signer = EpochSigner::new(seed, epoch_tree);
         Self {
             index,
             validator_id,
-            seed,
-            epoch_tree,
-            active_subtree,
+            signer,
         }
     }
 
+    pub fn epoch_tree(&self) -> &EpochTree {
+        self.signer.tree()
+    }
+
     pub fn public_identity(&self) -> ValidatorIdentity {
+        let reg = self.signer.registration();
         ValidatorIdentity {
             index: self.index,
             validator_id: self.validator_id,
-            epoch_root: self.epoch_tree.root,
-            cached_base_view: self.active_subtree.base_view,
-            cached_subtree_root: self.active_subtree.root,
+            epoch_root: reg.root,
+            registration: reg,
             voting_power: 1,
         }
     }
 
-    fn ensure_subtree(&mut self, view: u64) {
-        if view < self.active_subtree.base_view
-            || view >= self.active_subtree.base_view + VIEWS_PER_SUBTREE as u64
-        {
-            self.active_subtree = self.epoch_tree.derive_subtree_for_view(self.seed, view);
-        }
+    /// Sign an arbitrary 32-byte digest at `view` using this validator's PQ WOTS+C epoch tree.
+    pub fn sign_notarize_digest(&mut self, view: u64, digest: &[u8]) -> NotarizeVote {
+        self.signer.sign_notarize(view, digest)
     }
 
     /// ZODA-gated Notarize: verifies this validator's ZODA shard against `header.zoda_root`
-    /// BEFORE signing a 368 B `NotarizeVote`!
+    /// BEFORE signing a stateless PQ `NotarizeVote`!
     pub fn verify_da_and_notarize(
         &mut self,
         header: &SimplexBlockHeader,
@@ -204,32 +214,28 @@ impl SimplexValidatorNode {
         if my_shard.index != self.index || !verify_shard(&header.zoda_root, my_shard) {
             return Err(ConsensusError::InvalidZodaShard(self.index));
         }
-        self.ensure_subtree(header.view);
         let digest = header.digest();
-        Ok(self.active_subtree.sign_notarize(header.view, &digest))
+        Ok(self.signer.sign_notarize(header.view, &digest))
     }
 
-    /// Fast 144 B preimage-reveal Finalize vote (after observing 2f+1 notarizations).
+    /// Fast preimage-reveal Finalize vote (after observing 2f+1 notarizations).
     pub fn sign_finalize_fast(&mut self, header: &SimplexBlockHeader) -> (FinalizeFastVote, FinalizeFullVote) {
-        self.ensure_subtree(header.view);
         let digest = header.digest();
-        let full = self.active_subtree.sign_finalize(header.view, &digest);
-        // Derive k_fin to strip full (400 B) -> fast (144 B)
-        let nullify_for_pk = self.active_subtree.sign_nullify(header.view);
+        let full = self.signer.sign_finalize(header.view, &digest);
+        let nullify_for_pk = self.signer.sign_nullify(header.view);
         let fast = full.to_fast(nullify_for_pk.k_fin);
         (fast, full)
     }
 
-    /// 144 B preimage-reveal Nullify vote (on view timeout).
+    /// Preimage-reveal Nullify vote (on view timeout).
     pub fn sign_nullify(&mut self, view: u64) -> NullifyVote {
-        self.ensure_subtree(view);
-        self.active_subtree.sign_nullify(view)
+        self.signer.sign_nullify(view)
     }
 
     pub fn upper_path_for_view(&self, view: u64) -> Vec<Hash16> {
         let local_sub =
-            (view.saturating_sub(self.epoch_tree.epoch_base_view) / VIEWS_PER_SUBTREE as u64) as usize;
-        self.epoch_tree.upper_path(local_sub)
+            (view.saturating_sub(self.signer.tree().epoch_base_view) / VIEWS_PER_SUBTREE as u64) as usize;
+        self.signer.tree().upper_path(local_sub)
     }
 }
 
@@ -245,10 +251,10 @@ pub struct SimplexFinalityCert {
 
 impl SimplexFinalityCert {
     pub fn notarize_wire_bytes(&self) -> usize {
-        self.notarizations.len() * NOTARIZE_VOTE_BYTES
+        self.notarizations.iter().map(|(_, v)| v.to_bytes().len()).sum()
     }
     pub fn finalize_wire_bytes(&self) -> usize {
-        self.finalizations.len() * FINALIZE_FAST_BYTES
+        self.finalizations.iter().map(|(_, v)| v.to_bytes().len()).sum()
     }
 }
 
@@ -257,7 +263,7 @@ impl SimplexFinalityCert {
 /// Enforces:
 /// - Unique, in-bounds validator indices in both `notarizations` and `finalizations` (blocks vote stuffing).
 /// - Strict `> 2/3` stake-weighted voting power quorum (reduces identically to `(2*n)/3 + 1` on equal-weight sets).
-/// - Exact `cached_base_view == base_view` subtree binding on every voter.
+/// - Stateless `EpochRegistration` verification against each validator's registered epoch root.
 pub fn verify_finality_cert(
     cert: &SimplexFinalityCert,
     validators: &[ValidatorIdentity],
@@ -269,16 +275,12 @@ pub fn verify_finality_cert(
     }
     let quorum_power: u128 = (total_power * 2) / 3 + 1;
     let view = cert.header.view;
-    let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
 
-    // 1. Validate uniqueness, bounds, subtree alignment, and >2/3 stake quorum for NotarizeVotes
+    // 1. Validate uniqueness, bounds, epoch containment, and >2/3 stake quorum for NotarizeVotes
     let mut seen_not = std::collections::HashSet::with_capacity(cert.notarizations.len());
     let mut not_power: u128 = 0;
     for &(idx, _) in &cert.notarizations {
-        if idx >= n || !seen_not.insert(idx) {
-            return Err(ConsensusError::InvalidNotarizationQuorum);
-        }
-        if validators[idx].cached_base_view != base_view {
+        if idx >= n || !seen_not.insert(idx) || !validators[idx].registration.contains(view) {
             return Err(ConsensusError::InvalidNotarizationQuorum);
         }
         not_power += validators[idx].voting_power as u128;
@@ -290,14 +292,11 @@ pub fn verify_finality_cert(
         });
     }
 
-    // 2. Validate uniqueness, bounds, subtree alignment, and >2/3 stake quorum for FinalizeFastVotes
+    // 2. Validate uniqueness, bounds, epoch containment, and >2/3 stake quorum for FinalizeFastVotes
     let mut seen_fin = std::collections::HashSet::with_capacity(cert.finalizations.len());
     let mut fin_power: u128 = 0;
     for &(idx, _) in &cert.finalizations {
-        if idx >= n || !seen_fin.insert(idx) {
-            return Err(ConsensusError::InvalidFinalizationVote(idx));
-        }
-        if validators[idx].cached_base_view != base_view {
+        if idx >= n || !seen_fin.insert(idx) || !validators[idx].registration.contains(view) {
             return Err(ConsensusError::InvalidFinalizationVote(idx));
         }
         fin_power += validators[idx].voting_power as u128;
@@ -313,24 +312,20 @@ pub fn verify_finality_cert(
 
     // 3. Batch-verify all NotarizeVotes (SIMD 16-way AVX-512 / 8-way AVX2 / 4-way NEON!)
     let t_not = Instant::now();
-    let items: Vec<(&Hash16, &NotarizeVote, &Hash16)> = cert
+    let items: Vec<(&EpochRegistration, &NotarizeVote)> = cert
         .notarizations
         .iter()
-        .map(|(idx, vote)| {
-            let v = &validators[*idx];
-            (&v.validator_id, vote, &v.cached_subtree_root)
-        })
+        .map(|(idx, vote)| (&validators[*idx].registration, vote))
         .collect();
-    if !verify_notarize_batch(base_view, view, &digest, &items) {
+    if !verify_notarize_batch(view, &digest, &items) {
         return Err(ConsensusError::InvalidNotarizationQuorum);
     }
     let not_ms = t_not.elapsed().as_secs_f64() * 1000.0;
 
-    // 4. Verify all 144 B FinalizeFastVotes (pure 7-hash preimage check!)
+    // 4. Verify all FinalizeFastVotes (pure preimage + Merkle path check!)
     let t_fin = Instant::now();
     for (idx, fvote) in &cert.finalizations {
-        let v = &validators[*idx];
-        if !verify_finalize_fast(&v.validator_id, base_view, view, fvote, &v.cached_subtree_root) {
+        if !verify_finalize_fast(&validators[*idx].registration, view, fvote) {
             return Err(ConsensusError::InvalidFinalizationVote(*idx));
         }
     }
@@ -338,7 +333,7 @@ pub fn verify_finality_cert(
     Ok((not_ms, fin_ms))
 }
 
-/// Construct a slashable 144 B equivocation proof if a Byzantine validator emitted BOTH
+/// Construct a slashable equivocation proof if a Byzantine validator emitted BOTH
 /// `NullifyVote` and `FinalizeFastVote` for the same view!
 pub fn detect_equivocation(
     validator: &ValidatorIdentity,
@@ -346,9 +341,8 @@ pub fn detect_equivocation(
     nullify: &NullifyVote,
     finalize: &FinalizeFastVote,
 ) -> Option<NullifyFinalizeFault> {
-    let base_view = (view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
-    if !verify_nullify(&validator.validator_id, base_view, view, nullify, &validator.cached_subtree_root)
-        || !verify_finalize_fast(&validator.validator_id, base_view, view, finalize, &validator.cached_subtree_root)
+    if !verify_nullify(&validator.registration, view, nullify)
+        || !verify_finalize_fast(&validator.registration, view, finalize)
     {
         return None;
     }
@@ -356,10 +350,9 @@ pub fn detect_equivocation(
         secret_n: nullify.secret_n,
         secret_f: finalize.secret_f,
         k_fin: finalize.k_fin,
-        path: finalize.path,
+        path: finalize.path.clone(),
     };
-    verify_nullify_finalize_fault(&validator.validator_id, base_view, view, &fault, &validator.cached_subtree_root)
-        .then_some(fault)
+    verify_nullify_finalize_fault(&validator.registration, view, &fault).then_some(fault)
 }
 
 /// Complete single-view Simplex block round (propose -> ZODA encode -> execute -> ZODA-gated
@@ -409,20 +402,6 @@ pub fn run_simplex_block_round<A: ConsensusApp>(
     let mut notarizations = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter_mut().enumerate() {
         let vote = node.verify_da_and_notarize(&header, &encoded_da.shards[i])?;
-        // Verify upper subtree commitment into epoch_root for validator 0 as sanity check
-        if i == 0 {
-            let up = node.upper_path_for_view(view);
-            let subtree_idx = view / VIEWS_PER_SUBTREE as u64;
-            if !verify_upper_path(
-                &node.validator_id,
-                subtree_idx,
-                &identities[i].cached_subtree_root,
-                &up,
-                &identities[i].epoch_root,
-            ) {
-                return Err(ConsensusError::InvalidNotarizationQuorum);
-            }
-        }
         notarizations.push((i, vote));
     }
 

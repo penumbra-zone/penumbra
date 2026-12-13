@@ -17,22 +17,23 @@ pub mod wallet;
 
 
 pub use keys::{
-    asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
-    derive_canonical_nullifier, derive_diversified_pk_d, derive_epoch_nullifier,
-    derive_gov_vote_nullifier, escrow_nft_asset_id, loan_offer_nft_asset_id,
-    lpnft_closed_asset_id, lpnft_opened_asset_id, lpnft_withdrawn_asset_id,
-    margin_position_nft_asset_id, position_id_from_nonce, syndicate_token_hash,
-    unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqAddress,
-    PqFullViewingKey, PqNote, PqSpendKey,
+    asset_id_from_denom, auction_nft_asset_id, blake3_hash, da_pin_receipt_asset_id,
+    delegation_asset_id, derive_canonical_nullifier, derive_diversified_pk_d,
+    derive_epoch_nullifier, derive_gov_vote_nullifier, escrow_nft_asset_id,
+    loan_offer_nft_asset_id, lpnft_closed_asset_id, lpnft_opened_asset_id,
+    lpnft_withdrawn_asset_id, margin_position_nft_asset_id, position_id_from_nonce,
+    syndicate_token_hash, unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth,
+    Nullifier, PqAddress, PqFullViewingKey, PqNote, PqSpendKey,
 };
 pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku, ModelRecord};
 pub use memo::{
     DaMemoTier, MemoError, PqEncryptedMemo, MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD,
 };
 pub use pool::{
-    tx_contains_privileged_mint, DutchAuctionRecord, GovTally, PendingFrostWithdrawal,
-    PendingIbcV1Packet, PendingIbcV2Packet, PqShieldedPool, ShieldedEscrowRecord,
-    ShieldedLoanOfferRecord, ShieldedMarginPositionRecord, TxApplyPolicy, VerifiedZkVmVerdict,
+    tx_contains_privileged_mint, DaPinRecord, DaPinRegistry, DutchAuctionRecord, GovTally,
+    PendingFrostWithdrawal, PendingIbcV1Packet, PendingIbcV2Packet, PqShieldedPool,
+    ShieldedEscrowRecord, ShieldedLoanOfferRecord, ShieldedMarginPositionRecord, TxApplyPolicy,
+    VerifiedZkVmVerdict,
 };
 pub use tree::{
     merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,
@@ -41,7 +42,7 @@ pub use tree::{
     SortedEpochNonMembershipProof, TachyonNullifierAccumulator, MAX_TREE_LEAVES, TREE_DEPTH,
 };
 pub use tx::{
-    verify_tx_independent, verify_tx_independent_with_min_profile, ExternalValueFlow,
+    verify_tx_independent, verify_tx_independent_with_min_profile, DaPinBucket, ExternalValueFlow,
     GovVoteWitness, PqPoolError, PqSwapBody, PqTransaction, PqTransactionBody, PqTransactionPlan,
     PqTxProver, SecurityProfile, SpendPlan, TxProveMetrics, TxVerifyMetrics,
     MAX_LIGERITO_PROOF_BYTES, MAX_TX_EXTERNAL_FLOWS, MAX_TX_OUTPUTS, MAX_TX_SPENDS, MAX_TX_SWAPS,
@@ -1346,5 +1347,142 @@ mod tests {
         pool.apply_tx_with_policy(&qrom_mature, TxApplyPolicy::mainnet())
             .expect("mature Qrom128 claim succeeds on mainnet policy");
         assert_ne!(root1, pool.state_commitment());
+    }
+
+    #[test]
+    fn test_shielded_da_pin_receipt_and_forgeries() {
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0xA1u8; 32]);
+        let mallory = PqSpendKey::from_seed([0xB2u8; 32]);
+        let prover = PqTxProver::with_profile(SecurityProfile::Qrom128);
+
+        let mut pool = PqShieldedPool::new();
+        pool.min_security_profile = SecurityProfile::Qrom128;
+
+        // Seed Alice with 5 UM via consensus IBC mint.
+        let fund_note = PqNote::new(um, 5_000_000, alice.address(0), [1u8; 32]);
+        let fund_pos = pool
+            .insert_bridge_note_commitment(fund_note.commitment())
+            .expect("seed fund note");
+
+        // 1. Alice pins an encrypted 4KB blob (locks 1 UM, receives unlinkable shielded PinReceipt + 4 UM change).
+        let blob_hash = blake3_hash(b"encrypted-wallet-backup", b"ciphertext-padded-to-4096-bytes");
+        let bucket = DaPinBucket::Small4Kb;
+        let receipt_id = da_pin_receipt_asset_id(&blob_hash, bucket.tag());
+        let receipt_note = PqNote::new(receipt_id, 1, alice.address(3), [2u8; 32]);
+        let change_note = PqNote::new(um, 4_000_000, alice.address(4), [3u8; 32]);
+        let pin_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: fund_note, position: fund_pos }],
+                    outputs: vec![receipt_note.clone(), change_note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DaPin {
+                        blob_hash,
+                        bucket,
+                        um_asset_id: um,
+                        receipt_nft_id: receipt_id,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .expect("prove DaPin")
+            .0;
+        let first_pos = pool.state_tree.len();
+        pool.apply_tx_with_policy(&pin_tx, TxApplyPolicy::mainnet())
+            .expect("mainnet accepts DaPin");
+        assert!(pool.da_pins.active.contains_key(&blob_hash));
+        assert_eq!(pool.da_pins.total_locked_deposit_uum, 1_000_000);
+
+        // 2. Duplicate pin of the same blob_hash MUST be rejected!
+        let dup_pin = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: change_note, position: first_pos + 1 }],
+                    outputs: vec![
+                        PqNote::new(receipt_id, 1, alice.address(5), [4u8; 32]),
+                        PqNote::new(um, 3_000_000, alice.address(6), [5u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DaPin {
+                        blob_hash,
+                        bucket,
+                        um_asset_id: um,
+                        receipt_nft_id: receipt_id,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .expect("prove dup DaPin")
+            .0;
+        assert!(pool.apply_tx_with_policy(&dup_pin, TxApplyPolicy::mainnet()).is_err());
+
+        // 3. Mallory CANNOT unpin Alice's blob without spending Alice's PinReceipt note!
+        let mallory_attempt = prover.prove_tx(
+            &PqTransactionPlan {
+                epoch: 0,
+                spends: vec![],
+                outputs: vec![PqNote::new(um, 1_000_000, mallory.address(0), [6u8; 32])],
+                swaps: vec![],
+                external_flows: vec![ExternalValueFlow::DaUnpin {
+                    blob_hash,
+                    bucket,
+                    um_asset_id: um,
+                    receipt_nft_id: receipt_id,
+                }],
+            },
+            &pool.state_tree,
+            &mallory,
+        );
+        assert!(mallory_attempt.is_err(), "Mallory must not unpin without PinReceipt");
+
+        // 4. Alice CANNOT claim a 100 UM Large1Mb refund using her Small4Kb PinReceipt!
+        let inflate_attempt = prover.prove_tx(
+            &PqTransactionPlan {
+                epoch: 0,
+                spends: vec![SpendPlan { note: receipt_note.clone(), position: first_pos }],
+                outputs: vec![PqNote::new(um, 100_000_000, alice.address(8), [7u8; 32])],
+                swaps: vec![],
+                external_flows: vec![ExternalValueFlow::DaUnpin {
+                    blob_hash,
+                    bucket: DaPinBucket::Large1Mb,
+                    um_asset_id: um,
+                    receipt_nft_id: da_pin_receipt_asset_id(&blob_hash, DaPinBucket::Large1Mb.tag()),
+                }],
+            },
+            &pool.state_tree,
+            &alice,
+        );
+        assert!(inflate_attempt.is_err(), "bucket escalation must fail in-circuit");
+
+        // 5. Alice legitimately unpins by spending her shielded PinReceipt -> 100% UM deposit refunded to fresh unlinkable address!
+        let refund_note = PqNote::new(um, 1_000_000, alice.address(9), [8u8; 32]);
+        let unpin_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: receipt_note, position: first_pos }],
+                    outputs: vec![refund_note],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DaUnpin {
+                        blob_hash,
+                        bucket,
+                        um_asset_id: um,
+                        receipt_nft_id: receipt_id,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .expect("prove DaUnpin")
+            .0;
+        pool.apply_tx_with_policy(&unpin_tx, TxApplyPolicy::mainnet())
+            .expect("mainnet accepts DaUnpin");
+        assert!(!pool.da_pins.active.contains_key(&blob_hash));
+        assert_eq!(pool.da_pins.total_locked_deposit_uum, 0);
     }
 }

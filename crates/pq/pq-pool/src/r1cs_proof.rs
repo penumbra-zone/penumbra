@@ -28,8 +28,8 @@
 use std::sync::OnceLock;
 
 use ligerito::{
-    proof_to_bytes, prove_with_post_commit_linear_claims, prover_config_for_log_size,
-    verifier_config_for_log_size, verify_with_post_commit_linear_claims, FiatShamir,
+    proof_to_bytes, prove_with_post_commit_linear_claims, prover_config_narrow_r8,
+    verifier_config_narrow_r8, verify_with_post_commit_linear_claims, FiatShamir,
     FinalizedLigeritoProof, LinearClaim, Transcript, ZkLayout,
 };
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
@@ -221,9 +221,7 @@ fn row_log(cs: &Cs) -> usize {
 }
 
 fn vcfg_for(log: u32, queries: usize) -> ligerito::VerifierConfig {
-    let mut v = verifier_config_for_log_size(log);
-    v.num_queries = queries;
-    v
+    verifier_config_narrow_r8(log, queries)
 }
 
 /// Number of 4-row `GF(2^128)` blinding groups needed so `num_groups * data_cols >= 2*initial_k + 1`
@@ -501,8 +499,7 @@ pub(crate) fn prove_split(
         }
     }
 
-    let mut cfg = prover_config_for_log_size::<T, F>(log_size);
-    cfg.num_queries = queries;
+    let cfg = prover_config_narrow_r8::<T, F>(log_size, queries);
     let poly = ligerito::pack_zk_poly(&layout, &[], &limbs, &mut rng)
         .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
 
@@ -675,12 +672,233 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
     matches!(ok, Ok(true))
 }
 
+/// Commits `committed_z` using an explicit Ligerito `ProverConfig` (for rate/shape benchmarks).
+#[cfg(test)]
+pub(crate) fn prove_with_cfg(
+    cs: &Cs,
+    cfg: &ligerito::ProverConfig<T, F>,
+    domain: &[u8],
+    context: &[u8],
+) -> Result<R1csProof, R1csError> {
+    let z = cs.values.as_ref().expect("prover-mode constraint system");
+    let first_wit = 1 + cs.n_pub;
+    let m = row_log(cs);
+    let rows = 1usize << m;
+    let vcfg = cfg.verifier_config();
+    let log_size = vcfg.poly_log_size() as u32;
+    let queries = vcfg.num_queries;
+    let layout = ZkLayout::for_config(&vcfg, PUBLIC_ROWS)
+        .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
+    let needed = total_private_limbs(&vcfg, &layout, cs.n_wit, m);
+    if layout.private_capacity() < needed {
+        return Err(R1csError::TooLarge);
+    }
+    let dc = layout.data_cols();
+    let n_groups = eval_mask_groups(&vcfg, &layout);
+
+    let mut rng = rand::thread_rng();
+    let mut eval_u: Vec<F> = Vec::with_capacity(n_groups * dc);
+    let mut limbs: Vec<T> = Vec::with_capacity(needed);
+    for _ in 0..n_groups {
+        let mut group_limbs = [
+            Vec::with_capacity(dc),
+            Vec::with_capacity(dc),
+            Vec::with_capacity(dc),
+            Vec::with_capacity(dc),
+        ];
+        for _ in 0..dc {
+            let t = [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()];
+            eval_u.push(recompose(t));
+            for j in 0..4 {
+                group_limbs[j].push(T::from(t[j]));
+            }
+        }
+        for row_limbs in group_limbs {
+            limbs.extend_from_slice(&row_limbs);
+        }
+    }
+    for &x in &z[first_wit..] {
+        for limb in decompose(x) {
+            limbs.push(T::from(limb));
+        }
+    }
+    let b_a = random_f(&mut rng);
+    let b_b = random_f(&mut rng);
+    let b_u = random_nonzero_f(&mut rng);
+    let b_v = random_f(&mut rng);
+    let b_w = b_u.mul(&b_v);
+    for &bv in &[b_a, b_b, b_u, b_v, b_w] {
+        for limb in decompose(bv) {
+            limbs.push(T::from(limb));
+        }
+    }
+    let mask_coeffs: Vec<[F; 3]> = (0..m)
+        .map(|_| [random_f(&mut rng), random_f(&mut rng), random_f(&mut rng)])
+        .collect();
+    for c in &mask_coeffs {
+        for &coeff in c {
+            for limb in decompose(coeff) {
+                limbs.push(T::from(limb));
+            }
+        }
+    }
+
+    let poly = ligerito::pack_zk_poly(&layout, &[], &limbs, &mut rng)
+        .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
+
+    let ev = |lc: &crate::r1cs::Lc| {
+        lc.0.iter()
+            .fold(F::zero(), |acc, (v, c)| acc.add(&c.mul(&z[v.0])))
+    };
+    let mut ta = vec![F::zero(); rows];
+    let mut tb = vec![F::zero(); rows];
+    let mut tc = vec![F::zero(); rows];
+    for (x, k) in cs.constraints.iter().enumerate() {
+        ta[x] = ev(&k.a);
+        tb[x] = ev(&k.b);
+        tc[x] = ev(&k.c);
+    }
+    let m0 = cs.constraints.len();
+    ta[m0] = b_a;
+    tb[m0 + 1] = b_b;
+    ta[m0 + 2] = b_u;
+    tb[m0 + 2] = b_v;
+    tc[m0 + 2] = b_w;
+
+    let fs = init_transcript(domain, context, cs, log_size, queries);
+    let (proof, (rounds, finals, eval_mask)) =
+        prove_with_post_commit_linear_claims(cfg, &poly, fs, |fs, _root| {
+            let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
+            let rho_raw = challenge(fs);
+            let rho = if rho_raw == F::zero() { F::one() } else { rho_raw };
+            let mut te = eq_table(&tau);
+            let (mut ta, mut tb, mut tc) = (ta, tb, tc);
+            let mut rounds = Vec::with_capacity(m);
+            let mut r = Vec::with_capacity(m);
+            let mut s_mask = F::zero();
+            let pts = points();
+            for j in 0..m {
+                let half = te.len() / 2;
+                let mut g = [F::zero(); 4];
+                for i in 0..half {
+                    let (e0, e1) = (te[2 * i], te[2 * i + 1]);
+                    let (a0, a1) = (ta[2 * i], ta[2 * i + 1]);
+                    let (b0, b1) = (tb[2 * i], tb[2 * i + 1]);
+                    let (c0, c1) = (tc[2 * i], tc[2 * i + 1]);
+                    for (k, &t) in pts.iter().enumerate() {
+                        let lerp = |u0: F, u1: F| u0.add(&t.mul(&u1.add(&u0)));
+                        let term = lerp(e0, e1)
+                            .mul(&lerp(a0, a1).mul(&lerp(b0, b1)).add(&lerp(c0, c1)));
+                        g[k] = g[k].add(&term);
+                    }
+                }
+                for (k, &t) in pts.iter().enumerate() {
+                    let r_val = eval_mask_poly(mask_coeffs[j], t)
+                        .add(&F::one().add(&t).mul(&s_mask));
+                    g[k] = g[k].add(&rho.mul(&r_val));
+                }
+                absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-round", &g);
+                rounds.push(g.map(val));
+                let rj = challenge(fs);
+                r.push(rj);
+                s_mask = F::one()
+                    .add(&rj)
+                    .mul(&s_mask)
+                    .add(&eval_mask_poly(mask_coeffs[j], rj));
+                let fold = |t: &mut Vec<F>| {
+                    let n: Vec<F> = (0..half)
+                        .map(|i| t[2 * i].add(&rj.mul(&t[2 * i + 1].add(&t[2 * i]))))
+                        .collect();
+                    *t = n;
+                };
+                fold(&mut te);
+                fold(&mut ta);
+                fold(&mut tb);
+                fold(&mut tc);
+            }
+            let finals = [ta[0], tb[0], tc[0]];
+            absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-finals", &finals);
+            let gammas: Vec<F> = (0..n_groups * dc).map(|_| challenge(fs)).collect();
+            let eval_mask = eval_u
+                .iter()
+                .zip(&gammas)
+                .fold(F::zero(), |acc, (&u, &g)| acc.add(&u.mul(&g)));
+            Ok((
+                linear_claims(cs, &vcfg, &layout, &r, finals, s_mask, &gammas, eval_mask),
+                (rounds, finals, eval_mask),
+            ))
+        })
+        .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
+
+    Ok(R1csProof {
+        log_size,
+        queries: queries as u32,
+        rounds,
+        a_r: val(finals[0]),
+        b_r: val(finals[1]),
+        c_r: val(finals[2]),
+        eval_mask: val(eval_mask),
+        pcs: proof_to_bytes(&proof).map_err(|e| R1csError::Ligerito(format!("{e:?}")))?,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn verify_with_cfg(
+    cs: &Cs,
+    vcfg: &ligerito::VerifierConfig,
+    domain: &[u8],
+    context: &[u8],
+    proof: &R1csProof,
+) -> bool {
+    let m = row_log(cs);
+    if proof.rounds.len() != m {
+        return false;
+    }
+    let log_size = vcfg.poly_log_size() as u32;
+    let queries = vcfg.num_queries;
+    let Ok(layout) = ZkLayout::for_config(vcfg, PUBLIC_ROWS) else {
+        return false;
+    };
+    let Ok(pcs) = postcard::from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs) else {
+        return false;
+    };
+    let dc = layout.data_cols();
+    let n_groups = eval_mask_groups(vcfg, &layout);
+    let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
+    let eval_mask = fe(proof.eval_mask);
+
+    let fs = init_transcript(domain, context, cs, log_size, queries);
+    let ok = verify_with_post_commit_linear_claims(vcfg, &pcs, fs, |fs, _root| {
+        let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
+        let rho_raw = challenge(fs);
+        let rho = if rho_raw == F::zero() { F::one() } else { rho_raw };
+        let mut claim = F::zero();
+        let mut r = Vec::with_capacity(m);
+        for g in &proof.rounds {
+            let g = g.map(fe);
+            if g[0].add(&g[1]) != claim {
+                return None;
+            }
+            absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-round", &g);
+            let rj = challenge(fs);
+            claim = interpolate(&g, rj);
+            r.push(rj);
+        }
+        let f_at_r = eq_eval(&tau, &r).mul(&finals[0].mul(&finals[1]).add(&finals[2]));
+        let r_expected = claim.add(&f_at_r).mul(&rho.inv());
+        absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-finals", &finals);
+        let gammas: Vec<F> = (0..n_groups * dc).map(|_| challenge(fs)).collect();
+        Some(linear_claims(cs, vcfg, &layout, &r, finals, r_expected, &gammas, eval_mask))
+    });
+    matches!(ok, Ok(true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gadgets;
     use crate::r1cs::Lc;
-    const Q: usize = 148;
+    const Q: usize = 121;
 
     #[test]
     fn limb_decomposition_roundtrips() {
@@ -809,7 +1027,7 @@ mod tests {
     /// (`initial_k = 4`, `data_cols = 8`) and `log_size = 20` (`initial_k = 6`, `data_cols = 56`).
     #[test]
     fn eval_rounds_mask_map_has_full_rank() {
-        for log in [16u32, 20u32] {
+        for log in [16u32, 17u32, 20u32] {
             let vcfg = vcfg_for(log, Q);
             let layout = ZkLayout::for_config(&vcfg, PUBLIC_ROWS).unwrap();
             let k = vcfg.initial_k;

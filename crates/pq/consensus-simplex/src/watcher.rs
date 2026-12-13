@@ -11,8 +11,7 @@
 
 use std::time::Duration;
 
-use ligerito_wots::consensus::{verify_notarize_batch, NotarizeVote, VIEWS_PER_SUBTREE};
-use ligerito_wots::Hash16;
+use ligerito_wots::consensus::{verify_notarize_batch, EpochRegistration, NotarizeVote};
 use penumbra_pq_pool::{blake3_hash, Hash32};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -151,11 +150,10 @@ pub fn verify_deposit_quorum(
         return Err(WatcherError::InsufficientQuorum { needed: 1, got: 0 });
     }
     let quorum_power: u128 = (total_power * 2) / 3 + 1;
-    let base_view = (cert.view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
     let mut seen = std::collections::HashSet::new();
     let mut signed_power: u128 = 0;
     for (idx, _) in &cert.signatures {
-        if *idx >= n || !seen.insert(*idx) || validators[*idx].cached_base_view != base_view {
+        if *idx >= n || !seen.insert(*idx) || !validators[*idx].registration.contains(cert.view) {
             return Err(WatcherError::InvalidQuorumSignature);
         }
         signed_power += validators[*idx].voting_power as u128;
@@ -167,15 +165,12 @@ pub fn verify_deposit_quorum(
         });
     }
     let digest = cert.attestation.digest();
-    let items: Vec<(&Hash16, &NotarizeVote, &Hash16)> = cert
+    let items: Vec<(&EpochRegistration, &NotarizeVote)> = cert
         .signatures
         .iter()
-        .map(|(idx, vote)| {
-            let v = &validators[*idx];
-            (&v.validator_id, vote, &v.cached_subtree_root)
-        })
+        .map(|(idx, vote)| (&validators[*idx].registration, vote))
         .collect();
-    if !verify_notarize_batch(base_view, cert.view, &digest, &items) {
+    if !verify_notarize_batch(cert.view, &digest, &items) {
         return Err(WatcherError::InvalidQuorumSignature);
     }
     Ok(())
@@ -588,16 +583,14 @@ mod tests {
         assert_eq!(att.confirmations, 30);
 
         // 5-of-7 PQ validator quorum over the verified Zcash deposit attestation!
-        let nodes: Vec<SimplexValidatorNode> = (0..7)
+        let mut nodes: Vec<SimplexValidatorNode> = (0..7)
             .map(|i| SimplexValidatorNode::new(i, [0x20u8 + i as u8; 32], 0, 2))
             .collect();
         let ids: Vec<ValidatorIdentity> = nodes.iter().map(|n| n.public_identity()).collect();
         let digest = att.digest();
         let mut sigs = Vec::new();
         for i in 0..5 {
-            // Sign deposit attestation digest using validator i's PQ WOTS+C key at view 0
-            let subtree = nodes[i].epoch_tree.derive_subtree_for_view([0x20u8 + i as u8; 32], 0);
-            sigs.push((i, subtree.sign_notarize(0, &digest)));
+            sigs.push((i, nodes[i].sign_notarize_digest(0, &digest)));
         }
         let qcert = DepositQuorumCert {
             attestation: att.clone(),
@@ -617,10 +610,7 @@ mod tests {
             .map(|(v, &w)| v.clone().with_voting_power(w))
             .collect();
         let small_sigs: Vec<(usize, NotarizeVote)> = (2..7)
-            .map(|i| {
-                let subtree = nodes[i].epoch_tree.derive_subtree_for_view([0x20u8 + i as u8; 32], 0);
-                (i, subtree.sign_notarize(0, &digest))
-            })
+            .map(|i| (i, nodes[i].sign_notarize_digest(0, &digest)))
             .collect();
         assert!(matches!(
             verify_deposit_quorum(
@@ -634,10 +624,7 @@ mod tests {
             Err(WatcherError::InsufficientQuorum { needed: 67, got: 40 })
         ));
         let large_sigs: Vec<(usize, NotarizeVote)> = (0..3)
-            .map(|i| {
-                let subtree = nodes[i].epoch_tree.derive_subtree_for_view([0x20u8 + i as u8; 32], 0);
-                (i, subtree.sign_notarize(0, &digest))
-            })
+            .map(|i| (i, nodes[i].sign_notarize_digest(0, &digest)))
             .collect();
         verify_deposit_quorum(
             &DepositQuorumCert {

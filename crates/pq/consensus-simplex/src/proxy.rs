@@ -771,23 +771,9 @@ impl EscrowProxyRegistry {
                 }
                 // Validator exists and counts toward total_power denominator,
                 // but its proxy key is inert (cannot verify any signature with this placeholder ID).
-                out.push(ValidatorIdentity {
-                    index: idx,
-                    validator_id: [0u8; 16],
-                    epoch_root: [0u8; 16],
-                    cached_base_view: u64::MAX,
-                    cached_subtree_root: [0u8; 16],
-                    voting_power: vault.voting_power,
-                });
+                out.push(ValidatorIdentity::inert(idx, vault.voting_power));
             } else {
-                out.push(ValidatorIdentity {
-                    index: idx,
-                    validator_id: [0u8; 16],
-                    epoch_root: [0u8; 16],
-                    cached_base_view: u64::MAX,
-                    cached_subtree_root: [0u8; 16],
-                    voting_power: 0,
-                });
+                out.push(ValidatorIdentity::inert(idx, 0));
             }
         }
         out
@@ -914,30 +900,12 @@ mod tests {
         };
         let digest = claim.verdict_digest();
         // Coalition [0, 1, 2] = 35+25+15 = 75% stake, signed by their isolated hot proxy keys!
+        let mut proxy_nodes = proxy_nodes;
+        let mut v2_new_node = v2_new_node;
         let sigs = vec![
-            (
-                0,
-                proxy_nodes[0]
-                    .1
-                    .epoch_tree
-                    .derive_subtree_for_view(proxy_nodes[0].0, 0)
-                    .sign_notarize(0, &digest),
-            ),
-            (
-                1,
-                proxy_nodes[1]
-                    .1
-                    .epoch_tree
-                    .derive_subtree_for_view(proxy_nodes[1].0, 0)
-                    .sign_notarize(0, &digest),
-            ),
-            (
-                2,
-                v2_new_node
-                    .epoch_tree
-                    .derive_subtree_for_view(v2_new_seed, 0)
-                    .sign_notarize(0, &digest),
-            ),
+            (0, proxy_nodes[0].1.sign_notarize_digest(0, &digest)),
+            (1, proxy_nodes[1].1.sign_notarize_digest(0, &digest)),
+            (2, v2_new_node.sign_notarize_digest(0, &digest)),
         ];
         let verdict = DisputeVerdictCert {
             claim,

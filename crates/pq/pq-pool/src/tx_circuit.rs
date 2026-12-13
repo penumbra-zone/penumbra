@@ -410,8 +410,8 @@ mod tests {
     fn assert_forgery_rejected(name: &str, p: &TxPublic, w: &TxWitness) {
         let cs = prover_cs(p, w);
         assert!(!cs.is_satisfied(), "{name}: forged witness satisfies the circuit");
-        let proof = r1cs_proof::prove_core(&cs, STATEMENT, b"effect", 148).expect("prove_core");
-        assert!(!r1cs_proof::verify(&verifier_cs(p), STATEMENT, b"effect", &proof, 148), "{name}: forgery verified");
+        let proof = r1cs_proof::prove_core(&cs, STATEMENT, b"effect", 121).expect("prove_core");
+        assert!(!r1cs_proof::verify(&verifier_cs(p), STATEMENT, b"effect", &proof, 121), "{name}: forgery verified");
     }
 
     #[test]
@@ -422,10 +422,10 @@ mod tests {
         let v = verifier_cs(&f.public);
         assert_eq!(cs.shape_digest(), v.shape_digest(), "prover and verifier must build the same circuit");
         let t0 = std::time::Instant::now();
-        let proof = r1cs_proof::prove(&cs, STATEMENT, b"effect", 148).expect("prove");
+        let proof = r1cs_proof::prove(&cs, STATEMENT, b"effect", 121).expect("prove");
         let tp = t0.elapsed();
         let t0 = std::time::Instant::now();
-        assert!(r1cs_proof::verify(&v, STATEMENT, b"effect", &proof, 148));
+        assert!(r1cs_proof::verify(&v, STATEMENT, b"effect", &proof, 121));
         eprintln!(
             "1-in-2-out transfer: {} constraints, {} witness vars, log {}, proof {} KB, prove {:?}, verify {:?}",
             cs.constraints.len(),
@@ -436,7 +436,7 @@ mod tests {
             t0.elapsed()
         );
         // bound to the effect hash
-        assert!(!r1cs_proof::verify(&v, STATEMENT, b"other effect", &proof, 148));
+        assert!(!r1cs_proof::verify(&v, STATEMENT, b"other effect", &proof, 121));
     }
 
     #[test]
@@ -486,8 +486,8 @@ mod tests {
         let cs = prover_cs(&f.public, &f.witness);
         assert!(cs.is_satisfied());
         assert!(free_witness_vars(&cs).is_empty());
-        let proof = r1cs_proof::prove(&cs, STATEMENT, b"effect", 148).unwrap();
-        assert!(r1cs_proof::verify(&verifier_cs(&f.public), STATEMENT, b"effect", &proof, 148));
+        let proof = r1cs_proof::prove(&cs, STATEMENT, b"effect", 121).unwrap();
+        assert!(r1cs_proof::verify(&verifier_cs(&f.public), STATEMENT, b"effect", &proof, 121));
 
         // inflated voting power
         let mut p = f.public.clone();
@@ -574,5 +574,69 @@ mod tests {
         p.outputs[0] = w.outputs[0].commitment();
         p.items = vec![PublicItem { asset: d(0xAAAA, 0xBBBB), amount: 10, inflow: true }];
         assert_forgery_rejected("inflow short by 40", &p, &w);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_rate_and_shape_frontier() {
+        use ligerito::{prover_config_custom as custom_cfg, prover_config_for_log_size_with_rate, ProverConfig};
+        use ligerito_binary_fields::{BinaryElem128 as U, BinaryElem32 as T};
+
+        let f = transfer();
+        let cs = prover_cs(&f.public, &f.witness);
+        let vcs = verifier_cs(&f.public);
+        assert!(cs.is_satisfied());
+
+        let cases: Vec<(&str, ProverConfig<T, U>)> = vec![
+            // Current baseline (clamped to 2^20!)
+            ("baseline 2^20 (k6,k4) r=1/4  100b-UDR q=148", prover_config_for_log_size_with_rate::<T, U>(20, 2, 148)),
+            ("baseline 2^20 (k6,k4) r=1/4  128b-QRM q=220", prover_config_for_log_size_with_rate::<T, U>(20, 2, 220)),
+            // Real 2^17 (k6, k4): 2048x64 -> 128x16
+            ("real 2^17 (k6,k4)     r=1/4  100b-UDR q=148", prover_config_for_log_size_with_rate::<T, U>(17, 2, 148)),
+            ("real 2^17 (k6,k4)     r=1/8  100b-UDR q=121", prover_config_for_log_size_with_rate::<T, U>(17, 3, 121)),
+            ("real 2^17 (k6,k4)     r=1/16 100b-UDR q=110", prover_config_for_log_size_with_rate::<T, U>(17, 4, 110)),
+            ("real 2^17 (k6,k4)     r=1/32 100b-UDR q=105", prover_config_for_log_size_with_rate::<T, U>(17, 5, 105)),
+            // Real 2^17 (k6, k4) at 128-bit UDR
+            ("real 2^17 (k6,k4)     r=1/4  128b-UDR q=189", prover_config_for_log_size_with_rate::<T, U>(17, 2, 189)),
+            ("real 2^17 (k6,k4)     r=1/8  128b-UDR q=155", prover_config_for_log_size_with_rate::<T, U>(17, 3, 155)),
+            ("real 2^17 (k6,k4)     r=1/16 128b-UDR q=141", prover_config_for_log_size_with_rate::<T, U>(17, 4, 141)),
+            ("real 2^17 (k6,k4)     r=1/32 128b-UDR q=135", prover_config_for_log_size_with_rate::<T, U>(17, 5, 135)),
+            // Real 2^17 narrow rows (k5, k3): 4096x32 -> 512x8
+            ("narrow 2^17 (k5,k3)   r=1/4  100b-UDR q=148", custom_cfg(12, 5, &[(9, 3)], 2, 148)),
+            ("narrow 2^17 (k5,k3)   r=1/8  100b-UDR q=121", custom_cfg(12, 5, &[(9, 3)], 3, 121)),
+            ("narrow 2^17 (k5,k3)   r=1/16 100b-UDR q=110", custom_cfg(12, 5, &[(9, 3)], 4, 110)),
+            ("narrow 2^17 (k5,k3)   r=1/8  128b-UDR q=155", custom_cfg(12, 5, &[(9, 3)], 3, 155)),
+            ("narrow 2^17 (k5,k3)   r=1/16 128b-UDR q=141", custom_cfg(12, 5, &[(9, 3)], 4, 141)),
+            // Real 2^17 narrow (k5, k4): 4096x32 -> 256x16
+            ("narrow 2^17 (k5,k4)   r=1/8  100b-UDR q=121", custom_cfg(12, 5, &[(8, 4)], 3, 121)),
+            ("narrow 2^17 (k5,k4)   r=1/16 100b-UDR q=110", custom_cfg(12, 5, &[(8, 4)], 4, 110)),
+            // Real 2^17 narrow 2-step (k5, k3, k3): 4096x32 -> 512x8 -> 64x8
+            ("narrow 2^17 (k5,3,3)  r=1/8  100b-UDR q=121", custom_cfg(12, 5, &[(9, 3), (6, 3)], 3, 121)),
+            ("narrow 2^17 (k5,3,3)  r=1/16 100b-UDR q=110", custom_cfg(12, 5, &[(9, 3), (6, 3)], 4, 110)),
+        ];
+
+        eprintln!("\n{:<45} | {:>9} | {:>9} | {:>9} | {:>8}", "Configuration", "Proof KB", "Prove ms", "Verify ms", "Sec bits");
+        eprintln!("{:-<45}-+-{:-<9}-+-{:-<9}-+-{:-<9}-+-{:-<8}", "", "", "", "", "");
+        for (label, cfg) in cases {
+            let vcfg = cfg.verifier_config();
+            let rep = vcfg.security_report();
+            // warmup 1 run, then measure
+            let p = r1cs_proof::prove_with_cfg(&cs, &cfg, STATEMENT, b"bench").expect("prove");
+            assert!(r1cs_proof::verify_with_cfg(&vcs, &vcfg, STATEMENT, b"bench", &p));
+            let t0 = std::time::Instant::now();
+            let p = r1cs_proof::prove_with_cfg(&cs, &cfg, STATEMENT, b"bench").expect("prove");
+            let tp = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = std::time::Instant::now();
+            assert!(r1cs_proof::verify_with_cfg(&vcs, &vcfg, STATEMENT, b"bench", &p));
+            let tv = t1.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "{:<45} | {:>6.1} KB | {:>6.1} ms | {:>6.1} ms | {:>6.1} b",
+                label,
+                p.byte_size() as f64 / 1024.0,
+                tp,
+                tv,
+                rep.total_bits(),
+            );
+        }
     }
 }

@@ -865,10 +865,10 @@ impl App {
     }
 
     /// Atomically commit the `PqShieldedPool` cryptographic state root AND serialized pool +
-    /// compute-market snapshots into Cnidarium's JMT (`pq_pool/state_root`, `pq_pool/note_count`,
-    /// `pq_pool/epoch`, `pq_pool/snapshot`, `pq_pool/compute_snapshot`) inside the block's single
-    /// RocksDB `StateDelta` before `app.commit()`, eliminating any crash-split window between
-    /// `Header.app_hash`, `PqShieldedPool`, and `ComputeMarket`!
+    /// compute-market + ZODA DA pin snapshots into Cnidarium's JMT (`pq_pool/state_root`,
+    /// `pq_pool/note_count`, `pq_pool/epoch`, `pq_pool/snapshot`, `pq_pool/compute_snapshot`,
+    /// `pq_pool/da_pins_snapshot`) inside the block's single RocksDB `StateDelta` before
+    /// `app.commit()`, eliminating any crash-split window!
     pub fn commit_pq_pool_state_root(
         &mut self,
         state_root: [u8; 32],
@@ -876,6 +876,7 @@ impl App {
         epoch: u64,
         snapshot_bytes: Option<Vec<u8>>,
         compute_snapshot_bytes: Option<Vec<u8>>,
+        da_pins_snapshot_bytes: Option<Vec<u8>>,
     ) -> Result<()> {
         let mut state_tx = self
             .state
@@ -892,6 +893,9 @@ impl App {
         }
         if let Some(bytes) = compute_snapshot_bytes {
             state_tx.put_raw("pq_pool/compute_snapshot".to_string(), bytes);
+        }
+        if let Some(bytes) = da_pins_snapshot_bytes {
+            state_tx.put_raw("pq_pool/da_pins_snapshot".to_string(), bytes);
         }
         state_tx.apply();
         Ok(())

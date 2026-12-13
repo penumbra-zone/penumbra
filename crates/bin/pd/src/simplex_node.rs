@@ -797,6 +797,7 @@ struct PqBridgeState {
     da_blocks: Vec<ZodaEncodedBlock>,
     tm_bridge: SimplexTendermintBridge,
     pq_state_path: PathBuf,
+    da_pins_dir: PathBuf,
     ibc_relayed_msgs: u64,
     encrypted_notes: Vec<PqEncryptedNoteEntry>,
 }
@@ -1621,8 +1622,9 @@ fn sign_proxy_quorum_monotonic(
     for &idx in indices {
         if let Some((seed, node)) = g.proxy_signers.get_mut(&idx) {
             // Rotate the proxy's EpochTree cleanly before exceeding its 128-view capacity
-            let tree_end = node.epoch_tree.epoch_base_view.saturating_add(PROXY_EPOCH_VIEWS);
-            if view < node.epoch_tree.epoch_base_view || view >= tree_end {
+            let tree_base = node.epoch_tree().epoch_base_view;
+            let tree_end = tree_base.saturating_add(PROXY_EPOCH_VIEWS);
+            if view < tree_base || view >= tree_end {
                 let new_seed = blake3_hash(
                     b"penumbra2-proxy-epoch-rotate",
                     format!("{idx}:{view}").as_bytes(),
@@ -1630,16 +1632,15 @@ fn sign_proxy_quorum_monotonic(
                 *seed = new_seed;
                 *node = SimplexValidatorNode::new(idx, new_seed, base_view, PROXY_UPPER_DEPTH);
             }
-            let st_tree = node.epoch_tree.derive_subtree_for_view(*seed, view);
-            let vote = st_tree.sign_notarize(view, digest);
-            // Sync active NFT's cached_base_view / cached_subtree_root / epoch_root cleanly
+            let vote = node.sign_notarize_digest(view, digest);
+            // Sync active NFT's EpochRegistration cleanly
             if let Some(vault) = g.proxy_registry.vaults.get_mut(&idx) {
                 signed_power = signed_power.saturating_add(vault.voting_power);
                 if let Some(nft) = vault.active_nft.as_mut() {
-                    nft.proxy_identity.validator_id = node.validator_id;
-                    nft.proxy_identity.epoch_root = node.epoch_tree.root;
-                    nft.proxy_identity.cached_base_view = st_tree.base_view;
-                    nft.proxy_identity.cached_subtree_root = st_tree.root;
+                    let pub_id = node.public_identity();
+                    nft.proxy_identity.validator_id = pub_id.validator_id;
+                    nft.proxy_identity.epoch_root = pub_id.epoch_root;
+                    nft.proxy_identity.registration = pub_id.registration;
                 }
             }
             sigs.push((idx, vote));
@@ -5519,6 +5520,150 @@ async fn handle_pq_zoda_verify_latest(
     })))
 }
 
+#[derive(serde::Deserialize)]
+struct DaBlobUploadRequest {
+    blob_hash: String,
+    payload_hex: String,
+}
+
+/// `GET /da/pins` — public ZODA DA pinning buckets, locked deposit solvency, and active anonymous pins.
+async fn handle_da_pins(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let pins: Vec<serde_json::Value> = g
+        .pool
+        .da_pins
+        .active
+        .values()
+        .map(|rec| {
+            let hash_hex = hex::encode(rec.blob_hash);
+            let stored = g.da_pins_dir.join(format!("{hash_hex}.bin")).exists();
+            serde_json::json!({
+                "blob_hash": hash_hex,
+                "bucket": rec.bucket.label(),
+                "max_bytes": rec.bucket.max_bytes(),
+                "deposit_uum": rec.deposit_uum,
+                "pinned_epoch": rec.pinned_epoch,
+                "zoda_root": rec.zoda_root.map(hex::encode),
+                "blob_stored": stored,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "active_count": pins.len(),
+        "total_locked_deposit_uum": g.pool.da_pins.total_locked_deposit_uum,
+        "buckets": [
+            { "name": "Small4Kb", "label": "4KB", "max_bytes": 4096, "deposit_uum": 1_000_000 },
+            { "name": "Medium64Kb", "label": "64KB", "max_bytes": 65536, "deposit_uum": 10_000_000 },
+            { "name": "Large1Mb", "label": "1MB", "max_bytes": 1_048_576, "deposit_uum": 100_000_000 },
+        ],
+        "pins": pins,
+    })))
+}
+
+/// `POST /da/blob` — upload encrypted padded ciphertext for an ALREADY-PINNED `blob_hash`.
+/// Rejects unpinned blobs (anti-spam), oversized blobs, and hash mismatches; ZODA-encodes and persists.
+async fn handle_da_blob_upload(
+    State(st): State<PqHttpState>,
+    Json(req): Json<DaBlobUploadRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let raw_hash = hex::decode(req.blob_hash.trim())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid blob_hash hex".into()))?;
+    let blob_hash: [u8; 32] = raw_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "blob_hash must be 32 bytes".into()))?;
+    let payload = hex::decode(req.payload_hex.trim())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid payload_hex".into()))?;
+
+    let (max_bytes, zoda_cfg, da_dir) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let rec = g.pool.da_pins.active.get(&blob_hash).ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                "blob_hash has no active shielded PinReceipt on-chain".into(),
+            )
+        })?;
+        (rec.bucket.max_bytes(), g.zoda_cfg, g.da_pins_dir.clone())
+    };
+
+    if payload.is_empty() || payload.len() > max_bytes {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("payload {} bytes exceeds bucket max {max_bytes}", payload.len()),
+        ));
+    }
+    let domain_h = blake3_hash(b"penumbra2-da-blob-v1", &payload);
+    if domain_h != blob_hash {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "payload BLAKE3('penumbra2-da-blob-v1', payload) does not match blob_hash".into(),
+        ));
+    }
+
+    let encoded = encode_block_da(&payload, zoda_cfg)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("ZODA encode failed: {e}")))?;
+    let hash_hex = hex::encode(blob_hash);
+    let blob_path = da_dir.join(format!("{hash_hex}.bin"));
+    persist_pq_pool_fsync(&blob_path, &payload);
+
+    if let Ok(mut g) = st.bridge.lock() {
+        if let Some(rec) = g.pool.da_pins.active.get_mut(&blob_hash) {
+            rec.zoda_root = Some(encoded.zoda_root);
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "blob_hash": hash_hex,
+        "bytes": payload.len(),
+        "zoda_root": hex::encode(encoded.zoda_root),
+    })))
+}
+
+/// `GET /da/blob/:hash` — fetch an actively pinned encrypted ZODA DA blob.
+async fn handle_da_blob_get(
+    State(st): State<PqHttpState>,
+    Path(hash_hex): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let raw_hash = hex::decode(hash_hex.trim()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let blob_hash: [u8; 32] = raw_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (bucket_label, zoda_root, blob_path) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rec = g
+            .pool
+            .da_pins
+            .active
+            .get(&blob_hash)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let path = g
+            .da_pins_dir
+            .join(format!("{}.bin", hex::encode(blob_hash)));
+        (rec.bucket.label(), rec.zoda_root, path)
+    };
+    let payload = std::fs::read(&blob_path).map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(serde_json::json!({
+        "blob_hash": hex::encode(blob_hash),
+        "bucket": bucket_label,
+        "bytes": payload.len(),
+        "zoda_root": zoda_root.map(hex::encode),
+        "payload_hex": hex::encode(payload),
+    })))
+}
+
 /// Start the FULL Penumbra node (`penumbra_sdk_app::App` + gRPC/gRPC-Web `:8080` + DEX + `penumbra-2`
 /// PQ shielded pool) driven directly by Commonware-style Simplex BFT + ZODA DA (no CometBFT!).
 #[allow(clippy::too_many_arguments)]
@@ -5715,6 +5860,7 @@ pub async fn run_simplex_node(
     let jmt_pool_bytes = jmt_snap.get_raw("pq_pool/snapshot").await.ok().flatten();
     let jmt_root_bytes = jmt_snap.get_raw("pq_pool/state_root").await.ok().flatten();
     let jmt_compute_bytes = jmt_snap.get_raw("pq_pool/compute_snapshot").await.ok().flatten();
+    let jmt_da_pins_bytes = jmt_snap.get_raw("pq_pool/da_pins_snapshot").await.ok().flatten();
     let mut pq_pool = if let Some(bytes) = jmt_pool_bytes {
         let restored = PqShieldedPool::from_postcard_compat(&bytes)
             .ok_or_else(|| anyhow!("corrupt Cnidarium pq_pool/snapshot"))?;
@@ -5763,6 +5909,14 @@ pub async fn run_simplex_node(
             Err(e) => anyhow::bail!("cannot decode {}: {e}", compute_state_path.display()),
         }
     }
+    if let Some(bytes) = jmt_da_pins_bytes {
+        match postcard::from_bytes::<penumbra_pq_pool::DaPinRegistry>(&bytes) {
+            Ok(pins) => pq_pool.da_pins = pins,
+            Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/da_pins_snapshot: {e}"),
+        }
+    }
+    let da_pins_dir = data_dir.join("da_pins");
+    let _ = std::fs::create_dir_all(&da_pins_dir);
     if mainnet_mode {
         pq_pool.min_security_profile = penumbra_pq_pool::SecurityProfile::Qrom128;
         if pq_pool.turnstile_window_bps == 0 {
@@ -6703,6 +6857,7 @@ pub async fn run_simplex_node(
         da_blocks: Vec::new(),
         tm_bridge,
         pq_state_path: pq_state_path.clone(),
+        da_pins_dir: da_pins_dir.clone(),
         ibc_relayed_msgs: 0,
         encrypted_notes: restored_encrypted_notes,
     }));
@@ -7050,6 +7205,48 @@ pub async fn run_simplex_node(
                                                             None,
                                                         );
                                                     }
+                                                    ExternalValueFlow::DaPin {
+                                                        blob_hash,
+                                                        bucket,
+                                                        ..
+                                                    } => {
+                                                        push_tape(
+                                                            &mut g,
+                                                            "da",
+                                                            &hex::encode(&blob_hash[..6]),
+                                                            "UM",
+                                                            format!(
+                                                                "Shielded ZODA DA Pin {} ({} bucket, {} uUM refundable deposit)",
+                                                                hex::encode(&blob_hash[..6]),
+                                                                bucket.label(),
+                                                                bucket.deposit_uum()
+                                                            ),
+                                                            None,
+                                                        );
+                                                    }
+                                                    ExternalValueFlow::DaUnpin {
+                                                        blob_hash,
+                                                        bucket,
+                                                        ..
+                                                    } => {
+                                                        let blob_path = g
+                                                            .da_pins_dir
+                                                            .join(format!("{}.bin", hex::encode(blob_hash)));
+                                                        let _ = std::fs::remove_file(&blob_path);
+                                                        push_tape(
+                                                            &mut g,
+                                                            "da",
+                                                            &hex::encode(&blob_hash[..6]),
+                                                            "UM",
+                                                            format!(
+                                                                "Shielded ZODA DA Unpin {} ({} GC'd, {} uUM deposit refunded)",
+                                                                hex::encode(&blob_hash[..6]),
+                                                                bucket.label(),
+                                                                bucket.deposit_uum()
+                                                            ),
+                                                            None,
+                                                        );
+                                                    }
                                                     ExternalValueFlow::EscrowRelease {
                                                         escrow_id,
                                                         party_a_payout,
@@ -7336,6 +7533,7 @@ pub async fn run_simplex_node(
             block_ibc_events.extend(end_events);
             let mut pq_state_snapshot: Option<Vec<u8>> = None;
             let mut compute_snapshot: Option<Vec<u8>> = None;
+            let mut da_pins_snapshot: Option<Vec<u8>> = None;
             if let Ok(mut bg) = driver_bridge.lock() {
                 let mut pq_mutated = !pq_results.is_empty() || drained_ibc_mints > 0;
                 if next_height % 16 == 0 {
@@ -7345,6 +7543,7 @@ pub async fn run_simplex_node(
                 if pq_mutated || next_height == 1 {
                     pq_state_snapshot = postcard::to_allocvec(&bg.pool).ok();
                     compute_snapshot = postcard::to_allocvec(&bg.pool.compute).ok();
+                    da_pins_snapshot = postcard::to_allocvec(&bg.pool.da_pins).ok();
                 }
                 let pq_root = bg.pool.state_commitment();
                 let pq_notes = bg.pool.state_tree.len();
@@ -7355,6 +7554,7 @@ pub async fn run_simplex_node(
                     pq_ep,
                     pq_state_snapshot.clone(),
                     compute_snapshot.clone(),
+                    da_pins_snapshot,
                 ) {
                     tracing::warn!(?e, "failed to commit pq_pool state into Cnidarium JMT");
                 }
@@ -7809,6 +8009,9 @@ pub async fn run_simplex_node(
         .route("/witness/:pos", get(handle_pq_witness))
         .route("/submit_tx", post(handle_pq_submit_tx))
         .route("/zoda_verify_latest", get(handle_pq_zoda_verify_latest))
+        .route("/da/pins", get(handle_da_pins))
+        .route("/da/blob", post(handle_da_blob_upload))
+        .route("/da/blob/:hash", get(handle_da_blob_get))
         .route("/escrow/info", get(handle_escrow_info))
         .route("/escrow/zcash-address", get(handle_escrow_zcash_address))
         .route("/evm/info", get(handle_evm_info))

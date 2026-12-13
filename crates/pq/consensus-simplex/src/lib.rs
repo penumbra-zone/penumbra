@@ -171,7 +171,11 @@ mod tests {
         .unwrap();
         assert_eq!(cert1.notarizations.len(), 7);
         assert_eq!(cert1.finalizations.len(), 7);
-        assert_eq!(cert1.finalize_wire_bytes(), 7 * 144);
+        assert_eq!(
+            cert1.finalize_wire_bytes(),
+            7 * (ligerito_wots::consensus::FINALIZE_FAST_BODY_BYTES
+                + ids[0].registration.path_len() * 16)
+        );
 
         // 3. Reconstruct 100% of Block 1's DA payload from ONLY 3 parity/non-consecutive shards (2, 4, 6)!
         let subset = vec![da1.shards[2].clone(), da1.shards[4].clone(), da1.shards[6].clone()];
@@ -466,8 +470,8 @@ mod tests {
         let (f0, _) = nodes[0].sign_finalize_fast(&hdr);
         let stuffed_cert = SimplexFinalityCert {
             header: hdr.clone(),
-            notarizations: vec![(0, n0); 5],
-            finalizations: vec![(0, f0); 5],
+            notarizations: vec![(0, n0.clone()); 5],
+            finalizations: vec![(0, f0.clone()); 5],
             notarize_verify_ms: 0.0,
             finalize_verify_ms: 0.0,
         };
@@ -562,11 +566,9 @@ mod tests {
             payout_sighash: sighash.clone(),
         };
         let d_a = claim_a.verdict_digest();
+        let mut nodes = nodes;
         let sigs_a: Vec<(usize, ligerito_wots::consensus::NotarizeVote)> = (0..5)
-            .map(|i| {
-                let st = nodes[i].epoch_tree.derive_subtree_for_view([0x40u8 + i as u8; 32], 0);
-                (i, st.sign_notarize(0, &d_a))
-            })
+            .map(|i| (i, nodes[i].sign_notarize_digest(0, &d_a)))
             .collect();
         let verdict_a = DisputeVerdictCert {
             claim: claim_a,

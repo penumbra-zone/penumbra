@@ -40,8 +40,7 @@ use frostito::nested::{
     InnerSignatureShare, InnerSigningParams,
 };
 use frostito::zf::inner_params_from_zf;
-use ligerito_wots::consensus::{verify_notarize_batch, NotarizeVote, VIEWS_PER_SUBTREE};
-use ligerito_wots::Hash16;
+use ligerito_wots::consensus::{verify_notarize_batch, EpochRegistration, NotarizeVote};
 use penumbra_pq_pool::{blake3_hash, Hash32};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -145,11 +144,10 @@ pub fn verify_dispute_verdict(
         return Err(EscrowError::InsufficientVerdictPower { needed: 1, got: 0 });
     }
     let quorum_power: u128 = (total_power * 2) / 3 + 1;
-    let base_view = (cert.view / VIEWS_PER_SUBTREE as u64) * VIEWS_PER_SUBTREE as u64;
     let mut seen = HashSet::new();
     let mut signed_power: u128 = 0;
     for (idx, _) in &cert.signatures {
-        if *idx >= n || !seen.insert(*idx) || validators[*idx].cached_base_view != base_view {
+        if *idx >= n || !seen.insert(*idx) || !validators[*idx].registration.contains(cert.view) {
             return Err(EscrowError::InvalidVerdictSignature);
         }
         signed_power += validators[*idx].voting_power as u128;
@@ -161,15 +159,12 @@ pub fn verify_dispute_verdict(
         });
     }
     let digest = cert.claim.verdict_digest();
-    let items: Vec<(&Hash16, &NotarizeVote, &Hash16)> = cert
+    let items: Vec<(&EpochRegistration, &NotarizeVote)> = cert
         .signatures
         .iter()
-        .map(|(idx, vote)| {
-            let v = &validators[*idx];
-            (&v.validator_id, vote, &v.cached_subtree_root)
-        })
+        .map(|(idx, vote)| (&validators[*idx].registration, vote))
         .collect();
-    if !verify_notarize_batch(base_view, cert.view, &digest, &items) {
+    if !verify_notarize_batch(cert.view, &digest, &items) {
         return Err(EscrowError::InvalidVerdictSignature);
     }
     Ok(())
@@ -1069,12 +1064,10 @@ mod tests {
 
         // Coalition of 3 large validators [0, 1, 2] (68% stake) signs PQ WOTS+C DisputeVerdictCert!
         let zec_digest = zec_claim.verdict_digest();
+        let mut nodes = nodes;
         let zec_verdict_sigs: Vec<(usize, NotarizeVote)> = [0usize, 1, 2]
             .iter()
-            .map(|&i| {
-                let st = nodes[i].epoch_tree.derive_subtree_for_view([0x50u8 + i as u8; 32], 0);
-                (i, st.sign_notarize(0, &zec_digest))
-            })
+            .map(|&i| (i, nodes[i].sign_notarize_digest(0, &zec_digest)))
             .collect();
         let zec_verdict = DisputeVerdictCert {
             claim: zec_claim,
@@ -1117,10 +1110,7 @@ mod tests {
         let btc_digest = btc_claim.verdict_digest();
         let btc_verdict_sigs: Vec<(usize, NotarizeVote)> = [0usize, 1, 2]
             .iter()
-            .map(|&i| {
-                let st = nodes[i].epoch_tree.derive_subtree_for_view([0x50u8 + i as u8; 32], 1);
-                (i, st.sign_notarize(1, &btc_digest))
-            })
+            .map(|&i| (i, nodes[i].sign_notarize_digest(1, &btc_digest)))
             .collect();
         let btc_verdict = DisputeVerdictCert {
             claim: btc_claim,

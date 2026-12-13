@@ -871,17 +871,13 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
                 payout_sighash: zec_sighash.clone(),
             };
             let zec_d = zec_claim.verdict_digest();
+            let mut nodes = nodes;
             let zec_verdict = DisputeVerdictCert {
                 claim: zec_claim,
                 view: 0,
                 signatures: [0usize, 1, 2]
                     .iter()
-                    .map(|&i| {
-                        let st = nodes[i]
-                            .epoch_tree
-                            .derive_subtree_for_view([0x60u8 + i as u8; 32], 0);
-                        (i, st.sign_notarize(0, &zec_d))
-                    })
+                    .map(|&i| (i, nodes[i].sign_notarize_digest(0, &zec_d)))
                     .collect(),
             };
             let t1 = Instant::now();
@@ -914,12 +910,7 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
                 view: 1,
                 signatures: [0usize, 1, 2]
                     .iter()
-                    .map(|&i| {
-                        let st = nodes[i]
-                            .epoch_tree
-                            .derive_subtree_for_view([0x60u8 + i as u8; 32], 1);
-                        (i, st.sign_notarize(1, &btc_d))
-                    })
+                    .map(|&i| (i, nodes[i].sign_notarize_digest(1, &btc_d)))
                     .collect(),
             };
             let t3 = Instant::now();
