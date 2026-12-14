@@ -173,6 +173,9 @@ pub enum RootCommand {
         /// Output path for the private 32-byte hex seed file (refuses to overwrite existing files).
         #[clap(long)]
         seed_out: PathBuf,
+        /// Optional Simplex EpochTree upper depth (`views_per_epoch = 32 << depth`; default 4 = 512 views).
+        #[clap(long)]
+        epoch_upper_depth: Option<usize>,
     },
 
     /// Run one independent multi-process TCP P2P Simplex BFT + ZODA + QMDB validator node.
@@ -307,6 +310,45 @@ pub enum RootCommand {
         /// Nullify vote timeout in ms for P2P single-validator mode (default 2000).
         #[clap(long, default_value_t = 2000)]
         nullify_timeout_ms: u64,
+        /// Optional Simplex EpochTree upper depth (`views_per_epoch = 32 << depth`; default 4 = 512 views).
+        #[clap(long)]
+        epoch_upper_depth: Option<usize>,
+    },
+    /// Run an isolated operator threshold custody signer holding ONLY this operator's OsRng share.
+    CustodyNode {
+        /// Zero-based operator signer index.
+        #[clap(long)]
+        signer_index: usize,
+        /// HTTP listen address for this isolated signer.
+        #[clap(long)]
+        bind: SocketAddr,
+        /// Path to this operator's 32-byte hex share file (`chmod 0600`, created via OsRng if absent).
+        #[clap(long)]
+        share_file: PathBuf,
+        /// Custody cryptographic backend (`orchard-frost` or `zcash-pq-bonsai`).
+        #[clap(long, default_value = "zcash-pq-bonsai")]
+        backend: String,
+        /// Network label (`test` or `main`).
+        #[clap(long, default_value = "test")]
+        network: String,
+    },
+    /// Run a stateless, keyless threshold custody coordinator querying t-of-n isolated custody-node peers.
+    CustodyCoordinator {
+        /// HTTP listen address for `pd simplex-start` (`PENUMBRA_CUSTODY_RPC_URL`).
+        #[clap(long)]
+        bind: SocketAddr,
+        /// Comma-separated base URLs of independent `pd custody-node` operator daemons.
+        #[clap(long, use_value_delimiter = true, value_delimiter = ',')]
+        signers: Vec<String>,
+        /// Minimum verified distinct Bonsai-160 signer attestations required (`t` of `n`).
+        #[clap(long)]
+        threshold: usize,
+        /// Custody cryptographic backend (`orchard-frost` or `zcash-pq-bonsai`).
+        #[clap(long, default_value = "zcash-pq-bonsai")]
+        backend: String,
+        /// Network label (`test` or `main`).
+        #[clap(long, default_value = "test")]
+        network: String,
     },
 }
 

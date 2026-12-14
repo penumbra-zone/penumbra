@@ -154,6 +154,49 @@ impl SimplexTendermintBridge {
         })
     }
 
+    /// Apply on-chain Penumbra staking validator power updates (`app.cometbft_validator_updates()`)
+    /// to the `07-tendermint` bridge validator set and recompute `validators_hash`.
+    /// Returns `(updated_count, Vec<(validator_index, new_power)>)`.
+    pub fn apply_validator_updates(
+        &mut self,
+        updates: &[tendermint::validator::Update],
+    ) -> (usize, Vec<(usize, u64)>) {
+        if updates.is_empty() {
+            return (0, Vec::new());
+        }
+        let mut applied = 0usize;
+        let mut power_deltas = Vec::new();
+        for upd in updates {
+            let new_power: u64 = upd.power.value();
+            for (idx, v) in self.validators.iter_mut().enumerate() {
+                if v.info.pub_key == upd.pub_key {
+                    let clamped = new_power.max(1);
+                    if v.info.power.value() != clamped {
+                        if let Ok(p) = Power::try_from(clamped) {
+                            v.info.power = p;
+                            applied += 1;
+                            power_deltas.push((idx, clamped));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if applied > 0 {
+            let infos: Vec<ValidatorInfo> = self.validators.iter().map(|v| v.info.clone()).collect();
+            self.proposer_info = infos[0].clone();
+            self.proposer_address = self.proposer_info.address;
+            self.validator_set = ValidatorSet::new(infos, Some(self.proposer_info.clone()));
+            self.validators_hash = self.validator_set.hash();
+            tracing::info!(
+                applied,
+                validators_hash = %self.validators_hash,
+                "applied Penumbra staking validator updates to 07-tendermint IBC bridge"
+            );
+        }
+        (applied, power_deltas)
+    }
+
     /// Persist IBC light-client continuity checkpoint (`last_block_id`, `last_commit_hash`,
     /// `last_committed_app_hash`) atomically to disk so `07-tendermint` clients survive restarts.
     pub fn save_checkpoint(&self, path: &std::path::Path) -> Result<()> {

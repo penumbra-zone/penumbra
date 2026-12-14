@@ -334,6 +334,7 @@ enum DriverCmd {
     GossipV1(Vec<u8>),
     GossipPq(Vec<u8>),
     EpochAnnounceReady(u64, SimplexValidatorNode, EpochAnnouncePayload),
+    UpdateVotingPowers(Vec<(usize, u64)>),
     Shutdown,
 }
 
@@ -345,6 +346,8 @@ pub struct ReplicatedConsensusHandle {
     current_epoch: Arc<AtomicU64>,
     detected_faults: Arc<RwLock<Vec<ConsensusFaultEvidence>>>,
     identities: Arc<Vec<ValidatorIdentity>>,
+    bonsai_pks: Arc<Vec<[u8; BONSAI_PK_BYTES]>>,
+    voting_powers: Arc<RwLock<Vec<u64>>>,
     zoda_cfg: ZodaConfig,
 }
 
@@ -355,6 +358,24 @@ impl ReplicatedConsensusHandle {
 
     pub fn gossip_pq_tx(&self, tx_bytes: Vec<u8>) {
         let _ = self.tx.send(DriverCmd::GossipPq(tx_bytes));
+    }
+
+    /// Apply dynamic on-chain staking validator voting-power updates from `App::cometbft_validator_updates()`.
+    pub fn update_voting_powers(&self, updates: Vec<(usize, u64)>) {
+        if !updates.is_empty() {
+            let _ = self.tx.send(DriverCmd::UpdateVotingPowers(updates));
+        }
+    }
+
+    pub fn voting_powers(&self) -> Vec<u64> {
+        self.voting_powers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn bonsai_pks(&self) -> &[[u8; BONSAI_PK_BYTES]] {
+        &self.bonsai_pks
     }
 
     pub fn nullified_slots(&self) -> u64 {
@@ -691,7 +712,21 @@ pub async fn spawn_replicated_simplex_driver(
         );
     }
 
-    let upper_depth = cfg.epoch_upper_depth.unwrap_or(EPOCH_UPPER_DEPTH);
+    let pub_upper_depth = cfg
+        .validator_identities
+        .as_ref()
+        .and_then(|ids| ids.first())
+        .map(|id| id.registration.upper_depth as usize);
+    let upper_depth = match (cfg.epoch_upper_depth, pub_upper_depth) {
+        (Some(req), Some(pub_d)) if req != pub_d => {
+            return Err(format!(
+                "epoch_upper_depth mismatch: CLI requested {req} but validators-public.json was generated with {pub_d}"
+            ));
+        }
+        (Some(req), _) => req,
+        (None, Some(pub_d)) => pub_d,
+        (None, None) => EPOCH_UPPER_DEPTH,
+    };
     let views_per_epoch = (VIEWS_PER_SUBTREE as u64) << upper_depth;
     let zoda_cfg = ZodaConfig {
         k: cfg.zoda_k.clamp(1, n),
@@ -906,6 +941,12 @@ pub async fn spawn_replicated_simplex_driver(
     let epoch_counter = Arc::new(AtomicU64::new(epoch_index));
     let detected_faults = Arc::new(RwLock::new(Vec::new()));
     let shared_ids = Arc::new(active_identities.clone());
+    let initial_voting_powers: Vec<u64> = active_identities
+        .iter()
+        .map(|id| id.voting_power.max(1))
+        .collect();
+    let shared_voting_powers = Arc::new(RwLock::new(initial_voting_powers.clone()));
+    let shared_bonsai_pks = Arc::new(bonsai_pks.clone());
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     // Spawn mutually Bonsai-authenticated persistent PQ3 TCP listener with handshake flood cap
@@ -995,6 +1036,8 @@ pub async fn spawn_replicated_simplex_driver(
         bonsai_pks,
         zoda_cfg,
         quorum,
+        voting_powers: initial_voting_powers,
+        shared_voting_powers: shared_voting_powers.clone(),
         slot_ms,
         genesis_unix_ms,
         nullify_timeout_ms: cfg.nullify_timeout_ms.max(150),
@@ -1068,6 +1111,8 @@ pub async fn spawn_replicated_simplex_driver(
             current_epoch: epoch_counter,
             detected_faults,
             identities: shared_ids,
+            bonsai_pks: shared_bonsai_pks,
+            voting_powers: shared_voting_powers,
             zoda_cfg,
         },
         block_rx,
@@ -1108,6 +1153,8 @@ struct ReplicatedSimplexActor {
     bonsai_pks: Vec<[u8; BONSAI_PK_BYTES]>,
     zoda_cfg: ZodaConfig,
     quorum: usize,
+    voting_powers: Vec<u64>,
+    shared_voting_powers: Arc<RwLock<Vec<u64>>>,
     slot_ms: u64,
     genesis_unix_ms: u64,
     nullify_timeout_ms: u64,
@@ -1194,6 +1241,29 @@ impl ReplicatedSimplexActor {
                         }
                         DriverCmd::Net(msg) => {
                             self.handle_net(msg);
+                        }
+                        DriverCmd::UpdateVotingPowers(updates) => {
+                            let mut changed = false;
+                            for (idx, power) in updates {
+                                if idx < self.voting_powers.len() {
+                                    let clamped = power.max(1);
+                                    if self.voting_powers[idx] != clamped {
+                                        self.voting_powers[idx] = clamped;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
+                                if let Ok(mut g) = self.shared_voting_powers.write() {
+                                    *g = self.voting_powers.clone();
+                                }
+                                tracing::info!(
+                                    validator = self.my_index,
+                                    voting_powers = ?self.voting_powers,
+                                    quorum_power = self.quorum_power(),
+                                    "updated live stake-weighted Simplex BFT voting powers"
+                                );
+                            }
                         }
                         DriverCmd::EpochAnnounceReady(next_epoch, next_node, payload) => {
                             if self.next_epoch_preparing == Some(next_epoch) {
@@ -1303,6 +1373,25 @@ impl ReplicatedSimplexActor {
         if let Some((hdr, st, v1, pq, sh)) = self.buffered_proposals.remove(&self.view) {
             self.handle_propose(hdr, st, v1, pq, sh);
         }
+    }
+
+    fn total_voting_power(&self) -> u64 {
+        self.voting_powers
+            .iter()
+            .copied()
+            .fold(0u64, |acc, p| acc.saturating_add(p.max(1)))
+    }
+
+    fn quorum_power(&self) -> u64 {
+        let total = self.total_voting_power().max(self.quorum as u64);
+        total.saturating_mul(2) / 3 + 1
+    }
+
+    fn sum_voting_power(&self, indices: impl IntoIterator<Item = usize>) -> u64 {
+        indices.into_iter().fold(0u64, |acc, idx| {
+            let p = self.voting_powers.get(idx).copied().unwrap_or(0);
+            acc.saturating_add(p)
+        })
     }
 
     fn current_leader(&self) -> usize {
@@ -1460,13 +1549,18 @@ impl ReplicatedSimplexActor {
         if target_epoch <= self.epoch_index {
             return;
         }
+        let reg_power = self
+            .epoch_registrations
+            .get(&target_epoch)
+            .map(|m| self.sum_voting_power(m.keys().copied()))
+            .unwrap_or(0);
         let reg_count = self
             .epoch_registrations
             .get(&target_epoch)
             .map(|m| m.len())
             .unwrap_or(0);
-        if reg_count < self.quorum {
-            // Wait until >= 2f+1 validators have announced their Bonsai-signed epoch root!
+        if reg_power < self.quorum_power() {
+            // Wait until >= 2/3 stake weight has announced its Bonsai-signed epoch root!
             return;
         }
         let new_node = match self.next_epoch_node.take() {
@@ -1646,7 +1740,7 @@ impl ReplicatedSimplexActor {
                 valid_signers.insert(*idx);
             }
         }
-        valid_signers.len() >= self.quorum
+        self.sum_voting_power(valid_signers) >= self.quorum_power()
     }
 
     fn verify_archived_block(&self, blk: &ArchivedReplicatedBlock) -> Option<(Hash32, ZodaShard)> {
@@ -1686,11 +1780,11 @@ impl ReplicatedSimplexActor {
                 n_signers.insert(*idx);
             }
         }
-        if n_signers.len() < self.quorum {
+        if self.sum_voting_power(n_signers) < self.quorum_power() {
             return None;
         }
 
-        // Verify >= 2f+1 distinct valid PQ FinalizeFastVotes.
+        // Verify >= 2/3 stake weight of distinct valid PQ FinalizeFastVotes.
         let mut f_signers = HashSet::new();
         for (idx, vbytes) in &blk.finalize_votes {
             let Some(id) = self.identity_for_view(view, *idx) else {
@@ -1703,7 +1797,7 @@ impl ReplicatedSimplexActor {
                 f_signers.insert(*idx);
             }
         }
-        if f_signers.len() < self.quorum {
+        if self.sum_voting_power(f_signers) < self.quorum_power() {
             return None;
         }
 
@@ -2339,8 +2433,12 @@ impl ReplicatedSimplexActor {
         if view != self.view || self.pending_commit.is_some() {
             return;
         }
-        let count = self.nullifies.get(&view).map(|m| m.len()).unwrap_or(0);
-        if count >= self.quorum {
+        let nullify_power = self
+            .nullifies
+            .get(&view)
+            .map(|m| self.sum_voting_power(m.keys().copied()))
+            .unwrap_or(0);
+        if nullify_power >= self.quorum_power() {
             // Archive the verified Nullify quorum cert so catching-up peers can verify view advance.
             if let Some(m) = self.nullifies.get(&view) {
                 let cert: Vec<(usize, Vec<u8>)> =
@@ -2396,13 +2494,19 @@ impl ReplicatedSimplexActor {
         let digest = staged.header_digest;
         let header = staged.header.clone();
 
-        let notarize_count = self
+        let notarize_power = self
             .notarizes
             .get(&view)
-            .map(|m| m.values().filter(|(d, _)| *d == digest).count())
+            .map(|m| {
+                self.sum_voting_power(
+                    m.iter()
+                        .filter(|(_, (d, _))| *d == digest)
+                        .map(|(&idx, _)| idx),
+                )
+            })
             .unwrap_or(0);
 
-        if notarize_count >= self.quorum
+        if notarize_power >= self.quorum_power()
             && !self.finalized_views.contains_key(&view)
             && !self.nullified_views.contains_key(&view)
         {
@@ -2433,13 +2537,19 @@ impl ReplicatedSimplexActor {
             });
         }
 
-        let finalize_count = self
+        let finalize_power = self
             .finalizes
             .get(&view)
-            .map(|m| m.values().filter(|(d, _)| *d == digest).count())
+            .map(|m| {
+                self.sum_voting_power(
+                    m.iter()
+                        .filter(|(_, (d, _))| *d == digest)
+                        .map(|(&idx, _)| idx),
+                )
+            })
             .unwrap_or(0);
 
-        if finalize_count >= self.quorum {
+        if finalize_power >= self.quorum_power() {
             let Some(committed) = self.proposals.remove(&view) else {
                 return;
             };
@@ -2669,7 +2779,7 @@ mod tests {
         }
         let base_dir = std::env::temp_dir().join(format!("simplex-sync-test-{}", now_unix_ms()));
         let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
-        let genesis = now_unix_ms() + 250;
+        let genesis = now_unix_ms() + 600;
         let initial_root = blake3_hash(b"genesis-sync-test", b"v1");
 
         let mut handles = Vec::new();
@@ -2682,7 +2792,7 @@ mod tests {
                 zoda_k: 2,
                 slot_ms: 150,
                 genesis_unix_ms: genesis,
-                nullify_timeout_ms: 150,
+                nullify_timeout_ms: 350,
                 validator_seed: Some(seeds[i]),
                 validator_identities: Some(public_ids.clone()),
                 validator_bonsai_pks: Some(bonsai_pks.clone()),
@@ -2747,7 +2857,7 @@ mod tests {
             zoda_k: 2,
             slot_ms: 150,
             genesis_unix_ms: genesis,
-            nullify_timeout_ms: 150,
+            nullify_timeout_ms: 350,
             validator_seed: Some(seeds[0]),
             validator_identities: Some(public_ids.clone()),
             validator_bonsai_pks: Some(bonsai_pks.clone()),
@@ -2907,5 +3017,82 @@ mod tests {
             finalize_vote: fvote.to_bytes(),
         };
         assert!(verify_consensus_fault(&fault_nf, &id));
+    }
+
+    #[tokio::test]
+    async fn test_stake_weighted_quorum_and_dynamic_power_update() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+        let (seeds, mut public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        // Set stake weights [50, 30, 10, 10] -> total 100, quorum 67.
+        // Only {0, 1} (80 >= 67) have quorum; {1, 2, 3} (50 < 67) cannot finalize without 0!
+        let weights = [50u64, 30, 10, 10];
+        for (i, id) in public_ids.iter_mut().enumerate() {
+            id.voting_power = weights[i];
+        }
+        let genesis = now_unix_ms() + 450;
+        let initial_root = blake3_hash(b"genesis-stake-weighted", b"v1");
+
+        // Spawn ONLY validators 0 and 1 (combined stake = 80 >= 67!) — must finalize!
+        let mut handles = Vec::new();
+        let mut rxs = Vec::new();
+        for i in 0..2 {
+            let (h, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 2,
+                slot_ms: 150,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: 300,
+                validator_seed: Some(seeds[i]),
+                validator_identities: Some(public_ids.clone()),
+                validator_bonsai_pks: Some(bonsai_pks.clone()),
+                epoch_upper_depth: Some(EPOCH_UPPER_DEPTH),
+                data_dir: None,
+                mainnet_mode: true,
+                initial_height: 0,
+                initial_app_hash: initial_root,
+            })
+            .await
+            .expect("spawn");
+            assert_eq!(h.voting_powers(), vec![50, 30, 10, 10]);
+            handles.push(h);
+            rxs.push(rx);
+        }
+
+        // Height 1 MUST finalize with just 2 validators holding 80% stake!
+        for rx in &mut rxs {
+            let blk = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+                .await
+                .expect("80% stake pair must finalize")
+                .expect("open");
+            assert_eq!(blk.height, 1);
+            let nr = deterministic_next_root(blk.prev_app_hash, blk.height, blk.slot_time_ms);
+            let _ = blk.commit_ack.send(nr);
+        }
+
+        // Now dynamically update voting powers to [25, 25, 25, 25] -> {0, 1} now have only 50 < 67!
+        for h in &handles {
+            h.update_voting_powers(vec![(0, 25), (1, 25), (2, 25), (3, 25)]);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(handles[0].voting_powers(), vec![25, 25, 25, 25]);
+
+        // With 50% stake (< 67%), height 2 must NOT finalize while validators 2 & 3 are offline!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(700), rxs[0].recv())
+                .await
+                .is_err(),
+            "50% stake must NOT finalize without >= 67% supermajority"
+        );
+
+        for h in handles {
+            h.shutdown();
+        }
     }
 }

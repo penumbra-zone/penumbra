@@ -826,6 +826,7 @@ pub struct SimplexP2pOptions {
     pub nullify_timeout_ms: u64,
     pub validator_seed_file: Option<PathBuf>,
     pub validators_public_file: Option<PathBuf>,
+    pub epoch_upper_depth: Option<usize>,
 }
 
 /// Detect whether `pd` is running in strict Penumbra Mainnet lockdown mode.
@@ -1019,6 +1020,8 @@ struct PqHttpState {
     bridge: Arc<Mutex<PqBridgeState>>,
     zcash_vault: Option<Arc<Mutex<crate::zcash_scanner::ZcashVaultRuntime>>>,
     custody_rpc_url: Option<String>,
+    custody_rpc_token: Option<String>,
+    replicated_handle: Option<penumbra_consensus_simplex::ReplicatedConsensusHandle>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
     v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
@@ -1350,6 +1353,65 @@ async fn handle_pq_notes(
     })))
 }
 
+async fn handle_consensus_validators(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    if let Some(ref handle) = st.replicated_handle {
+        let powers = handle.voting_powers();
+        let ids = handle.identities();
+        let pks = handle.bonsai_pks();
+        let total_vp: u64 = powers.iter().copied().fold(0u64, |a, b| a.saturating_add(b));
+        let quorum_vp = total_vp.saturating_mul(2) / 3 + 1;
+        let validators: Vec<serde_json::Value> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                serde_json::json!({
+                    "index": id.index,
+                    "validator_id": hex::encode(id.validator_id),
+                    "epoch_root": hex::encode(id.epoch_root),
+                    "voting_power": powers.get(i).copied().unwrap_or(id.voting_power),
+                    "bonsai_pk_hex": pks.get(i).map(hex::encode).unwrap_or_default(),
+                })
+            })
+            .collect();
+        return Ok(Json(serde_json::json!({
+            "replicated_p2p": true,
+            "epoch_index": handle.current_epoch(),
+            "nullified_slots": handle.nullified_slots(),
+            "total_voting_power": total_vp,
+            "quorum_voting_power": quorum_vp,
+            "validators": validators,
+        })));
+    }
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let total_vp: u64 = g.proxy_registry.vaults.values().map(|v| v.voting_power).sum();
+    let quorum_vp = total_vp.saturating_mul(2) / 3 + 1;
+    let validators: Vec<serde_json::Value> = g
+        .proxy_registry
+        .vaults
+        .values()
+        .map(|v| {
+            serde_json::json!({
+                "index": v.validator_index,
+                "validator_id": hex::encode(v.vault_id),
+                "voting_power": v.voting_power,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "replicated_p2p": false,
+        "epoch_index": 0,
+        "nullified_slots": g.nullified_slots,
+        "total_voting_power": total_vp,
+        "quorum_voting_power": quorum_vp,
+        "validators": validators,
+    })))
+}
+
 async fn handle_upgrade_status(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
@@ -1642,11 +1704,40 @@ async fn handle_escrow_info(
             info.zcash_tip_height = zv.tip_height;
             info.zcash_scanner_connected = zv.scanner_connected;
         }
+    } else if let Some(ref base_url) = st.custody_rpc_url {
+        let probe_url = format!("{}/info", base_url.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build();
+        let mut connected = false;
+        if let Ok(http) = client {
+            let mut req = http.get(&probe_url);
+            if let Some(ref tok) = st.custody_rpc_token {
+                req = req.bearer_auth(tok);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(dto) = resp
+                        .json::<crate::custody_daemon::CoordinatorInfoDto>()
+                        .await
+                    {
+                        info.zcash_network = format!(
+                            "external-threshold-custody ({}, {}/{} signers, t={})",
+                            dto.backend, dto.online_signers, dto.total_signers, dto.threshold
+                        );
+                        info.zcash_unified_address = dto.unified_address;
+                        info.zcash_scanner_connected = dto.quorum_ready;
+                        connected = true;
+                    }
+                }
+            }
+        }
+        if !connected {
+            info.zcash_network = format!("external-threshold-custody (unreachable: {base_url})");
+            info.zcash_scanner_connected = false;
+        }
     } else {
-        info.zcash_network = st
-            .custody_rpc_url
-            .clone()
-            .unwrap_or_else(|| "external-threshold-custody (in-process sk disabled)".to_string());
+        info.zcash_network = "external-threshold-custody (in-process sk disabled)".to_string();
         info.zcash_scanner_connected = false;
     }
     Ok(Json(info))
@@ -1656,19 +1747,86 @@ async fn handle_escrow_zcash_address(
     State(st): State<PqHttpState>,
     axum::extract::Query(q): axum::extract::Query<ZcashAddressQuery>,
 ) -> std::result::Result<Json<crate::zcash_scanner::ZcashUserAddressInfo>, (StatusCode, String)> {
-    let Some(ref vault_arc) = st.zcash_vault else {
+    if let Some(ref vault_arc) = st.zcash_vault {
+        let mut zv = vault_arc
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "zcash vault lock poisoned".to_string()))?;
+        let info = zv
+            .get_or_register_user_address(&q.recipient)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        return Ok(Json(info));
+    }
+    let Some(ref base_url) = st.custody_rpc_url else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "in-process single-key Zcash custody is disabled in mainnet/replicated-P2P mode; use external threshold custody".to_string(),
         ));
     };
-    let mut zv = vault_arc
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "zcash vault lock poisoned".to_string()))?;
-    let info = zv
-        .get_or_register_user_address(&q.recipient)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(info))
+    let recipient = q.recipient.trim();
+    if recipient.is_empty() || recipient.len() > 256 {
+        return Err((StatusCode::BAD_REQUEST, "invalid recipient".to_string()));
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("http client: {e}")))?;
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/deposit-address",
+        base_url.trim_end_matches('/')
+    ))
+    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("invalid custody url: {e}")))?;
+    url.query_pairs_mut().append_pair("recipient", recipient);
+    let mut req = http.get(url);
+    if let Some(ref tok) = st.custody_rpc_token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().await.map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("external threshold custody unreachable: {e}"),
+        )
+    })?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("external threshold custody returned HTTP {code}: {body}"),
+        ));
+    }
+    let dto = resp
+        .json::<crate::custody_daemon::CoordinatorDepositAddressDto>()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("invalid external threshold custody JSON: {e}"),
+            )
+        })?;
+    if dto.zcash_unified_address.trim().is_empty() || dto.verified_signers < dto.threshold {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "external threshold custody failed quorum verification".to_string(),
+        ));
+    }
+    let is_testnet =
+        !(dto.network.eq_ignore_ascii_case("main") || dto.network.eq_ignore_ascii_case("mainnet"));
+    let zip321_uri = format!("zcash:{}", dto.zcash_unified_address);
+    Ok(Json(crate::zcash_scanner::ZcashUserAddressInfo {
+        network: format!("external-{} ({})", dto.backend, dto.network),
+        is_testnet,
+        asset_in: "ZEC".to_string(),
+        asset_out: "opZEC".to_string(),
+        recipient_pq_addr: recipient.to_string(),
+        unified_address: dto.zcash_unified_address,
+        zip321_uri,
+        diversifier_index: 0,
+        zcash_scanned_height: 0,
+        zcash_tip_height: 0,
+        scanner_connected: true,
+        last_error: None,
+        minted_notes: Vec::new(),
+    }))
 }
 
 /// Allocate a strictly monotonic WOTS+C proxy view (NEVER wraps `% 32` / NEVER reuses a one-time key!)
@@ -6006,7 +6164,7 @@ pub async fn run_simplex_node(
             validator_seed,
             validator_identities,
             validator_bonsai_pks,
-            epoch_upper_depth: None,
+            epoch_upper_depth: opts.epoch_upper_depth,
             data_dir: Some(data_dir.clone()),
             mainnet_mode,
             initial_height: current_height,
@@ -7166,6 +7324,7 @@ pub async fn run_simplex_node(
     }));
 
     // Spawn the Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
+    let replicated_handle_for_http = replicated_driver.as_ref().map(|(h, _)| h.clone());
     let driver_storage = storage.clone();
     let driver_proxy = proxy_state.clone();
     let driver_bridge = pq_bridge.clone();
@@ -7973,6 +8132,9 @@ pub async fn run_simplex_node(
                 })
                 .await;
             block_ibc_events.extend(end_events);
+            // Capture dynamic on-chain Penumbra staking validator updates BEFORE app.commit()
+            // resets the inter-block StateDelta!
+            let staking_val_updates = app.cometbft_validator_updates();
             let mut pq_state_snapshot: Option<Vec<u8>> = None;
             let mut compute_snapshot: Option<Vec<u8>> = None;
             let mut da_pins_snapshot: Option<Vec<u8>> = None;
@@ -8019,6 +8181,20 @@ pub async fn run_simplex_node(
                 bg.app_version = post_app_version;
                 bg.chain_halted = post_chain_halted;
                 bg.next_upgrade_height = post_next_upgrade_height;
+                if !staking_val_updates.is_empty() {
+                    let (_applied, power_deltas) =
+                        bg.tm_bridge.apply_validator_updates(&staking_val_updates);
+                    if !power_deltas.is_empty() {
+                        for &(v_idx, new_p) in &power_deltas {
+                            if let Some(vault) = bg.proxy_registry.vaults.get_mut(&v_idx) {
+                                vault.voting_power = new_p;
+                            }
+                        }
+                        if let Some((ref p2p_handle, _)) = replicated_driver {
+                            p2p_handle.update_voting_powers(power_deltas);
+                        }
+                    }
+                }
             }
 
             // 4. Finality certificate: in replicated multi-process P2P mode, consensus + ZODA DA
@@ -8514,10 +8690,15 @@ pub async fn run_simplex_node(
     });
     }
 
+    let custody_rpc_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let pq_http_state = PqHttpState {
         bridge: pq_bridge,
         zcash_vault,
         custody_rpc_url,
+        custody_rpc_token,
+        replicated_handle: replicated_handle_for_http,
         pq_submit: pq_tx_sender,
         v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
@@ -8527,6 +8708,7 @@ pub async fn run_simplex_node(
     let mut pq_router = Router::new()
         .route("/status", get(handle_pq_status))
         .route("/upgrade/status", get(handle_upgrade_status))
+        .route("/consensus/validators", get(handle_consensus_validators))
         .route("/consensus/faults", get(handle_consensus_faults))
         .route("/compute/market", get(handle_compute_market))
         .route("/compute/models", get(handle_compute_models))

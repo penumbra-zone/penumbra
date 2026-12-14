@@ -607,8 +607,9 @@ async fn main() -> anyhow::Result<()> {
         RootCommand::PqKeygen {
             validator_id,
             seed_out,
+            epoch_upper_depth,
         } => {
-            pd::pq::run_pq_keygen(validator_id, seed_out)?;
+            pd::pq::run_pq_keygen(validator_id, seed_out, epoch_upper_depth)?;
         }
         RootCommand::PqNode {
             validator_id,
@@ -669,6 +670,7 @@ async fn main() -> anyhow::Result<()> {
             zoda_k,
             genesis_unix_ms,
             nullify_timeout_ms,
+            epoch_upper_depth,
         } => {
             let p2p_opts = if let Some(idx) = validator_index {
                 let bind = p2p_bind.ok_or_else(|| {
@@ -691,6 +693,7 @@ async fn main() -> anyhow::Result<()> {
                     nullify_timeout_ms,
                     validator_seed_file,
                     validators_public_file,
+                    epoch_upper_depth,
                 })
             } else {
                 None
@@ -704,6 +707,38 @@ async fn main() -> anyhow::Result<()> {
                 validators,
                 seed_dex,
                 p2p_opts,
+            )
+            .await?;
+        }
+        RootCommand::CustodyNode {
+            signer_index,
+            bind,
+            share_file,
+            backend,
+            network,
+        } => {
+            pd::custody_daemon::run_custody_signer(
+                signer_index,
+                bind,
+                share_file,
+                backend,
+                network,
+            )
+            .await?;
+        }
+        RootCommand::CustodyCoordinator {
+            bind,
+            signers,
+            threshold,
+            backend,
+            network,
+        } => {
+            pd::custody_daemon::run_custody_coordinator(
+                bind,
+                signers,
+                threshold,
+                backend,
+                network,
             )
             .await?;
         }

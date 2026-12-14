@@ -802,7 +802,11 @@ pub fn load_validators_public_file(path: &std::path::Path) -> Result<Vec<Validat
 
 /// Generate a fresh `OsRng` 32-byte validator seed on disk (`chmod 0600`, refusing to overwrite)
 /// and print ONLY the public `ValidatorPublicEntry` JSON to stdout.
-pub fn run_pq_keygen(validator_id: usize, seed_out: PathBuf) -> Result<ValidatorPublicEntry> {
+pub fn run_pq_keygen(
+    validator_id: usize,
+    seed_out: PathBuf,
+    epoch_upper_depth: Option<usize>,
+) -> Result<ValidatorPublicEntry> {
     if seed_out.exists() {
         anyhow::bail!(
             "refusing to overwrite existing validator seed file: {}",
@@ -826,7 +830,8 @@ pub fn run_pq_keygen(validator_id: usize, seed_out: PathBuf) -> Result<Validator
         std::fs::set_permissions(&seed_out, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 0600 {}", seed_out.display()))?;
     }
-    let node = SimplexValidatorNode::new(validator_id, seed, 0, EPOCH_UPPER_DEPTH);
+    let upper_depth = epoch_upper_depth.unwrap_or(EPOCH_UPPER_DEPTH);
+    let node = SimplexValidatorNode::new(validator_id, seed, 0, upper_depth);
     let bonsai_pk = validator_bonsai_pk_from_seed(&seed);
     let entry = ValidatorPublicEntry::from_identity_with_bonsai(&node.public_identity(), &bonsai_pk);
     // Scrub local stack seed buffer before returning.
@@ -1227,10 +1232,10 @@ mod tests {
         let mut seeds = Vec::new();
         for i in 0..4 {
             let seed_path = dir.join(format!("val-{i}.seed"));
-            let entry = run_pq_keygen(i, seed_path.clone()).expect("keygen");
+            let entry = run_pq_keygen(i, seed_path.clone(), None).expect("keygen");
             assert_eq!(entry.index, i);
             // Refusing overwrite protects live validator keys.
-            assert!(run_pq_keygen(i, seed_path.clone()).is_err());
+            assert!(run_pq_keygen(i, seed_path.clone(), None).is_err());
             let loaded_seed = load_validator_seed_file(&seed_path, true).expect("load seed");
             seeds.push(loaded_seed);
             entries.push(entry);
