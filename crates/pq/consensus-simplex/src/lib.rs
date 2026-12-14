@@ -69,8 +69,10 @@ pub use p2p::{
     P2pNodeSnapshot, spawn_p2p_simplex_node,
 };
 pub use replicated::{
-    spawn_replicated_simplex_driver, ReplicatedConsensusHandle, ReplicatedFinalizedBlock,
-    ReplicatedP2pConfig, ReplicatedWireMsg,
+    epoch_announce_digest, epoch_seed_for, spawn_replicated_simplex_driver,
+    validator_bonsai_keypair_from_seed, validator_bonsai_pk_from_seed, verify_consensus_fault,
+    verify_epoch_announce, ArchivedReplicatedBlock, ConsensusFaultEvidence, EpochAnnouncePayload,
+    ReplicatedConsensusHandle, ReplicatedFinalizedBlock, ReplicatedP2pConfig, ReplicatedWireMsg,
 };
 pub use perps::{
     PerpError, PerpMarket, PerpPositionHandle, PerpProofSummary, PerpSnapshot, ShieldedPerpEngine,

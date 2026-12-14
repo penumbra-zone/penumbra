@@ -15,12 +15,12 @@ use axum::{
 };
 use penumbra_consensus_simplex::{
     reconstruct_and_verify, run_simplex_block_round, spawn_p2p_simplex_node,
-    verify_bitcoin_deposit, verify_zcash_deposit, BitcoinChainSpec, BitcoinNestedEscrowRoom,
-    BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo, DisputeClaim, DisputeVerdictCert,
-    FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig, PqPoolApp, SimplexValidatorNode,
-    StakeWeightedAllocation, ValidatorIdentity, ZcashChainSpec, ZcashFrostCommittee,
-    ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, ZodaShard, EPOCH_UPPER_DEPTH,
-    SEAT_ALICE, SEAT_BOB,
+    validator_bonsai_pk_from_seed, verify_bitcoin_deposit, verify_zcash_deposit, BitcoinChainSpec,
+    BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo, DisputeClaim,
+    DisputeVerdictCert, FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig, PqPoolApp,
+    SimplexValidatorNode, StakeWeightedAllocation, ValidatorIdentity, ZcashChainSpec,
+    ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, ZodaShard,
+    EPOCH_UPPER_DEPTH, SEAT_ALICE, SEAT_BOB,
 };
 use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use rand_core::{OsRng, RngCore};
@@ -662,6 +662,10 @@ pub struct ValidatorPublicEntry {
     pub base_view: u64,
     pub upper_depth: u8,
     pub voting_power: u64,
+    /// 40-byte uniform 160-bit Bonsai stateless root public key (80 hex chars) used to
+    /// authenticate automatic next-epoch `EpochTree` rollovers without sharing private seeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bonsai_pk_hex: Option<String>,
 }
 
 impl ValidatorPublicEntry {
@@ -673,7 +677,26 @@ impl ValidatorPublicEntry {
             base_view: id.registration.base_view,
             upper_depth: id.registration.upper_depth,
             voting_power: id.voting_power,
+            bonsai_pk_hex: None,
         }
+    }
+
+    pub fn from_identity_with_bonsai(id: &ValidatorIdentity, bonsai_pk: &[u8; 40]) -> Self {
+        let mut entry = Self::from_identity(id);
+        entry.bonsai_pk_hex = Some(hex::encode(bonsai_pk));
+        entry
+    }
+
+    pub fn bonsai_pk(&self) -> Result<Option<[u8; 40]>> {
+        let Some(ref h) = self.bonsai_pk_hex else {
+            return Ok(None);
+        };
+        let raw = hex::decode(h.trim()).context("decode bonsai_pk_hex")?;
+        let pk: [u8; 40] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("bonsai_pk_hex must be 40 bytes (80 hex chars)"))?;
+        Ok(Some(pk))
     }
 
     pub fn to_identity(&self) -> Result<ValidatorIdentity> {
@@ -738,8 +761,11 @@ pub fn load_validator_seed_file(path: &std::path::Path, mainnet_mode: bool) -> R
     Ok(seed)
 }
 
-/// Load the shared public validator set JSON file (`Vec<ValidatorPublicEntry>`) with zero private keys.
-pub fn load_validators_public_file(path: &std::path::Path) -> Result<Vec<ValidatorIdentity>> {
+/// Load the shared public validator set JSON file (`Vec<ValidatorPublicEntry>`) with zero private keys,
+/// returning both epoch-0 `ValidatorIdentity`s and optional 40-byte Bonsai root public keys.
+pub fn load_validators_public_bundle(
+    path: &std::path::Path,
+) -> Result<(Vec<ValidatorIdentity>, Option<Vec<[u8; 40]>>)> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read validators public file {}", path.display()))?;
     let entries: Vec<ValidatorPublicEntry> = serde_json::from_str(&raw)
@@ -751,6 +777,8 @@ pub fn load_validators_public_file(path: &std::path::Path) -> Result<Vec<Validat
         );
     }
     let mut ids = Vec::with_capacity(entries.len());
+    let mut bonsai_pks = Vec::with_capacity(entries.len());
+    let mut all_have_bonsai = true;
     for (expected_idx, entry) in entries.iter().enumerate() {
         if entry.index != expected_idx {
             anyhow::bail!(
@@ -759,8 +787,17 @@ pub fn load_validators_public_file(path: &std::path::Path) -> Result<Vec<Validat
             );
         }
         ids.push(entry.to_identity()?);
+        match entry.bonsai_pk()? {
+            Some(pk) => bonsai_pks.push(pk),
+            None => all_have_bonsai = false,
+        }
     }
-    Ok(ids)
+    Ok((ids, if all_have_bonsai { Some(bonsai_pks) } else { None }))
+}
+
+/// Load the shared public validator set JSON file (`Vec<ValidatorPublicEntry>`) with zero private keys.
+pub fn load_validators_public_file(path: &std::path::Path) -> Result<Vec<ValidatorIdentity>> {
+    Ok(load_validators_public_bundle(path)?.0)
 }
 
 /// Generate a fresh `OsRng` 32-byte validator seed on disk (`chmod 0600`, refusing to overwrite)
@@ -790,7 +827,8 @@ pub fn run_pq_keygen(validator_id: usize, seed_out: PathBuf) -> Result<Validator
             .with_context(|| format!("chmod 0600 {}", seed_out.display()))?;
     }
     let node = SimplexValidatorNode::new(validator_id, seed, 0, EPOCH_UPPER_DEPTH);
-    let entry = ValidatorPublicEntry::from_identity(&node.public_identity());
+    let bonsai_pk = validator_bonsai_pk_from_seed(&seed);
+    let entry = ValidatorPublicEntry::from_identity_with_bonsai(&node.public_identity(), &bonsai_pk);
     // Scrub local stack seed buffer before returning.
     for b in &mut seed {
         unsafe { std::ptr::write_volatile(b, 0) };

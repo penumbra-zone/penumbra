@@ -22,16 +22,17 @@ use penumbra_consensus_simplex::{
     encode_block_da, reconstruct_and_verify, spawn_replicated_simplex_driver,
     verify_deposit_quorum_via_proxy, verify_finality_cert, BatchFillReceipt, BatchOrder,
     BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, ChainTapeEvent, ChannelSnapshot,
-    CharterMode, CurveType, CustodyChain, CustodyEpochInfo, DepositAttestation, DepositQuorumCert,
-    DerivativeKind, DisputeClaim, DisputeVerdictCert, EscrowProxyRegistry, EscrowProxyScope,
-    EscrowSecurityBudget, EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken,
-    OnChainRegistry, OnChainRegistrySnapshot, OwnershipTierProof, ReplicatedP2pConfig,
-    SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation,
-    TieredSyndicateChat, TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity,
-    ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, EPOCH_UPPER_DEPTH,
-    RESERVED_TICKERS, SEAT_ALICE, SEAT_BOB, BuyListingReceipt, CreateListingParams,
-    EncryptedListing, EncryptedMarketplace, EscrowFloatMetrics, EscrowGovernanceConfig,
-    JurorProfile, LendingMarginEngine, LqtSnapshot, MarginSnapshot, MarketOrder, PerpSnapshot,
+    CharterMode, ConsensusFaultEvidence, CurveType, CustodyChain, CustodyEpochInfo,
+    DepositAttestation, DepositQuorumCert, DerivativeKind, DisputeClaim, DisputeVerdictCert,
+    EscrowProxyRegistry, EscrowProxyScope, EscrowSecurityBudget, EscrowSlashFault,
+    FrostCustodySignature, GovernanceAction, LaunchedToken, OnChainRegistry,
+    OnChainRegistrySnapshot, OwnershipTierProof, ReplicatedP2pConfig, SimplexBlockHeader,
+    SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation, TieredSyndicateChat,
+    TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee,
+    ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, EPOCH_UPPER_DEPTH, RESERVED_TICKERS,
+    SEAT_ALICE, SEAT_BOB, BuyListingReceipt, CreateListingParams, EncryptedListing,
+    EncryptedMarketplace, EscrowFloatMetrics, EscrowGovernanceConfig, JurorProfile,
+    LendingMarginEngine, LqtSnapshot, MarginSnapshot, MarketOrder, PerpSnapshot,
     PqLiquidityTournamentEngine, RegisterGuildParams, ShieldedPerpEngine, SubcourtInfo,
     SyndicateGuild, VendorProfile, swap_asset_to_quote, R1_FEE_BPS, R1_JURORS, R2_FEE_BPS,
     R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS, PokerHandSpec, ZkVmPokerProof,
@@ -804,6 +805,7 @@ struct PqBridgeState {
     pq_state_path: PathBuf,
     da_pins_dir: PathBuf,
     da_stored_bytes: u64,
+    consensus_faults: Vec<ConsensusFaultEvidence>,
     ibc_relayed_msgs: u64,
     encrypted_notes: Vec<PqEncryptedNoteEntry>,
 }
@@ -5772,6 +5774,20 @@ async fn handle_da_blob_get(
     })))
 }
 
+/// `GET /consensus/faults` — verified slashable Simplex equivocation faults (`DoubleNotarize`, `NullifyAndFinalize`).
+async fn handle_consensus_faults(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "count": g.consensus_faults.len(),
+        "faults": g.consensus_faults,
+    })))
+}
+
 /// Start the FULL Penumbra node (`penumbra_sdk_app::App` + gRPC/gRPC-Web `:8080` + DEX + `penumbra-2`
 /// PQ shielded pool) driven directly by Commonware-style Simplex BFT + ZODA DA (no CometBFT!).
 ///
@@ -5807,10 +5823,14 @@ pub async fn run_simplex_node(
                 Some(p) => Some(crate::pq::load_validator_seed_file(p, mainnet_mode)?),
                 None => None,
             };
-            let validator_identities = match opts.validators_public_file.as_deref() {
-                Some(p) => Some(crate::pq::load_validators_public_file(p)?),
-                None => None,
-            };
+            let (validator_identities, validator_bonsai_pks) =
+                match opts.validators_public_file.as_deref() {
+                    Some(p) => {
+                        let (ids, pks) = crate::pq::load_validators_public_bundle(p)?;
+                        (Some(ids), pks)
+                    }
+                    None => (None, None),
+                };
             let pub_ids: Vec<ValidatorIdentity> = if let Some(ref ids) = validator_identities {
                 ids.clone()
             } else {
@@ -5836,7 +5856,12 @@ pub async fn run_simplex_node(
                 Vec::new(),
                 pub_ids,
                 zoda,
-                Some((opts.clone(), validator_seed, validator_identities)),
+                Some((
+                    opts.clone(),
+                    validator_seed,
+                    validator_identities,
+                    validator_bonsai_pks,
+                )),
             )
         } else {
             let nodes: Vec<SimplexValidatorNode> = (0..validators)
@@ -5919,8 +5944,12 @@ pub async fn run_simplex_node(
     }
 
     // Spawn the real multi-process replicated Simplex BFT + ZODA P2P driver if configured.
-    let mut replicated_driver = if let Some((opts, validator_seed, validator_identities)) =
-        p2p_loaded
+    let mut replicated_driver = if let Some((
+        opts,
+        validator_seed,
+        validator_identities,
+        validator_bonsai_pks,
+    )) = p2p_loaded
     {
         let (handle, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
             validator_index: opts.validator_index,
@@ -5932,6 +5961,9 @@ pub async fn run_simplex_node(
             nullify_timeout_ms: opts.nullify_timeout_ms,
             validator_seed,
             validator_identities,
+            validator_bonsai_pks,
+            epoch_upper_depth: None,
+            data_dir: Some(data_dir.clone()),
             mainnet_mode,
             initial_height: current_height,
             initial_app_hash: last_app_hash,
@@ -7055,6 +7087,7 @@ pub async fn run_simplex_node(
         pq_state_path: pq_state_path.clone(),
         da_pins_dir: da_pins_dir.clone(),
         da_stored_bytes: initial_da_stored_bytes,
+        consensus_faults: Vec::new(),
         ibc_relayed_msgs: 0,
         encrypted_notes: restored_encrypted_notes,
     }));
@@ -7097,7 +7130,15 @@ pub async fn run_simplex_node(
                 Vec<(Vec<u8>, Vec<String>, Option<oneshot::Sender<PqSubmitTxResponse>>)>,
                 Vec<PendingFaucetMint>,
                 Vec<PendingIbcRelay>,
-                Option<(Hash32, Hash32, usize, usize, u64, oneshot::Sender<Hash32>)>,
+                Option<(
+                    Hash32,
+                    Hash32,
+                    usize,
+                    usize,
+                    u64,
+                    Vec<ConsensusFaultEvidence>,
+                    oneshot::Sender<Hash32>,
+                )>,
             ) = if let Some((ref p2p_handle, ref mut p2p_block_rx)) = replicated_driver {
                 let blk = loop {
                     tokio::select! {
@@ -7176,6 +7217,7 @@ pub async fn run_simplex_node(
                         blk.notarize_bytes,
                         blk.finalize_bytes,
                         blk.nullified_slots,
+                        blk.faults,
                         blk.commit_ack,
                     )),
                 )
@@ -7892,26 +7934,34 @@ pub async fn run_simplex_node(
 
             // 4. Finality certificate: in replicated multi-process P2P mode, consensus + ZODA DA
             //    was ALREADY finalized by >= 2f+1 remote validators; ACK the new JMT root back!
-            let (final_zoda_root, notarize_bytes, finalize_bytes, block_nullified_slots, local_encoded_da) =
-                if let Some((
-                    p2p_header_digest,
+            let (
+                final_zoda_root,
+                notarize_bytes,
+                finalize_bytes,
+                block_nullified_slots,
+                block_faults,
+                local_encoded_da,
+            ) = if let Some((
+                p2p_header_digest,
+                p2p_zoda_root,
+                p2p_notarize_bytes,
+                p2p_finalize_bytes,
+                p2p_nullified,
+                p2p_faults,
+                commit_ack,
+            )) = p2p_finalized
+            {
+                last_header_digest = p2p_header_digest;
+                let _ = commit_ack.send(last_app_hash);
+                (
                     p2p_zoda_root,
                     p2p_notarize_bytes,
                     p2p_finalize_bytes,
                     p2p_nullified,
-                    commit_ack,
-                )) = p2p_finalized
-                {
-                    last_header_digest = p2p_header_digest;
-                    let _ = commit_ack.send(last_app_hash);
-                    (
-                        p2p_zoda_root,
-                        p2p_notarize_bytes,
-                        p2p_finalize_bytes,
-                        p2p_nullified,
-                        None,
-                    )
-                } else {
+                    p2p_faults,
+                    None,
+                )
+            } else {
                     let da_payload = postcard::to_allocvec(&included_tx_blobs).unwrap_or_default();
                     let encoded_da = match encode_block_da(&da_payload, zoda_cfg) {
                         Ok(da) => da,
@@ -7967,7 +8017,7 @@ pub async fn run_simplex_node(
                     let zroot = encoded_da.zoda_root;
                     let nb = cert.notarize_wire_bytes();
                     let fb = cert.finalize_wire_bytes();
-                    (zroot, nb, fb, 0u64, Some(encoded_da))
+                    (zroot, nb, fb, 0u64, Vec::new(), Some(encoded_da))
                 };
             let block_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -8010,6 +8060,20 @@ pub async fn run_simplex_node(
                 bg.last_notarize_bytes = notarize_bytes;
                 bg.last_finalize_bytes = finalize_bytes;
                 bg.last_block_ms = block_ms;
+                for fault in block_faults {
+                    let (fview, fvidx, fkind) = fault.dedup_key();
+                    push_tape(
+                        &mut bg,
+                        "slash",
+                        &format!("val-{fvidx}"),
+                        "SIMP",
+                        format!(
+                            "Verified slashable consensus equivocation (kind={fkind}) at view {fview}"
+                        ),
+                        None,
+                    );
+                    bg.consensus_faults.push(fault);
+                }
                 if let Err(e) = bg.tm_bridge.sign_finalized_block(
                     current_height,
                     slot_time_ms,
@@ -8359,6 +8423,7 @@ pub async fn run_simplex_node(
     let tm_http_state = pq_http_state.clone();
     let mut pq_router = Router::new()
         .route("/status", get(handle_pq_status))
+        .route("/consensus/faults", get(handle_consensus_faults))
         .route("/compute/market", get(handle_compute_market))
         .route("/compute/models", get(handle_compute_models))
         .route("/witness/:pos", get(handle_pq_witness))

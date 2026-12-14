@@ -41,9 +41,11 @@ async fn main() -> anyhow::Result<()> {
     // Instantiate tracing layers.
     // The MetricsLayer handles enriching metrics output with labels from tracing spans.
     let metrics_layer = MetricsLayer::new();
-    // The `FmtLayer` is used to print to the console.
+    // The `FmtLayer` writes structured logs to stderr so CLI commands (`pd pq-keygen`, etc.)
+    // emit clean machine-parseable JSON on stdout without log pollution.
     let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(std::io::stdout().is_terminal())
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .with_target(true);
     // The `EnvFilter` layer is used to filter events based on `RUST_LOG`.
     let filter_layer = EnvFilter::try_from_default_env().or_else(|_| EnvFilter::try_new("info"))?;

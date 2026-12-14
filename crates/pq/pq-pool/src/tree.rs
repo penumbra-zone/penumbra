@@ -1,7 +1,7 @@
 //! Binary-field BLAKE3 state commitment tree (`pq-tct`), Tachyon epoch-bounded nullifier
 //! accumulator, and prunable DEX `BatchSwapOutputData` accumulator.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -153,7 +153,7 @@ impl PqStateTree {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TachyonNullifierAccumulator {
     pub current_epoch: u64,
-    active_nullifiers: HashSet<Nullifier>,
+    active_nullifiers: BTreeSet<Nullifier>,
     /// Rolling 32-byte anchor chain over all pruned epoch nullifier roots.
     pub historical_accumulator_root: Hash32,
     pub total_pruned_nullifiers: u64,
@@ -164,7 +164,7 @@ impl TachyonNullifierAccumulator {
     pub fn new() -> Self {
         Self {
             current_epoch: 0,
-            active_nullifiers: HashSet::new(),
+            active_nullifiers: BTreeSet::new(),
             historical_accumulator_root: blake3_hash(b"penumbra2-nf-genesis", &[]),
             total_pruned_nullifiers: 0,
             sealed_epoch_roots: Vec::new(),
@@ -187,8 +187,9 @@ impl TachyonNullifierAccumulator {
     /// `historical_accumulator_root`, and PRUNE the active nullifier table!
     /// Returns `(sealed_epoch, epoch_nf_root, pruned_count, sorted_nullifiers_for_zoda_da)`.
     pub fn seal_and_prune_epoch(&mut self) -> (u64, Hash32, u64, Vec<Nullifier>) {
-        let mut sorted: Vec<Nullifier> = self.active_nullifiers.drain().collect();
-        sorted.sort_unstable();
+        let sorted: Vec<Nullifier> = std::mem::take(&mut self.active_nullifiers)
+            .into_iter()
+            .collect();
         let count = sorted.len() as u64;
         let epoch_root = merkle_root_slice(&sorted, b"penumbra2-nf-epoch-empty");
 

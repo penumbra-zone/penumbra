@@ -3,7 +3,7 @@
 //! - Enforces `PoolMigrate` turnstile caps against frozen `penumbra-1`
 //! - Records `pZEC`/`pBTC` validator FROST custody withdrawal orders bound to finalized blocks
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -227,32 +227,32 @@ pub struct PqShieldedPool {
     pub state_tree: PqStateTree,
     pub nullifiers: TachyonNullifierAccumulator,
     pub swap_outputs: BatchSwapOutputAccumulator,
-    pub valid_anchors: HashSet<Hash32>,
+    pub valid_anchors: BTreeSet<Hash32>,
     /// Publicly audited per-asset `penumbra-1 -> penumbra-2` turnstile caps (prevents silent
     /// `penumbra-1` discrete-log inflation from overflowing into `penumbra-2`).
     pub turnstile_caps: BTreeMap<AssetId, u64>,
     pub turnstile_migrated: BTreeMap<AssetId, u64>,
-    pub penumbra1_spent_nfs: HashSet<Hash32>,
+    pub penumbra1_spent_nfs: BTreeSet<Hash32>,
     /// Replay-protection set for inbound FROST custody deposits `(chain_tag, source_txid)`.
     #[serde(default)]
-    pub frost_received_deposits: HashSet<(String, Hash32)>,
+    pub frost_received_deposits: BTreeSet<(String, Hash32)>,
     pub pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
     /// Replay-protection set for inbound IBC v2 EVM deposits `(evm_chain_id, packet_seq)`.
-    pub ibcv2_received_packets: HashSet<(u64, u64)>,
+    pub ibcv2_received_packets: BTreeSet<(u64, u64)>,
     /// Outbound IBC v2 EVM withdrawal packets (committed into QMDB for MMR inclusion proofs).
     pub pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
     pub next_ibcv2_sequence: u64,
     /// Replay-protection set for claimed DEX swap commitments.
     #[serde(default)]
-    pub claimed_swaps: HashSet<Hash32>,
+    pub claimed_swaps: BTreeSet<Hash32>,
     /// Closed & withdrawn DEX LP position IDs (prevents double close/withdraw).
     #[serde(default)]
-    pub closed_positions: HashSet<Hash32>,
+    pub closed_positions: BTreeSet<Hash32>,
     #[serde(default)]
-    pub withdrawn_positions: HashSet<Hash32>,
+    pub withdrawn_positions: BTreeSet<Hash32>,
     /// Proposal-scoped nullifiers & tallies for private zero-knowledge governance voting.
     #[serde(default)]
-    pub used_vote_nullifiers: HashSet<Hash32>,
+    pub used_vote_nullifiers: BTreeSet<Hash32>,
     #[serde(default)]
     pub gov_tallies: BTreeMap<u64, GovTally>,
     /// Net delegated voting power tracked per validator.
@@ -262,12 +262,12 @@ pub struct PqShieldedPool {
     #[serde(default)]
     pub active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
     #[serde(default)]
-    pub withdrawn_auctions: HashSet<Hash32>,
+    pub withdrawn_auctions: BTreeSet<Hash32>,
     /// Active & settled real shielded escrows (backed by real spent PQ notes!).
     #[serde(default)]
     pub active_escrows: BTreeMap<Hash32, ShieldedEscrowRecord>,
     #[serde(default)]
-    pub settled_escrows: HashSet<Hash32>,
+    pub settled_escrows: BTreeSet<Hash32>,
     /// Verified PolkaVM + Ligerito zkVM execution verdicts registered ONLY after proof verification.
     #[serde(default)]
     pub verified_zkvm_verdicts: BTreeMap<Hash32, VerifiedZkVmVerdict>,
@@ -275,12 +275,12 @@ pub struct PqShieldedPool {
     #[serde(default)]
     pub active_loan_offers: BTreeMap<Hash32, ShieldedLoanOfferRecord>,
     #[serde(default)]
-    pub cancelled_loan_offers: HashSet<Hash32>,
+    pub cancelled_loan_offers: BTreeSet<Hash32>,
     /// Active & closed real shielded isolated margin positions.
     #[serde(default)]
     pub active_margin_positions: BTreeMap<Hash32, ShieldedMarginPositionRecord>,
     #[serde(default)]
-    pub closed_margin_positions: HashSet<Hash32>,
+    pub closed_margin_positions: BTreeSet<Hash32>,
     /// Real keyless on-chain Syndicate treasury reserves `(token_id_hash, quote_asset_id) -> balance`.
     #[serde(default)]
     pub syndicate_treasuries: BTreeMap<(Hash32, AssetId), u128>,
@@ -289,9 +289,9 @@ pub struct PqShieldedPool {
     pub syndicate_shares_minted: BTreeMap<Hash32, u128>,
     /// Native ICS-20 IBC v1 support directly inside the PQ shielded pool (zero v1 Groth16 needed!).
     #[serde(default)]
-    pub ibcv1_received_packets: HashSet<(String, u64)>,
+    pub ibcv1_received_packets: BTreeSet<(String, u64)>,
     #[serde(default)]
-    pub ibcv1_refunded_packets: HashSet<(String, u64)>,
+    pub ibcv1_refunded_packets: BTreeSet<(String, u64)>,
     #[serde(default)]
     pub pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
     #[serde(default)]
@@ -311,7 +311,7 @@ pub struct PqShieldedPool {
     /// Permanent canonical nullifier set (NOT pruned on Tachyon epoch rollover!) preventing
     /// cross-epoch double-spends until full recursive cross-epoch non-membership proofs are active.
     #[serde(default)]
-    pub spent_canonical_nullifiers: HashSet<Nullifier>,
+    pub spent_canonical_nullifiers: BTreeSet<Nullifier>,
     /// FIFO sliding window of valid anchor roots (bounded to `MAX_VALID_ANCHORS`).
     #[serde(default)]
     pub anchor_history: VecDeque<Hash32>,
@@ -429,7 +429,7 @@ impl PqShieldedPool {
     pub fn new() -> Self {
         let state_tree = PqStateTree::new();
         let root = state_tree.root();
-        let mut valid_anchors = HashSet::new();
+        let mut valid_anchors = BTreeSet::new();
         valid_anchors.insert(root);
         let mut anchor_history = VecDeque::with_capacity(MAX_VALID_ANCHORS);
         anchor_history.push_back(root);
@@ -440,38 +440,38 @@ impl PqShieldedPool {
             valid_anchors,
             turnstile_caps: BTreeMap::new(),
             turnstile_migrated: BTreeMap::new(),
-            penumbra1_spent_nfs: HashSet::new(),
-            frost_received_deposits: HashSet::new(),
+            penumbra1_spent_nfs: BTreeSet::new(),
+            frost_received_deposits: BTreeSet::new(),
             pending_frost_withdrawals: Vec::new(),
-            ibcv2_received_packets: HashSet::new(),
+            ibcv2_received_packets: BTreeSet::new(),
             pending_ibcv2_packets: Vec::new(),
             next_ibcv2_sequence: 0,
-            claimed_swaps: HashSet::new(),
-            closed_positions: HashSet::new(),
-            withdrawn_positions: HashSet::new(),
-            used_vote_nullifiers: HashSet::new(),
+            claimed_swaps: BTreeSet::new(),
+            closed_positions: BTreeSet::new(),
+            withdrawn_positions: BTreeSet::new(),
+            used_vote_nullifiers: BTreeSet::new(),
             gov_tallies: BTreeMap::new(),
             delegated_by_validator: BTreeMap::new(),
             active_auctions: BTreeMap::new(),
-            withdrawn_auctions: HashSet::new(),
+            withdrawn_auctions: BTreeSet::new(),
             active_escrows: BTreeMap::new(),
-            settled_escrows: HashSet::new(),
+            settled_escrows: BTreeSet::new(),
             verified_zkvm_verdicts: BTreeMap::new(),
             active_loan_offers: BTreeMap::new(),
-            cancelled_loan_offers: HashSet::new(),
+            cancelled_loan_offers: BTreeSet::new(),
             active_margin_positions: BTreeMap::new(),
-            closed_margin_positions: HashSet::new(),
+            closed_margin_positions: BTreeSet::new(),
             syndicate_treasuries: BTreeMap::new(),
             syndicate_shares_minted: BTreeMap::new(),
-            ibcv1_received_packets: HashSet::new(),
-            ibcv1_refunded_packets: HashSet::new(),
+            ibcv1_received_packets: BTreeSet::new(),
+            ibcv1_refunded_packets: BTreeSet::new(),
             pending_ibcv1_packets: Vec::new(),
             next_ibcv1_sequence: BTreeMap::new(),
             legacy_v1_frozen: false,
             turnstile_window_bps: 0,
             turnstile_window_migrated: BTreeMap::new(),
             turnstile_breaker_tripped: false,
-            spent_canonical_nullifiers: HashSet::new(),
+            spent_canonical_nullifiers: BTreeSet::new(),
             anchor_history,
             min_security_profile: SecurityProfile::Classical100,
             compute: Default::default(),
@@ -525,35 +525,35 @@ impl PqShieldedPool {
             state_tree: PqStateTree,
             nullifiers: TachyonNullifierAccumulator,
             swap_outputs: BatchSwapOutputAccumulator,
-            valid_anchors: HashSet<Hash32>,
+            valid_anchors: BTreeSet<Hash32>,
             turnstile_caps: BTreeMap<AssetId, u64>,
             turnstile_migrated: BTreeMap<AssetId, u64>,
-            penumbra1_spent_nfs: HashSet<Hash32>,
-            frost_received_deposits: HashSet<(String, Hash32)>,
+            penumbra1_spent_nfs: BTreeSet<Hash32>,
+            frost_received_deposits: BTreeSet<(String, Hash32)>,
             pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
-            ibcv2_received_packets: HashSet<(u64, u64)>,
+            ibcv2_received_packets: BTreeSet<(u64, u64)>,
             pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
             next_ibcv2_sequence: u64,
-            claimed_swaps: HashSet<Hash32>,
-            closed_positions: HashSet<Hash32>,
-            withdrawn_positions: HashSet<Hash32>,
-            used_vote_nullifiers: HashSet<Hash32>,
+            claimed_swaps: BTreeSet<Hash32>,
+            closed_positions: BTreeSet<Hash32>,
+            withdrawn_positions: BTreeSet<Hash32>,
+            used_vote_nullifiers: BTreeSet<Hash32>,
             gov_tallies: BTreeMap<u64, GovTally>,
             delegated_by_validator: BTreeMap<Hash32, u128>,
             active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
-            withdrawn_auctions: HashSet<Hash32>,
+            withdrawn_auctions: BTreeSet<Hash32>,
             active_escrows: BTreeMap<Hash32, ShieldedEscrowRecord>,
-            settled_escrows: HashSet<Hash32>,
+            settled_escrows: BTreeSet<Hash32>,
             verified_zkvm_verdicts: BTreeMap<Hash32, VerifiedZkVmVerdict>,
-            ibcv1_received_packets: HashSet<(String, u64)>,
-            ibcv1_refunded_packets: HashSet<(String, u64)>,
+            ibcv1_received_packets: BTreeSet<(String, u64)>,
+            ibcv1_refunded_packets: BTreeSet<(String, u64)>,
             pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
             next_ibcv1_sequence: BTreeMap<String, u64>,
             legacy_v1_frozen: bool,
             turnstile_window_bps: u32,
             turnstile_window_migrated: BTreeMap<AssetId, u64>,
             turnstile_breaker_tripped: bool,
-            spent_canonical_nullifiers: HashSet<Nullifier>,
+            spent_canonical_nullifiers: BTreeSet<Nullifier>,
             anchor_history: VecDeque<Hash32>,
             min_security_profile: SecurityProfile,
         }
@@ -583,9 +583,9 @@ impl PqShieldedPool {
                 settled_escrows: v5.settled_escrows,
                 verified_zkvm_verdicts: v5.verified_zkvm_verdicts,
                 active_loan_offers: BTreeMap::new(),
-                cancelled_loan_offers: HashSet::new(),
+                cancelled_loan_offers: BTreeSet::new(),
                 active_margin_positions: BTreeMap::new(),
-                closed_margin_positions: HashSet::new(),
+                closed_margin_positions: BTreeSet::new(),
                 syndicate_treasuries: BTreeMap::new(),
                 syndicate_shares_minted: BTreeMap::new(),
                 ibcv1_received_packets: v5.ibcv1_received_packets,
@@ -608,32 +608,32 @@ impl PqShieldedPool {
             state_tree: PqStateTree,
             nullifiers: TachyonNullifierAccumulator,
             swap_outputs: BatchSwapOutputAccumulator,
-            valid_anchors: HashSet<Hash32>,
+            valid_anchors: BTreeSet<Hash32>,
             turnstile_caps: BTreeMap<AssetId, u64>,
             turnstile_migrated: BTreeMap<AssetId, u64>,
-            penumbra1_spent_nfs: HashSet<Hash32>,
-            frost_received_deposits: HashSet<(String, Hash32)>,
+            penumbra1_spent_nfs: BTreeSet<Hash32>,
+            frost_received_deposits: BTreeSet<(String, Hash32)>,
             pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
-            ibcv2_received_packets: HashSet<(u64, u64)>,
+            ibcv2_received_packets: BTreeSet<(u64, u64)>,
             pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
             next_ibcv2_sequence: u64,
-            claimed_swaps: HashSet<Hash32>,
-            closed_positions: HashSet<Hash32>,
-            withdrawn_positions: HashSet<Hash32>,
-            used_vote_nullifiers: HashSet<Hash32>,
+            claimed_swaps: BTreeSet<Hash32>,
+            closed_positions: BTreeSet<Hash32>,
+            withdrawn_positions: BTreeSet<Hash32>,
+            used_vote_nullifiers: BTreeSet<Hash32>,
             gov_tallies: BTreeMap<u64, GovTally>,
             delegated_by_validator: BTreeMap<Hash32, u128>,
             active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
-            withdrawn_auctions: HashSet<Hash32>,
-            ibcv1_received_packets: HashSet<(String, u64)>,
-            ibcv1_refunded_packets: HashSet<(String, u64)>,
+            withdrawn_auctions: BTreeSet<Hash32>,
+            ibcv1_received_packets: BTreeSet<(String, u64)>,
+            ibcv1_refunded_packets: BTreeSet<(String, u64)>,
             pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
             next_ibcv1_sequence: BTreeMap<String, u64>,
             legacy_v1_frozen: bool,
             turnstile_window_bps: u32,
             turnstile_window_migrated: BTreeMap<AssetId, u64>,
             turnstile_breaker_tripped: bool,
-            spent_canonical_nullifiers: HashSet<Nullifier>,
+            spent_canonical_nullifiers: BTreeSet<Nullifier>,
             anchor_history: VecDeque<Hash32>,
             min_security_profile: SecurityProfile,
         }
@@ -660,12 +660,12 @@ impl PqShieldedPool {
                 active_auctions: v4.active_auctions,
                 withdrawn_auctions: v4.withdrawn_auctions,
                 active_escrows: BTreeMap::new(),
-                settled_escrows: HashSet::new(),
+                settled_escrows: BTreeSet::new(),
                 verified_zkvm_verdicts: BTreeMap::new(),
                 active_loan_offers: BTreeMap::new(),
-                cancelled_loan_offers: HashSet::new(),
+                cancelled_loan_offers: BTreeSet::new(),
                 active_margin_positions: BTreeMap::new(),
-                closed_margin_positions: HashSet::new(),
+                closed_margin_positions: BTreeSet::new(),
                 syndicate_treasuries: BTreeMap::new(),
                 syndicate_shares_minted: BTreeMap::new(),
                 ibcv1_received_packets: v4.ibcv1_received_packets,
@@ -688,25 +688,25 @@ impl PqShieldedPool {
             state_tree: PqStateTree,
             nullifiers: TachyonNullifierAccumulator,
             swap_outputs: BatchSwapOutputAccumulator,
-            valid_anchors: HashSet<Hash32>,
+            valid_anchors: BTreeSet<Hash32>,
             turnstile_caps: BTreeMap<AssetId, u64>,
             turnstile_migrated: BTreeMap<AssetId, u64>,
-            penumbra1_spent_nfs: HashSet<Hash32>,
-            frost_received_deposits: HashSet<(String, Hash32)>,
+            penumbra1_spent_nfs: BTreeSet<Hash32>,
+            frost_received_deposits: BTreeSet<(String, Hash32)>,
             pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
-            ibcv2_received_packets: HashSet<(u64, u64)>,
+            ibcv2_received_packets: BTreeSet<(u64, u64)>,
             pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
             next_ibcv2_sequence: u64,
-            claimed_swaps: HashSet<Hash32>,
-            closed_positions: HashSet<Hash32>,
-            withdrawn_positions: HashSet<Hash32>,
-            used_vote_nullifiers: HashSet<Hash32>,
+            claimed_swaps: BTreeSet<Hash32>,
+            closed_positions: BTreeSet<Hash32>,
+            withdrawn_positions: BTreeSet<Hash32>,
+            used_vote_nullifiers: BTreeSet<Hash32>,
             gov_tallies: BTreeMap<u64, GovTally>,
             delegated_by_validator: BTreeMap<Hash32, u128>,
             active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
-            withdrawn_auctions: HashSet<Hash32>,
-            ibcv1_received_packets: HashSet<(String, u64)>,
-            ibcv1_refunded_packets: HashSet<(String, u64)>,
+            withdrawn_auctions: BTreeSet<Hash32>,
+            ibcv1_received_packets: BTreeSet<(String, u64)>,
+            ibcv1_refunded_packets: BTreeSet<(String, u64)>,
             pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
             next_ibcv1_sequence: BTreeMap<String, u64>,
             legacy_v1_frozen: bool,
@@ -734,12 +734,12 @@ impl PqShieldedPool {
                 active_auctions: v3.active_auctions,
                 withdrawn_auctions: v3.withdrawn_auctions,
                 active_escrows: BTreeMap::new(),
-                settled_escrows: HashSet::new(),
+                settled_escrows: BTreeSet::new(),
                 verified_zkvm_verdicts: BTreeMap::new(),
                 active_loan_offers: BTreeMap::new(),
-                cancelled_loan_offers: HashSet::new(),
+                cancelled_loan_offers: BTreeSet::new(),
                 active_margin_positions: BTreeMap::new(),
-                closed_margin_positions: HashSet::new(),
+                closed_margin_positions: BTreeSet::new(),
                 syndicate_treasuries: BTreeMap::new(),
                 syndicate_shares_minted: BTreeMap::new(),
                 ibcv1_received_packets: v3.ibcv1_received_packets,
@@ -750,7 +750,7 @@ impl PqShieldedPool {
                 turnstile_window_bps: 0,
                 turnstile_window_migrated: BTreeMap::new(),
                 turnstile_breaker_tripped: false,
-                spent_canonical_nullifiers: HashSet::new(),
+                spent_canonical_nullifiers: BTreeSet::new(),
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
@@ -762,23 +762,23 @@ impl PqShieldedPool {
             state_tree: PqStateTree,
             nullifiers: TachyonNullifierAccumulator,
             swap_outputs: BatchSwapOutputAccumulator,
-            valid_anchors: HashSet<Hash32>,
+            valid_anchors: BTreeSet<Hash32>,
             turnstile_caps: BTreeMap<AssetId, u64>,
             turnstile_migrated: BTreeMap<AssetId, u64>,
-            penumbra1_spent_nfs: HashSet<Hash32>,
-            frost_received_deposits: HashSet<(String, Hash32)>,
+            penumbra1_spent_nfs: BTreeSet<Hash32>,
+            frost_received_deposits: BTreeSet<(String, Hash32)>,
             pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
-            ibcv2_received_packets: HashSet<(u64, u64)>,
+            ibcv2_received_packets: BTreeSet<(u64, u64)>,
             pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
             next_ibcv2_sequence: u64,
-            claimed_swaps: HashSet<Hash32>,
-            closed_positions: HashSet<Hash32>,
-            withdrawn_positions: HashSet<Hash32>,
-            used_vote_nullifiers: HashSet<Hash32>,
+            claimed_swaps: BTreeSet<Hash32>,
+            closed_positions: BTreeSet<Hash32>,
+            withdrawn_positions: BTreeSet<Hash32>,
+            used_vote_nullifiers: BTreeSet<Hash32>,
             gov_tallies: BTreeMap<u64, GovTally>,
             delegated_by_validator: BTreeMap<Hash32, u128>,
             active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
-            withdrawn_auctions: HashSet<Hash32>,
+            withdrawn_auctions: BTreeSet<Hash32>,
         }
         if let Ok(v2) = postcard::from_bytes::<PqShieldedPoolV2>(bytes) {
             return Some(Self {
@@ -803,23 +803,23 @@ impl PqShieldedPool {
                 active_auctions: v2.active_auctions,
                 withdrawn_auctions: v2.withdrawn_auctions,
                 active_escrows: BTreeMap::new(),
-                settled_escrows: HashSet::new(),
+                settled_escrows: BTreeSet::new(),
                 verified_zkvm_verdicts: BTreeMap::new(),
                 active_loan_offers: BTreeMap::new(),
-                cancelled_loan_offers: HashSet::new(),
+                cancelled_loan_offers: BTreeSet::new(),
                 active_margin_positions: BTreeMap::new(),
-                closed_margin_positions: HashSet::new(),
+                closed_margin_positions: BTreeSet::new(),
                 syndicate_treasuries: BTreeMap::new(),
                 syndicate_shares_minted: BTreeMap::new(),
-                ibcv1_received_packets: HashSet::new(),
-                ibcv1_refunded_packets: HashSet::new(),
+                ibcv1_received_packets: BTreeSet::new(),
+                ibcv1_refunded_packets: BTreeSet::new(),
                 pending_ibcv1_packets: Vec::new(),
                 next_ibcv1_sequence: BTreeMap::new(),
                 legacy_v1_frozen: false,
                 turnstile_window_bps: 0,
                 turnstile_window_migrated: BTreeMap::new(),
                 turnstile_breaker_tripped: false,
-                spent_canonical_nullifiers: HashSet::new(),
+                spent_canonical_nullifiers: BTreeSet::new(),
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
@@ -831,13 +831,13 @@ impl PqShieldedPool {
             state_tree: PqStateTree,
             nullifiers: TachyonNullifierAccumulator,
             swap_outputs: BatchSwapOutputAccumulator,
-            valid_anchors: HashSet<Hash32>,
+            valid_anchors: BTreeSet<Hash32>,
             turnstile_caps: BTreeMap<AssetId, u64>,
             turnstile_migrated: BTreeMap<AssetId, u64>,
-            penumbra1_spent_nfs: HashSet<Hash32>,
-            frost_received_deposits: HashSet<(String, Hash32)>,
+            penumbra1_spent_nfs: BTreeSet<Hash32>,
+            frost_received_deposits: BTreeSet<(String, Hash32)>,
             pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
-            ibcv2_received_packets: HashSet<(u64, u64)>,
+            ibcv2_received_packets: BTreeSet<(u64, u64)>,
             pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
             next_ibcv2_sequence: u64,
         }
@@ -856,32 +856,32 @@ impl PqShieldedPool {
                 ibcv2_received_packets: v1.ibcv2_received_packets,
                 pending_ibcv2_packets: v1.pending_ibcv2_packets,
                 next_ibcv2_sequence: v1.next_ibcv2_sequence,
-                claimed_swaps: HashSet::new(),
-                closed_positions: HashSet::new(),
-                withdrawn_positions: HashSet::new(),
-                used_vote_nullifiers: HashSet::new(),
+                claimed_swaps: BTreeSet::new(),
+                closed_positions: BTreeSet::new(),
+                withdrawn_positions: BTreeSet::new(),
+                used_vote_nullifiers: BTreeSet::new(),
                 gov_tallies: BTreeMap::new(),
                 delegated_by_validator: BTreeMap::new(),
                 active_auctions: BTreeMap::new(),
-                withdrawn_auctions: HashSet::new(),
+                withdrawn_auctions: BTreeSet::new(),
                 active_escrows: BTreeMap::new(),
-                settled_escrows: HashSet::new(),
+                settled_escrows: BTreeSet::new(),
                 verified_zkvm_verdicts: BTreeMap::new(),
                 active_loan_offers: BTreeMap::new(),
-                cancelled_loan_offers: HashSet::new(),
+                cancelled_loan_offers: BTreeSet::new(),
                 active_margin_positions: BTreeMap::new(),
-                closed_margin_positions: HashSet::new(),
+                closed_margin_positions: BTreeSet::new(),
                 syndicate_treasuries: BTreeMap::new(),
                 syndicate_shares_minted: BTreeMap::new(),
-                ibcv1_received_packets: HashSet::new(),
-                ibcv1_refunded_packets: HashSet::new(),
+                ibcv1_received_packets: BTreeSet::new(),
+                ibcv1_refunded_packets: BTreeSet::new(),
                 pending_ibcv1_packets: Vec::new(),
                 next_ibcv1_sequence: BTreeMap::new(),
                 legacy_v1_frozen: false,
                 turnstile_window_bps: 0,
                 turnstile_window_migrated: BTreeMap::new(),
                 turnstile_breaker_tripped: false,
-                spent_canonical_nullifiers: HashSet::new(),
+                spent_canonical_nullifiers: BTreeSet::new(),
                 anchor_history: VecDeque::new(),
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
@@ -1012,24 +1012,24 @@ impl PqShieldedPool {
         )?;
 
         // Atomic pre-commit validation across ALL flows (blocks cross-tx AND within-tx replay/cap bypass!)
-        let mut seen_p1_nfs: HashSet<Hash32> = HashSet::new();
-        let mut seen_frost_deposits: HashSet<(String, Hash32)> = HashSet::new();
-        let mut seen_ibcv2_packets: HashSet<(u64, u64)> = HashSet::new();
-        let mut seen_ibcv1_packets: HashSet<(String, u64)> = HashSet::new();
-        let mut seen_ibcv1_refunds: HashSet<(String, u64)> = HashSet::new();
-        let mut seen_claimed_swaps: HashSet<Hash32> = HashSet::new();
-        let mut seen_closed_pos: HashSet<Hash32> = HashSet::new();
-        let mut seen_withdrawn_pos: HashSet<Hash32> = HashSet::new();
-        let mut seen_vote_nfs: HashSet<Hash32> = HashSet::new();
-        let mut seen_withdrawn_auctions: HashSet<Hash32> = HashSet::new();
-        let mut seen_opened_escrows: HashSet<Hash32> = HashSet::new();
-        let mut seen_settled_escrows: HashSet<Hash32> = HashSet::new();
-        let mut seen_da_pins: HashSet<Hash32> = HashSet::new();
-        let mut seen_da_unpins: HashSet<Hash32> = HashSet::new();
-        let mut seen_opened_loans: HashSet<Hash32> = HashSet::new();
-        let mut seen_cancelled_loans: HashSet<Hash32> = HashSet::new();
-        let mut seen_opened_margin: HashSet<Hash32> = HashSet::new();
-        let mut seen_closed_margin: HashSet<Hash32> = HashSet::new();
+        let mut seen_p1_nfs: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_frost_deposits: BTreeSet<(String, Hash32)> = BTreeSet::new();
+        let mut seen_ibcv2_packets: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut seen_ibcv1_packets: BTreeSet<(String, u64)> = BTreeSet::new();
+        let mut seen_ibcv1_refunds: BTreeSet<(String, u64)> = BTreeSet::new();
+        let mut seen_claimed_swaps: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_closed_pos: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_withdrawn_pos: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_vote_nfs: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_withdrawn_auctions: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_opened_escrows: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_settled_escrows: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_da_pins: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_da_unpins: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_opened_loans: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_cancelled_loans: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_opened_margin: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_closed_margin: BTreeSet<Hash32> = BTreeSet::new();
         let mut batch_offer_borrows: BTreeMap<Hash32, u64> = BTreeMap::new();
         let mut batch_syn_redeem_quote: BTreeMap<(Hash32, AssetId), u128> = BTreeMap::new();
         let mut batch_syn_redeem_shares: BTreeMap<Hash32, u128> = BTreeMap::new();

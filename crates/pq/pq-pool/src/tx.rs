@@ -3,7 +3,7 @@
 //! - Zero Pedersen commitments and zero RedJubjub binding signatures (balance checked in-tx!)
 //! - Per-note 272 B BLAKE3 WOTS+C spend authorization (`ligerito-wots`)
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -1482,7 +1482,7 @@ impl PqTxProver {
 /// Standalone zero-trust `penumbra-2` transaction verifier (ZERO access to `ProverConfig` or witness!).
 pub fn verify_tx_independent(
     tx: &PqTransaction,
-    valid_anchors: &HashSet<Hash32>,
+    valid_anchors: &BTreeSet<Hash32>,
     is_nullifier_spent: impl Fn(&Nullifier) -> bool,
 ) -> Result<TxVerifyMetrics, PqPoolError> {
     verify_tx_independent_with_min_profile(
@@ -1496,7 +1496,7 @@ pub fn verify_tx_independent(
 /// Standalone zero-trust verifier enforcing a minimum consensus `SecurityProfile` (e.g. `Qrom128` on mainnet).
 pub fn verify_tx_independent_with_min_profile(
     tx: &PqTransaction,
-    valid_anchors: &HashSet<Hash32>,
+    valid_anchors: &BTreeSet<Hash32>,
     min_profile: SecurityProfile,
     is_nullifier_spent: impl Fn(&Nullifier) -> bool,
 ) -> Result<TxVerifyMetrics, PqPoolError> {
