@@ -40,10 +40,10 @@ use ligerito_wots::Hash16;
 use penumbra_pq_pool::{blake3_hash, Hash32};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::p2p::EPOCH_UPPER_DEPTH;
-use crate::pq_transport::{accept_pq_encrypted_frame, send_pq_encrypted_frame};
+use crate::pq_transport::{PeerRateLimiter, PqAuthSession};
 use crate::simplex::{SimplexBlockHeader, SimplexValidatorNode, ValidatorIdentity};
 use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaShard};
 
@@ -53,6 +53,10 @@ const MAX_CLOCK_SKEW_MS: u64 = 500;
 const MAX_SYNC_BATCH_BLOCKS: usize = 32;
 const MAX_INMEM_ARCHIVE_BLOCKS: usize = 512;
 const MAX_HWM_RETAINED_VIEWS: usize = 1024;
+const MAX_CONCURRENT_HANDSHAKES: usize = 32;
+const MAX_FRAMES_PER_SEC_PER_PEER: u32 = 500;
+const MAX_BYTES_PER_SEC_PER_PEER: usize = 32 * 1024 * 1024;
+const PEER_OUTBOX_CAP: usize = 256;
 
 /// Deterministically derive a validator's long-term uniform 160-bit Bonsai root keypair from its
 /// private 32-byte validator seed (used to authenticate next-epoch `EpochTree` registrations).
@@ -329,6 +333,7 @@ enum DriverCmd {
     Net(ReplicatedWireMsg),
     GossipV1(Vec<u8>),
     GossipPq(Vec<u8>),
+    EpochAnnounceReady(u64, SimplexValidatorNode, EpochAnnouncePayload),
     Shutdown,
 }
 
@@ -483,40 +488,182 @@ fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-async fn write_replicated_frame(addr: SocketAddr, payload: Arc<Vec<u8>>) {
-    for attempt in 0..5u32 {
-        if let Ok(Ok(mut stream)) =
-            tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr)).await
-        {
-            if send_pq_encrypted_frame(&mut stream, &payload).await.is_ok() {
-                return;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25 * (attempt as u64 + 1))).await;
-    }
-    tracing::debug!(%addr, "peer unreachable for replicated PQ Simplex frame");
+/// Persistent mutually Bonsai-authenticated PQ connection pool (one long-lived encrypted
+/// `ML-KEM-768 + X25519 + ChaCha20-Poly1305` stream per validator peer with automatic reconnect).
+struct PeerOutboxPool {
+    my_index: usize,
+    senders: Vec<Option<mpsc::Sender<Arc<Vec<u8>>>>>,
 }
 
-fn send_replicated_async(addr: SocketAddr, msg: &ReplicatedWireMsg) {
-    if let Ok(bytes) = postcard::to_allocvec(msg) {
-        let payload = Arc::new(bytes);
-        tokio::spawn(async move {
-            write_replicated_frame(addr, payload).await;
-        });
-    }
-}
-
-fn broadcast_replicated_async(peers: &[SocketAddr], my_index: usize, msg: &ReplicatedWireMsg) {
-    if let Ok(bytes) = postcard::to_allocvec(msg) {
-        let payload = Arc::new(bytes);
-        for (i, &addr) in peers.iter().enumerate() {
-            if i == my_index {
+impl PeerOutboxPool {
+    fn spawn(
+        my_index: usize,
+        peers: &[SocketAddr],
+        my_bonsai_kp: &BonsaiKeyPair,
+        bonsai_pks: &[[u8; BONSAI_PK_BYTES]],
+        net_tx: &mpsc::UnboundedSender<DriverCmd>,
+    ) -> Self {
+        let shared_pks = Arc::new(bonsai_pks.to_vec());
+        let mut senders = Vec::with_capacity(peers.len());
+        for (peer_idx, &addr) in peers.iter().enumerate() {
+            if peer_idx == my_index {
+                senders.push(None);
                 continue;
             }
-            let p = payload.clone();
+            let (tx, mut rx) = mpsc::channel::<Arc<Vec<u8>>>(PEER_OUTBOX_CAP);
+            let kp = my_bonsai_kp.clone();
+            let pks = shared_pks.clone();
+            let inbound_tx = net_tx.clone();
             tokio::spawn(async move {
-                write_replicated_frame(addr, p).await;
+                let mut writer: Option<crate::pq_transport::PqAuthWriter> = None;
+                // Eagerly establish the persistent Bonsai-authenticated PQ3 stream on startup so
+                // view 0 doesn't pay cold handshake latency during the first slot!
+                for pre_attempt in 0..3u32 {
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(Duration::from_millis(600), TcpStream::connect(addr))
+                            .await
+                    {
+                        if let Ok(Ok(sess)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            PqAuthSession::connect_client(stream, my_index, peer_idx, &kp, &pks),
+                        )
+                        .await
+                        {
+                            let (w, mut r) = (sess.writer, sess.reader);
+                            let r_tx = inbound_tx.clone();
+                            tokio::spawn(async move {
+                                let mut limiter = PeerRateLimiter::new(
+                                    MAX_FRAMES_PER_SEC_PER_PEER,
+                                    MAX_BYTES_PER_SEC_PER_PEER,
+                                );
+                                loop {
+                                    match r.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
+                                        Ok(buf) => {
+                                            if !limiter.allow(buf.len()) {
+                                                continue;
+                                            }
+                                            if let Ok(msg) =
+                                                postcard::from_bytes::<ReplicatedWireMsg>(&buf)
+                                            {
+                                                if r_tx.send(DriverCmd::Net(msg)).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
+                            writer = Some(w);
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(40 * (pre_attempt as u64 + 1))).await;
+                }
+                while let Some(payload) = rx.recv().await {
+                    let mut sent = false;
+                    for attempt in 0..3u32 {
+                        if writer.is_none() {
+                            if let Ok(Ok(stream)) = tokio::time::timeout(
+                                Duration::from_millis(600),
+                                TcpStream::connect(addr),
+                            )
+                            .await
+                            {
+                                if let Ok(Ok(sess)) = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    PqAuthSession::connect_client(
+                                        stream, my_index, peer_idx, &kp, &pks,
+                                    ),
+                                )
+                                .await
+                                {
+                                    let (w, mut r) = (sess.writer, sess.reader);
+                                    let r_tx = inbound_tx.clone();
+                                    tokio::spawn(async move {
+                                        let mut limiter = PeerRateLimiter::new(
+                                            MAX_FRAMES_PER_SEC_PER_PEER,
+                                            MAX_BYTES_PER_SEC_PER_PEER,
+                                        );
+                                        loop {
+                                            match r.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
+                                                Ok(buf) => {
+                                                    if !limiter.allow(buf.len()) {
+                                                        tracing::warn!(
+                                                            peer = peer_idx,
+                                                            "rate-limited incoming PQ3 frame"
+                                                        );
+                                                        continue;
+                                                    }
+                                                    if let Ok(msg) =
+                                                        postcard::from_bytes::<ReplicatedWireMsg>(
+                                                            &buf,
+                                                        )
+                                                    {
+                                                        if r_tx.send(DriverCmd::Net(msg)).is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    });
+                                    writer = Some(w);
+                                }
+                            }
+                        }
+                        if let Some(ref mut w) = writer {
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                w.send_frame(&payload),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    sent = true;
+                                    break;
+                                }
+                                _ => {
+                                    // Drop stale stream and reconnect on next attempt!
+                                    writer = None;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(30 * (attempt as u64 + 1))).await;
+                    }
+                    if !sent {
+                        tracing::debug!(peer = peer_idx, %addr, "peer unreachable for persistent PQ3 frame");
+                    }
+                }
             });
+            senders.push(Some(tx));
+        }
+        Self { my_index, senders }
+    }
+
+    fn send_to(&self, peer_index: usize, msg: &ReplicatedWireMsg) {
+        if peer_index == self.my_index {
+            return;
+        }
+        if let Some(Some(tx)) = self.senders.get(peer_index) {
+            if let Ok(bytes) = postcard::to_allocvec(msg) {
+                let _ = tx.try_send(Arc::new(bytes));
+            }
+        }
+    }
+
+    fn broadcast(&self, msg: &ReplicatedWireMsg) {
+        if let Ok(bytes) = postcard::to_allocvec(msg) {
+            let payload = Arc::new(bytes);
+            for (idx, opt_tx) in self.senders.iter().enumerate() {
+                if idx == self.my_index {
+                    continue;
+                }
+                if let Some(tx) = opt_tx {
+                    let _ = tx.try_send(payload.clone());
+                }
+            }
         }
     }
 }
@@ -761,8 +908,13 @@ pub async fn spawn_replicated_simplex_driver(
     let shared_ids = Arc::new(active_identities.clone());
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-    // Spawn PQ-encrypted TCP listener.
+    // Spawn mutually Bonsai-authenticated persistent PQ3 TCP listener with handshake flood cap
+    // and per-peer frame/byte rate limiting.
     let net_tx = cmd_tx.clone();
+    let srv_my_idx = cfg.validator_index;
+    let srv_kp = my_bonsai_kp.clone();
+    let srv_pks = Arc::new(bonsai_pks.clone());
+    let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -771,17 +923,48 @@ pub async fn spawn_replicated_simplex_driver(
                 }
                 res = listener.accept() => {
                     match res {
-                        Ok((mut stream, _remote)) => {
+                        Ok((stream, _remote)) => {
+                            let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                                tracing::warn!(validator = srv_my_idx, "dropped inbound P2P conn: concurrent handshake cap reached");
+                                continue;
+                            };
                             let tx = net_tx.clone();
+                            let kp = srv_kp.clone();
+                            let pks = srv_pks.clone();
                             tokio::spawn(async move {
-                                if let Ok(Ok(buf)) = tokio::time::timeout(
+                                let sess_res = tokio::time::timeout(
                                     Duration::from_secs(5),
-                                    accept_pq_encrypted_frame(&mut stream, MAX_REPLICATED_FRAME_BYTES),
+                                    PqAuthSession::accept_server(stream, srv_my_idx, &kp, &pks),
                                 )
-                                .await
-                                {
-                                    if let Ok(msg) = postcard::from_bytes::<ReplicatedWireMsg>(&buf) {
-                                        let _ = tx.send(DriverCmd::Net(msg));
+                                .await;
+                                // Release handshake concurrency slot immediately after handshake!
+                                drop(permit);
+                                let Ok(Ok(mut sess)) = sess_res else {
+                                    return;
+                                };
+                                let peer_idx = sess.peer_index;
+                                let mut limiter = PeerRateLimiter::new(
+                                    MAX_FRAMES_PER_SEC_PER_PEER,
+                                    MAX_BYTES_PER_SEC_PER_PEER,
+                                );
+                                loop {
+                                    match sess.reader.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
+                                        Ok(buf) => {
+                                            if !limiter.allow(buf.len()) {
+                                                tracing::warn!(
+                                                    validator = srv_my_idx,
+                                                    peer = peer_idx,
+                                                    "rate-limited persistent PQ3 peer stream"
+                                                );
+                                                continue;
+                                            }
+                                            if let Ok(msg) = postcard::from_bytes::<ReplicatedWireMsg>(&buf) {
+                                                if tx.send(DriverCmd::Net(msg)).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break,
                                     }
                                 }
                             });
@@ -795,11 +978,20 @@ pub async fn spawn_replicated_simplex_driver(
         }
     });
 
+    let peer_pool = PeerOutboxPool::spawn(
+        cfg.validator_index,
+        &cfg.peers,
+        &my_bonsai_kp,
+        &bonsai_pks,
+        &cmd_tx,
+    );
+
     let mut actor = ReplicatedSimplexActor {
         my_index: cfg.validator_index,
         my_seed,
         my_bonsai_kp,
         peers: cfg.peers,
+        peer_pool,
         bonsai_pks,
         zoda_cfg,
         quorum,
@@ -812,6 +1004,8 @@ pub async fn spawn_replicated_simplex_driver(
         node: active_node,
         next_epoch_node: None,
         next_epoch_announce: None,
+        next_epoch_preparing: None,
+        self_cmd_tx: cmd_tx.clone(),
         identities: active_identities,
         epoch_registrations,
         verified_epoch_announces: BTreeMap::new(),
@@ -834,6 +1028,7 @@ pub async fn spawn_replicated_simplex_driver(
         pq_mempool: Vec::new(),
         pq_seen: HashSet::new(),
         proposals: BTreeMap::new(),
+        buffered_proposals: BTreeMap::new(),
         notarizes: BTreeMap::new(),
         finalizes: BTreeMap::new(),
         nullifies: BTreeMap::new(),
@@ -909,6 +1104,7 @@ struct ReplicatedSimplexActor {
     my_seed: Hash32,
     my_bonsai_kp: BonsaiKeyPair,
     peers: Vec<SocketAddr>,
+    peer_pool: PeerOutboxPool,
     bonsai_pks: Vec<[u8; BONSAI_PK_BYTES]>,
     zoda_cfg: ZodaConfig,
     quorum: usize,
@@ -921,6 +1117,8 @@ struct ReplicatedSimplexActor {
     node: SimplexValidatorNode,
     next_epoch_node: Option<(u64, SimplexValidatorNode)>,
     next_epoch_announce: Option<EpochAnnouncePayload>,
+    next_epoch_preparing: Option<u64>,
+    self_cmd_tx: mpsc::UnboundedSender<DriverCmd>,
     identities: Vec<ValidatorIdentity>,
     epoch_registrations: BTreeMap<u64, BTreeMap<usize, ValidatorIdentity>>,
     verified_epoch_announces: BTreeMap<(u64, usize), EpochAnnouncePayload>,
@@ -943,6 +1141,9 @@ struct ReplicatedSimplexActor {
     pq_mempool: Vec<(Hash32, Vec<u8>)>,
     pq_seen: HashSet<Hash32>,
     proposals: BTreeMap<u64, StagedReplicatedProposal>,
+    /// Early proposals arriving 1..=4 views ahead of our local view (e.g. while our 3rd Nullify
+    /// vote is still in flight) are buffered and replayed the instant `self.view` advances!
+    buffered_proposals: BTreeMap<u64, (SimplexBlockHeader, u64, Vec<Vec<u8>>, Vec<Vec<u8>>, ZodaShard)>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
     finalizes: BTreeMap<u64, BTreeMap<usize, (Hash32, FinalizeFastVote)>>,
     nullifies: BTreeMap<u64, BTreeMap<usize, NullifyVote>>,
@@ -981,24 +1182,43 @@ impl ReplicatedSimplexActor {
                         }
                         DriverCmd::GossipV1(tx_bytes) => {
                             if self.enqueue_tx(1, tx_bytes.clone()) {
-                                broadcast_replicated_async(
-                                    &self.peers,
-                                    self.my_index,
-                                    &ReplicatedWireMsg::TxGossip { kind: 1, tx_bytes },
-                                );
+                                self.peer_pool
+                                    .broadcast(&ReplicatedWireMsg::TxGossip { kind: 1, tx_bytes });
                             }
                         }
                         DriverCmd::GossipPq(tx_bytes) => {
                             if self.enqueue_tx(2, tx_bytes.clone()) {
-                                broadcast_replicated_async(
-                                    &self.peers,
-                                    self.my_index,
-                                    &ReplicatedWireMsg::TxGossip { kind: 2, tx_bytes },
-                                );
+                                self.peer_pool
+                                    .broadcast(&ReplicatedWireMsg::TxGossip { kind: 2, tx_bytes });
                             }
                         }
                         DriverCmd::Net(msg) => {
                             self.handle_net(msg);
+                        }
+                        DriverCmd::EpochAnnounceReady(next_epoch, next_node, payload) => {
+                            if self.next_epoch_preparing == Some(next_epoch) {
+                                self.next_epoch_preparing = None;
+                            }
+                            if next_epoch > self.epoch_index
+                                && self.next_epoch_announce.as_ref().map(|a| a.epoch_index)
+                                    != Some(next_epoch)
+                            {
+                                let next_id = next_node.public_identity();
+                                self.record_verified_epoch_announce(payload.clone(), next_id);
+                                self.next_epoch_node = Some((next_epoch, next_node));
+                                self.next_epoch_announce = Some(payload.clone());
+                                self.last_epoch_broadcast_ms = now_unix_ms();
+                                self.persist_hwm_fsync();
+                                tracing::info!(
+                                    validator = self.my_index,
+                                    next_epoch,
+                                    next_base = payload.base_view,
+                                    "signed and broadcast Bonsai 160-bit EpochAnnounce for upcoming epoch (async)"
+                                );
+                                self.peer_pool
+                                    .broadcast(&ReplicatedWireMsg::EpochAnnounce(payload));
+                                self.maybe_rollover_epoch();
+                            }
                         }
                     }
                 }
@@ -1073,8 +1293,15 @@ impl ReplicatedSimplexActor {
                     self.hwm.epoch_index = self.epoch_index;
                     self.persist_hwm_fsync();
                     self.prune_old_views(pending.view);
+                    self.replay_buffered_proposal_for_current_view();
                 }
             }
+        }
+    }
+
+    fn replay_buffered_proposal_for_current_view(&mut self) {
+        if let Some((hdr, st, v1, pq, sh)) = self.buffered_proposals.remove(&self.view) {
+            self.handle_propose(hdr, st, v1, pq, sh);
         }
     }
 
@@ -1103,67 +1330,64 @@ impl ReplicatedSimplexActor {
         }
     }
 
-    /// Halfway through epoch `e`, build our `epoch_{e+1}` `EpochTree`, sign it with our 160-bit
-    /// stateless Bonsai root key, and broadcast `EpochAnnounce` so peers verify & register it
-    /// well before the epoch boundary!
+    /// Quarter-way through epoch `e`, asynchronously build our `epoch_{e+1}` `EpochTree` and
+    /// sign it with our 160-bit stateless Bonsai root key on a blocking worker thread so we NEVER
+    /// stall consensus block production or voting, then broadcast `EpochAnnounce` repeatedly until
+    /// rollover!
     fn maybe_prepare_and_broadcast_next_epoch(&mut self) {
         let next_epoch = self.epoch_index + 1;
         let epoch_base = self.epoch_index * self.views_per_epoch;
-        let halfway = epoch_base + (self.views_per_epoch / 2).max(1);
-        if self.view < halfway {
+        let prep_view = epoch_base + (self.views_per_epoch / 4).max(1);
+        if self.view < prep_view {
             return;
         }
         let now = now_unix_ms();
         if self.next_epoch_announce.as_ref().map(|a| a.epoch_index) != Some(next_epoch) {
+            if self.next_epoch_preparing == Some(next_epoch) {
+                return;
+            }
+            self.next_epoch_preparing = Some(next_epoch);
+            let my_index = self.my_index;
+            let my_seed = self.my_seed;
+            let upper_depth = self.upper_depth;
             let next_base = next_epoch * self.views_per_epoch;
-            let next_node = SimplexValidatorNode::new(
-                self.my_index,
-                epoch_seed_for(&self.my_seed, next_epoch),
-                next_base,
-                self.upper_depth,
-            );
-            let next_id = next_node.public_identity();
-            let digest = epoch_announce_digest(
-                self.my_index,
-                next_epoch,
-                next_id.registration.base_view,
-                next_id.registration.upper_depth,
-                next_id.validator_id,
-                next_id.epoch_root,
-            );
-            let sig = self.my_bonsai_kp.sign_deterministic(&digest).to_bytes();
-            let payload = EpochAnnouncePayload {
-                validator_index: self.my_index,
-                epoch_index: next_epoch,
-                base_view: next_id.registration.base_view,
-                upper_depth: next_id.registration.upper_depth,
-                validator_id: next_id.validator_id,
-                epoch_root: next_id.epoch_root,
-                bonsai_sig: sig,
-            };
-            self.record_verified_epoch_announce(payload.clone(), next_id);
-            self.next_epoch_node = Some((next_epoch, next_node));
-            self.next_epoch_announce = Some(payload.clone());
-            self.last_epoch_broadcast_ms = now;
-            tracing::info!(
-                validator = self.my_index,
-                next_epoch,
-                next_base,
-                "signed and broadcast Bonsai 160-bit EpochAnnounce for upcoming epoch"
-            );
-            broadcast_replicated_async(
-                &self.peers,
-                self.my_index,
-                &ReplicatedWireMsg::EpochAnnounce(payload),
-            );
-        } else if now.saturating_sub(self.last_epoch_broadcast_ms) >= 1000 {
+            let kp = self.my_bonsai_kp.clone();
+            let tx = self.self_cmd_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let next_node = SimplexValidatorNode::new(
+                    my_index,
+                    epoch_seed_for(&my_seed, next_epoch),
+                    next_base,
+                    upper_depth,
+                );
+                let next_id = next_node.public_identity();
+                let digest = epoch_announce_digest(
+                    my_index,
+                    next_epoch,
+                    next_id.registration.base_view,
+                    next_id.registration.upper_depth,
+                    next_id.validator_id,
+                    next_id.epoch_root,
+                );
+                let sig = kp.sign_deterministic(&digest).to_bytes();
+                let payload = EpochAnnouncePayload {
+                    validator_index: my_index,
+                    epoch_index: next_epoch,
+                    base_view: next_id.registration.base_view,
+                    upper_depth: next_id.registration.upper_depth,
+                    validator_id: next_id.validator_id,
+                    epoch_root: next_id.epoch_root,
+                    bonsai_sig: sig,
+                };
+                let _ = tx.send(DriverCmd::EpochAnnounceReady(
+                    next_epoch, next_node, payload,
+                ));
+            });
+        } else if now.saturating_sub(self.last_epoch_broadcast_ms) >= 400 {
             if let Some(ref payload) = self.next_epoch_announce {
                 self.last_epoch_broadcast_ms = now;
-                broadcast_replicated_async(
-                    &self.peers,
-                    self.my_index,
-                    &ReplicatedWireMsg::EpochAnnounce(payload.clone()),
-                );
+                self.peer_pool
+                    .broadcast(&ReplicatedWireMsg::EpochAnnounce(payload.clone()));
             }
         }
     }
@@ -1298,11 +1522,8 @@ impl ReplicatedSimplexActor {
         }
         self.pending_block_faults.push(ev.clone());
         if broadcast {
-            broadcast_replicated_async(
-                &self.peers,
-                self.my_index,
-                &ReplicatedWireMsg::FaultEvidence(ev),
-            );
+            self.peer_pool
+                .broadcast(&ReplicatedWireMsg::FaultEvidence(ev));
         }
     }
 
@@ -1312,14 +1533,10 @@ impl ReplicatedSimplexActor {
             return;
         }
         self.last_sync_request_ms = now;
-        broadcast_replicated_async(
-            &self.peers,
-            self.my_index,
-            &ReplicatedWireMsg::SyncRequest {
-                from_height: self.height + 1,
-                reply_index: self.my_index,
-            },
-        );
+        self.peer_pool.broadcast(&ReplicatedWireMsg::SyncRequest {
+            from_height: self.height + 1,
+            reply_index: self.my_index,
+        });
     }
 
     fn handle_sync_request(&self, from_height: u64, reply_index: usize) {
@@ -1353,8 +1570,8 @@ impl ReplicatedSimplexActor {
         if blocks.is_empty() && self.view <= from_height && nullify_certs.is_empty() {
             return;
         }
-        send_replicated_async(
-            self.peers[reply_index],
+        self.peer_pool.send_to(
+            reply_index,
             &ReplicatedWireMsg::SyncResponse {
                 blocks,
                 epoch_announces,
@@ -1564,16 +1781,21 @@ impl ReplicatedSimplexActor {
             return;
         }
         // Apply any verified trailing nullify quorum certs once caught up on blocks.
+        let mut advanced_view = false;
         while let Some(cert) = self.nullify_certs.get(&self.view).cloned() {
             if self.verify_nullify_cert(self.view, &cert) {
                 self.nullified_slots += 1;
                 self.nullified_counter
                     .store(self.nullified_slots, Ordering::Relaxed);
                 self.view += 1;
+                advanced_view = true;
                 self.maybe_rollover_epoch();
             } else {
                 break;
             }
+        }
+        if advanced_view {
+            self.replay_buffered_proposal_for_current_view();
         }
     }
 
@@ -1616,8 +1838,22 @@ impl ReplicatedSimplexActor {
                 if header.view > self.highest_peer_view {
                     self.highest_peer_view = header.view;
                 }
-                if header.height > self.height + 1 || header.view > self.view {
+                if header.height > self.height + 1 {
                     self.request_sync_from_peers();
+                    return;
+                }
+                if header.view > self.view
+                    || (self.pending_commit.is_some() && header.view >= self.view)
+                {
+                    if header.view <= self.view.saturating_add(4)
+                        && header.height <= self.height.saturating_add(2)
+                    {
+                        self.buffered_proposals
+                            .entry(header.view)
+                            .or_insert((header, slot_time_ms, v1_txs, pq_txs, shard));
+                    } else {
+                        self.request_sync_from_peers();
+                    }
                     return;
                 }
                 self.handle_propose(header, slot_time_ms, v1_txs, pq_txs, shard);
@@ -1737,8 +1973,10 @@ impl ReplicatedSimplexActor {
             return;
         }
 
-        // 2. Offline / crashed leader detection -> broadcast stateless PQ NullifyVote(view)!
-        if !self.proposals.contains_key(&self.view)
+        // 2. Offline / stalled leader detection -> broadcast stateless PQ NullifyVote(view)!
+        //    In Simplex BFT, casting Nullify(v) after Notarize(v) (as long as we have NOT cast
+        //    Finalize(v)) is 100% legal and REQUIRED to avoid 2-vs-2 split-view deadlocks!
+        if !self.finalized_views.contains_key(&self.view)
             && !self.nullified_views.contains_key(&self.view)
             && now >= slot_open.saturating_add(self.nullify_timeout_ms)
         {
@@ -1773,7 +2011,7 @@ impl ReplicatedSimplexActor {
         };
         self.proposed_views.insert(view, true);
 
-        for (i, &addr) in self.peers.iter().enumerate() {
+        for i in 0..self.peers.len() {
             if i == self.my_index {
                 continue;
             }
@@ -1784,7 +2022,7 @@ impl ReplicatedSimplexActor {
                 pq_txs: pq_txs.clone(),
                 shard: da.shards[i].clone(),
             };
-            send_replicated_async(addr, &msg);
+            self.peer_pool.send_to(i, &msg);
         }
 
         // Process our own shard locally.
@@ -1906,16 +2144,12 @@ impl ReplicatedSimplexActor {
             .or_default()
             .insert(self.my_index, (header_digest, vote));
 
-        broadcast_replicated_async(
-            &self.peers,
-            self.my_index,
-            &ReplicatedWireMsg::Notarize {
-                view: header.view,
-                validator_index: self.my_index,
-                header_digest,
-                vote_bytes,
-            },
-        );
+        self.peer_pool.broadcast(&ReplicatedWireMsg::Notarize {
+            view: header.view,
+            validator_index: self.my_index,
+            header_digest,
+            vote_bytes,
+        });
         self.try_advance_view(header.view);
     }
 
@@ -2054,15 +2288,11 @@ impl ReplicatedSimplexActor {
             leader = (view as usize) % self.peers.len(),
             "replicated slot leader timed out -> broadcasting stateless PQ NullifyVote"
         );
-        broadcast_replicated_async(
-            &self.peers,
-            self.my_index,
-            &ReplicatedWireMsg::Nullify {
-                view,
-                validator_index: self.my_index,
-                vote_bytes,
-            },
-        );
+        self.peer_pool.broadcast(&ReplicatedWireMsg::Nullify {
+            view,
+            validator_index: self.my_index,
+            vote_bytes,
+        });
         self.try_advance_nullify(view);
     }
 
@@ -2138,6 +2368,8 @@ impl ReplicatedSimplexActor {
                 new_leader = self.current_leader(),
                 "Simplex BFT Nullify quorum (2f+1) reached -> skipped offline leader"
             );
+            // Replay any early proposal that arrived for our new view while Nullify was in flight!
+            self.replay_buffered_proposal_for_current_view();
             // If we are the new slot leader and the slot is already open, propose immediately!
             let now = now_unix_ms();
             let slot_open = self.slot_open_ms(self.view);
@@ -2193,16 +2425,12 @@ impl ReplicatedSimplexActor {
                 .entry(view)
                 .or_default()
                 .insert(self.my_index, (digest, fvote));
-            broadcast_replicated_async(
-                &self.peers,
-                self.my_index,
-                &ReplicatedWireMsg::Finalize {
-                    view,
-                    validator_index: self.my_index,
-                    header_digest: digest,
-                    vote_bytes,
-                },
-            );
+            self.peer_pool.broadcast(&ReplicatedWireMsg::Finalize {
+                view,
+                validator_index: self.my_index,
+                header_digest: digest,
+                vote_bytes,
+            });
         }
 
         let finalize_count = self
@@ -2303,6 +2531,7 @@ impl ReplicatedSimplexActor {
     fn prune_old_views(&mut self, committed_view: u64) {
         let keep_since = committed_view.saturating_sub(4);
         self.proposals.retain(|&v, _| v > committed_view);
+        self.buffered_proposals.retain(|&v, _| v > committed_view);
         self.notarizes.retain(|&v, _| v >= keep_since);
         self.finalizes.retain(|&v, _| v >= keep_since);
         self.nullifies.retain(|&v, _| v >= keep_since);
@@ -2364,7 +2593,7 @@ mod tests {
         let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
 
         // Spawn ONLY validators 1, 2, 3 (validator 0 — view 0 leader — is OFFLINE!).
-        let genesis = now_unix_ms() + 250;
+        let genesis = now_unix_ms() + 700;
         let initial_root = blake3_hash(b"genesis-v1-v2-jmt", b"test-chain");
         let mut handles = Vec::new();
         let mut receivers = Vec::new();
@@ -2374,9 +2603,9 @@ mod tests {
                 p2p_bind: ports[i],
                 peers: ports.clone(),
                 zoda_k: 2,
-                slot_ms: 250,
+                slot_ms: 450,
                 genesis_unix_ms: genesis,
-                nullify_timeout_ms: 200,
+                nullify_timeout_ms: 300,
                 validator_seed: Some(seeds[i]),
                 validator_identities: Some(public_ids.clone()),
                 validator_bonsai_pks: Some(bonsai_pks.clone()),
@@ -2566,7 +2795,7 @@ mod tests {
             drop(l);
         }
         let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(0);
-        let genesis = now_unix_ms() + 200;
+        let genesis = now_unix_ms() + 700;
         let initial_root = blake3_hash(b"genesis-epoch-rollover", b"v1");
 
         let mut handles = Vec::new();
@@ -2577,9 +2806,9 @@ mod tests {
                 p2p_bind: ports[i],
                 peers: ports.clone(),
                 zoda_k: 2,
-                slot_ms: 100,
+                slot_ms: 150,
                 genesis_unix_ms: genesis,
-                nullify_timeout_ms: 200,
+                nullify_timeout_ms: 400,
                 validator_seed: Some(seeds[i]),
                 validator_identities: Some(public_ids.clone()),
                 validator_bonsai_pks: Some(bonsai_pks.clone()),

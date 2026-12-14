@@ -11,6 +11,7 @@ mod mainnet4;
 mod migrate2;
 mod reset_halt_bit;
 mod simple;
+pub mod simplex_upgrade;
 mod testnet72;
 mod testnet74;
 mod testnet76;
@@ -88,6 +89,9 @@ pub enum Migration {
     /// No-op migration
     /// - Resets halt bit and produces new genesis without state changes
     NoOp,
+    /// Continuous-height in-place upgrade for Penumbra v2 Simplex BFT nodes
+    /// (also supports Penumbra v1 -> v2 Simplex transition without genesis reset).
+    SimplexUpgrade,
 }
 
 impl Migration {
@@ -221,6 +225,19 @@ impl Migration {
                     .run(pd_home.clone(), comet_home.clone(), genesis_start)
                     .await?;
                 // Early return since the new framework handles genesis generation.
+                return Ok(());
+            }
+            Migration::SimplexUpgrade => {
+                let app_version = if !params.is_empty() && !params[0].is_empty() {
+                    Some(
+                        params[0]
+                            .parse::<u64>()
+                            .context("app_version must be a valid u64")?,
+                    )
+                } else {
+                    None
+                };
+                simplex_upgrade::migrate(storage, pd_home, app_version, force).await?;
                 return Ok(());
             }
             // We keep historical migrations around for now, this will help inform an abstracted

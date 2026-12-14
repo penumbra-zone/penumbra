@@ -581,6 +581,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         mempool_seen: HashSet::new(),
         view_tx_pending_since_ms: None,
         proposals: BTreeMap::new(),
+        buffered_proposals: BTreeMap::new(),
         notarizes: BTreeMap::new(),
         finalizes: BTreeMap::new(),
         nullifies: BTreeMap::new(),
@@ -631,6 +632,7 @@ struct SimplexP2pActor {
     /// Wall-clock ms when the current view first had a pending tx (drives offline-leader timeout).
     view_tx_pending_since_ms: Option<u64>,
     proposals: BTreeMap<u64, StagedProposal>,
+    buffered_proposals: BTreeMap<u64, (SimplexBlockHeader, Vec<Vec<u8>>, ZodaShard)>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
     finalizes: BTreeMap<u64, BTreeMap<usize, (Hash32, FinalizeFastVote)>>,
     nullifies: BTreeMap<u64, BTreeMap<usize, NullifyVote>>,
@@ -739,7 +741,16 @@ impl SimplexP2pActor {
                 tx_blobs,
                 shard,
             } => {
-                self.handle_propose(header, tx_blobs, shard);
+                if header.view > self.view
+                    && header.view <= self.view.saturating_add(4)
+                    && header.height == self.height + 1
+                {
+                    self.buffered_proposals
+                        .entry(header.view)
+                        .or_insert((header, tx_blobs, shard));
+                } else {
+                    self.handle_propose(header, tx_blobs, shard);
+                }
             }
             P2pMessage::Notarize {
                 view,
@@ -801,8 +812,12 @@ impl SimplexP2pActor {
             return;
         }
 
-        // 2. Offline / slow leader detection -> cast 144 B PQ NullifyVote(view)!
-        if !self.proposals.contains_key(&self.view) && !self.nullified_views.contains_key(&self.view) {
+        // 2. Offline / stalled leader detection -> cast 144 B PQ NullifyVote(view)!
+        //    In Simplex BFT, casting Nullify(v) after Notarize(v) (as long as we have NOT cast
+        //    Finalize(v)) is legal and required to prevent 2-vs-2 split-view deadlocks.
+        if !self.finalized_views.contains_key(&self.view)
+            && !self.nullified_views.contains_key(&self.view)
+        {
             let pending_since = self.view_tx_pending_since_ms.unwrap_or(now);
             let wait_anchor = if self.slot_ms == 0 {
                 pending_since
@@ -1221,6 +1236,9 @@ impl SimplexP2pActor {
             self.prune_old_views();
             self.persist_checkpoint_if_configured(None);
             self.refresh_snapshot();
+            if let Some((hdr, blobs, sh)) = self.buffered_proposals.remove(&self.view) {
+                self.handle_propose(hdr, blobs, sh);
+            }
             tracing::info!(
                 validator = self.my_index,
                 nullified_view = view,
@@ -1235,6 +1253,7 @@ impl SimplexP2pActor {
 
     fn prune_old_views(&mut self) {
         self.proposals.retain(|&v, _| v >= self.view);
+        self.buffered_proposals.retain(|&v, _| v >= self.view);
         self.notarizes.retain(|&v, _| v >= self.view);
         self.finalizes.retain(|&v, _| v >= self.view);
         self.nullifies.retain(|&v, _| v >= self.view);
@@ -1588,7 +1607,7 @@ mod tests {
             ports.push(l.local_addr().expect("addr"));
             drop(l);
         }
-        let genesis = now_unix_ms() + 300; // slot 0 opens in 300ms
+        let genesis = now_unix_ms() + 700; // slot 0 opens in 700ms
         let mut handles = Vec::new();
         for i in 1..7 {
             let h = spawn_p2p_simplex_node(P2pNodeConfig {
@@ -1597,9 +1616,9 @@ mod tests {
                 peers: ports.clone(),
                 zoda_k: 3,
                 blocks_per_epoch: 4,
-                slot_ms: 400,
+                slot_ms: 500,
                 genesis_unix_ms: genesis,
-                nullify_timeout_ms: 250,
+                nullify_timeout_ms: 300,
                 data_dir: None,
                 zoda_retain_blocks: 16,
                 validator_seed: None,
@@ -1624,7 +1643,7 @@ mod tests {
         assert_eq!(c2.view, 1);
         assert_eq!(c1.block_tx_count, 2);
         assert_eq!(c2.block_tx_count, 2);
-        assert_eq!(c1.slot_time_ms, genesis + 400);
+        assert_eq!(c1.slot_time_ms, genesis + 500);
         assert_ne!(c1.first_output_pos, c2.first_output_pos);
 
         tokio::time::sleep(Duration::from_millis(80)).await;

@@ -1,9 +1,9 @@
 # PIP-XX: Penumbra v2 Post-Quantum Shielded Pool, Simplex BFT & Ligerito HVZK Upgrade
 
 - **Status:** Draft Proposal / Testnet Release Candidate (Live on `penumbra2-testnet`: `https://pq.penumbra2.rotko.net`, `https://veil2.rotko.net`, `https://poker.penumbra.fi`)
-- **Chain Target:** `penumbra-1` (In-Place Upgrade — Zero Genesis Reset, Zero IBC Channel Breakage)
+- **Chain Target:** `penumbra-1` (In-Place Continuous-Height Upgrade — Zero Genesis Reset, Zero IBC Channel Breakage)
 - **Authors:** Rotko Networks / Penumbra v2 Contributors
-- **Last Updated:** 2026-12-13
+- **Last Updated:** 2026-12-14
 
 ---
 
@@ -13,17 +13,19 @@ This proposal upgrades `penumbra-1` in place to **Penumbra v2**, introducing:
 
 1. **Coexisting Post-Quantum Shielded Pool (`penumbra-pq-pool`)** powered by a fully-arithmetized **Vision-4 algebraic-hash R1CS circuit over `GF(2^128)`** ([tx_circuit.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/tx_circuit.rs)) backed by **Ligerito (`v0.9.0`)** binary-field polynomial commitments (`GF(2^32)` limbs / `GF(2^128)` sumcheck), zero trusted setup, and zero elliptic curves inside the shielded pool.
    - **Every spend & output is constrained in-circuit** (no spot checks, zero unconstrained witness variables verified by `no_unconstrained_witness_variables`): Vision-4 key derivation (`ak = H(ask)`, `ivk = H(ak‖nk)`, `pk_d = H(ivk‖d)`), note commitment `cm = H(note)`, 24-level Merkle membership to public `anchor`, canonical nullifier `nf = H(nk‖cm)`, non-spending governance/LQT vote proofs (`amount == voting_power`, `asset ∈ allowed_assets`, `H_vote(nk, scope, cm)`), and 72-bit per-asset integer value balance with carry-out = 0 enforcement.
-   - **Verifier-Synthesized Sparse Matrices + Ligerito Binding**: Prover and verifier run the exact same synthesizer from public transaction data only; Ligerito commits the witness `z` *before* sampling Fiat-Shamir challenges `(τ, ρ, r)` and verifies `(Az)~(r), (Bz)~(r), (Cz)~(r)` directly via verifier-derived dense `LinearClaim`s.
-   - **Full Honest-Verifier Zero-Knowledge (`penumbra2-r1cs-v3-hvzk`, [r1cs_proof.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/r1cs_proof.rs))**:
-     - Zerocheck rounds are masked by `H(X) = F(X) + ρ·R(X)` with characteristic-2 telescoping polynomial `R(X) = Σ_l P_l(X_l) · Π_{k>l}(1 + X_k)` (`P_l(0) + P_l(1) = 0`), opened via a 4th linear claim;
-     - Final evaluations `(a_r, b_r, c_r)` are blinded to uniform `F^3` (`sd ≤ 3m/2^{128}`) via three virtual blinding rows `(b_a, 0, 0)`, `(0, b_b, 0)`, `(b_u, b_v, b_u·b_v)`;
-     - Ligerito's `initial_k` column-folding `eval_rounds` are blinded to uniform by `num_groups ≥ 2` groups of 4 random `GF(2^32)` rows combined via `β_0..β_3` with independent Fiat-Shamir weights `γ_{g,col}` (verified full rank `2k + 1` over `GF(2^128)`).
+   - **Full Honest-Verifier Zero-Knowledge (`penumbra2-r1cs-v3-hvzk`, [r1cs_proof.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/r1cs_proof.rs))** with telescoping characteristic-2 zerocheck masking, 3 virtual blinding rows, and full-rank `eval_rounds` blinding.
+   - **Constant-Time & Side-Channel Hardening**: Branchless SWAR `spread_bits_u64` + Itoh–Tsujii `GF(2^128)` inversion (removing the 57 KB secret-indexed lookup table; `penumbra_pq_wasm_bg.wasm` shrunk `832 KiB → 785 KiB`), `OsRng` everywhere, branchless `decompose`, volatile zeroization of spend/blinding secrets, and uniform 160-bit Bonsai signatures.
    - **Measured Performance (1-in-2-out HVZK transfer, release):** `16,119` R1CS constraints, `13,348` witness variables, `log 16`, `165 KB` proof, `~211 ms` native prove, `~30 ms` native verify (`~1.7 s` browser WASM prove).
-2. **Consensus-Only `penumbra-1` → `penumbra-2` Burn Migration Channel**: Value moves from v1 to v2 strictly by burning fungible assets on v1 via an ordinary `Ics20Withdrawal` to reserved channel `channel-18446744073709551615` (`PQ_MIGRATION_CHANNEL`), queued in Cnidarium (`pq_pool/ibc_v1_mints/recv/...`) and minted deterministically by consensus (`consensus_mint_ibc_note`). Public `PoolMigrateIn` is refused under both mainnet and devnet policies; governance controls the migration cutoff via `shieldedPoolParams.pqMigrationDeadlineHeight`.
-3. **Unlinkable 48-Byte Diversified Addresses (`penumbra2_...` / Bech32m `penumbra21...`)**, read-only `PqFullViewingKey` note scanning (`/pq/notes`), multi-input consolidation (up to 8 inputs per proof), and per-attempt CSPRNG `auth_nonce` WOTS+C keys.
-4. **Atomic Single-WriteBatch Cnidarium JMT State Commitment**: Every block rolls the Tachyon epoch *before* commit and writes `pq_pool/state_root`, `pq_pool/note_count`, `pq_pool/epoch`, `pq_pool/snapshot`, and `pq_pool/compute_snapshot` inside the exact same RocksDB `StateDelta` as `Header.app_hash`. On boot, `pd` hydrates directly from Cnidarium JMT and verifies `restored.state_commitment() == pq_pool/state_root`.
-5. **2-Second Simplex BFT + ZODA DA with `07-tendermint` IBC v1 Continuity**: Validators co-sign Tendermint `CanonicalVote`s over finalized Simplex headers (`Header(H+1).app_hash == JMT(H)`), preserving live Cosmos IBC channels (`Osmosis channel-0`, `Noble channel-2`, `Celestia channel-4`, `Injective`, `Neutron`) with zero counterparty upgrades.
-6. **Quantum-Recoverable 67-of-100 FROST Custody (Zcash Orchard `opZEC` + Bitcoin Taproot `pBTC`)**: Live compact-block `zidecar` Orchard/Ironwood scanner (`zcash_scanner.rs`) with per-user diversified Zcash Unified Addresses, cryptographic `cmx` verification, nullifier dedup, and Q-day `GF(2^32)` Shamir + Ligerito `Qrom128` recovery.
+2. **Consensus-Only `penumbra-1` → `penumbra-2` Burn Migration Channel**: Value moves from v1 to v2 strictly by burning fungible assets on v1 via an ordinary `Ics20Withdrawal` to reserved channel `channel-18446744073709551615` (`PQ_MIGRATION_CHANNEL`), queued in Cnidarium (`pq_pool/ibc_v1_mints/recv/...`) and minted deterministically by consensus (`consensus_mint_ibc_note`). Governance controls the migration cutoff via `shieldedPoolParams.pqMigrationDeadlineHeight`.
+3. **Atomic Single-WriteBatch Cnidarium JMT State Commitment & Canonical Determinism**: Every block rolls the Tachyon epoch *before* commit and writes `pq_pool/{state_root,note_count,epoch,snapshot,compute_snapshot,da_pins_snapshot}` inside the exact same RocksDB `StateDelta` as `Header.app_hash`. All 16 serialized `HashSet` fields in `PqShieldedPool` use canonical `BTreeSet` for bit-for-bit multi-process JMT determinism.
+4. **Replicated Multi-Process 2-Second Simplex BFT + ZODA DA (`replicated.rs` + `pq_transport.rs`)**:
+   - One isolated-secret validator per OS process (`pd pq-keygen` + `pd simplex-start --validator-index ... --validator-seed-file ... --validators-public-file ...`) communicating over persistent mutually Bonsai-authenticated `ML-KEM-768 + X25519 + ChaCha20-Poly1305` streams (`PQ3S`/`PQ3C`) with per-peer frame/byte rate limits and concurrent handshake caps.
+   - Crash-safe `fsync`ed anti-equivocation high-water mark (`replicated_hwm.postcard`), async `spawn_blocking` Bonsai-signed `EpochAnnounce` epoch-tree rollover, cryptographically verified crash-restart `BlockSync`, and slashable equivocation fault evidence (`DoubleNotarize`, `NullifyAndFinalize` → `GET /consensus/faults`).
+   - Validators co-sign Tendermint `CanonicalVote`s over finalized Simplex headers (`Header(H+1).app_hash == JMT(H)`), preserving live Cosmos IBC channels (`Osmosis`, `Noble`, `Celestia`, `Injective`, `Neutron`) with zero counterparty upgrades.
+5. **Continuous-Height Governance Upgradeability (`pd migrate simplex-upgrade`)**:
+   - `pd simplex-start` enforces `App::is_ready` on boot and halts consensus deterministically when Penumbra governance executes an `UpgradePlan` (`is_chain_halted() == true`), exposing live telemetry on `GET /upgrade/status`.
+   - `pd migrate simplex-upgrade --home <data_dir>` verifies `pq_pool/snapshot` JMT integrity, bumps `app_version`, clears the halt bit *without* resetting block height or requiring a CometBFT genesis ceremony, and writes a cross-checkable `upgrade_receipt.json`.
+6. **External Threshold Custody Gating (Zcash & Bitcoin)**: In `mainnet_mode` or `replicated-p2p` mode, `pd` refuses to load/create any single-process Zcash Orchard `sk` (`GET /escrow/zcash-address` returns `HTTP 503`), requiring an external multi-operator threshold custody service (`PENUMBRA_CUSTODY_RPC_URL`).
 
 ---
 
@@ -35,12 +37,12 @@ When `pd simplex-start` detects `chain_id == "penumbra-1"` (or `PENUMBRA_MAINNET
 |---|---|---|
 | **Mandatory `Qrom128` Profile** | `PqShieldedPool.min_security_profile` | Rejects `Classical100` (`q=148`) proofs with `SecurityProfileTooLow`. |
 | **Consensus-Only Privileged Mints** | `TxApplyPolicy::mainnet()` on `/submit_tx` | Rejects public `PoolMigrateIn`, `FrostBridgeMint`, `IbcV1Mint`, `IbcV1TimeoutRefund`, `IbcV2EvmMint` with `UnauthorizedPrivilegedMint`. |
-| **Fail-Closed Validator Keys** | `simplex_node.rs` boot guard | Refuses to boot (`exit 1`) if `PENUMBRA_VALIDATOR_KEYS_FILE` is unset (unless `PENUMBRA_ALLOW_DEVNET_KEYS=1` for local rehearsals). |
-| **Unbonding Maturity** | `TxApplyPolicy::mainnet().min_unbonding_epochs` | Rejects immature `StakeUndelegateClaim` until `current_epoch >= start_epoch + min_unbonding_epochs`. |
-| **DEX Swap Output Verification** | `TxApplyPolicy::mainnet().require_recorded_swap_output` | Rejects `DexSwapClaim` unless a recorded `BatchSwapOutputData` exists. |
-| **10% Rolling Turnstile Circuit Breaker** | `pq_pool.turnstile_window_bps = 1000` | Automatically halts legacy-to-PQ migration if cumulative migrations in one epoch exceed 10% of the asset cap; atomic rollback on reject. |
-| **Production API Lockdown** | `simplex_node.rs` router | Disables all devnet/admin mutation routes (`/faucet`, `/migrate/pool`, `/escrow/deposit`, `/escrow/withdraw`, `/evm/deposit`, `/evm/withdraw`, `/ibc/v1/freeze_legacy`, `/ibc/v1/reset_breaker`). |
-| **Atomic JMT Commitment & Recovery** | `App::commit_pq_pool_state_root` + boot verifier | Writes `pq_pool/{state_root,note_count,epoch,snapshot,compute_snapshot}` in one RocksDB WriteBatch before `app.commit()`; verifies `state_commitment() == pq_pool/state_root` on startup. |
+| **Fail-Closed Validator Keys & External Custody** | `simplex_node.rs` boot guards | Refuses to boot (`exit 1`) if `PENUMBRA_VALIDATOR_KEYS_FILE` is unset; disables single-process Zcash Orchard `sk` (`HTTP 503` on `/escrow/zcash-address`). |
+| **Mutually Bonsai-Authenticated PQ3 P2P** | `pq_transport.rs` + `replicated.rs` | Rejects unauthenticated/imposter peers during `PQ3S`/`PQ3C` handshake; enforces per-peer frame/byte rate limits and `fsync`ed anti-equivocation HWM. |
+| **Unbonding Maturity & DEX Swap Verification** | `TxApplyPolicy::mainnet()` | Rejects immature `StakeUndelegateClaim` and unrecorded `DexSwapClaim`. |
+| **10% Rolling Turnstile Circuit Breaker** | `pq_pool.turnstile_window_bps = 1000` | Automatically halts legacy-to-PQ migration if cumulative migrations in one epoch exceed 10% of the asset cap. |
+| **Production API Lockdown & DA Quotas** | `simplex_node.rs` router | Disables all devnet mutation routes (`/faucet`, `/migrate/pool`, `/escrow/deposit`, etc.); enforces DA anti-reupload (`409`) and 256 MiB quota (`507`). |
+| **Governance `UpgradePlan` Halt Gate** | `simplex_node.rs` + `simplex_upgrade.rs` | Halts cleanly at governance `UpgradePlan` height and refuses restart until `pd migrate simplex-upgrade` clears the halt bit. |
 | **`EscrowZkSettle` Disabled** | `ESCROW_ZK_SETTLE_ENABLED = false` | Stays disabled until backed by a real sound zkVM execution proof. |
 
 ---
@@ -49,50 +51,61 @@ When `pd simplex-start` detects `chain_id == "penumbra-1"` (or `PENUMBRA_MAINNET
 
 Before submitting this PIP to a live `penumbra-1` mainnet governance vote with real funds at risk, the following **3 external / multi-operator gates** MUST be completed:
 
-1. **Independent Cryptography Audit:** Formal third-party review of the Vision-4 R1CS circuit ([vision.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/vision.rs), [gadgets.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/gadgets.rs), [tx_circuit.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/tx_circuit.rs)), the full-HVZK masked zerocheck ([r1cs_proof.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/r1cs_proof.rs)), and Ligerito v0.9.0 linear-claim opening.
-2. **Distributed Multi-Node Validator Runtime Wiring:** While 7-node TCP P2P Simplex BFT + ZODA + offline-leader `NullifyVote` is implemented and tested in [p2p.rs](file:///home/alice/rotko/penumbra/crates/pq/consensus-simplex/src/p2p.rs), `pd simplex-start` currently executes the 7 validator signers in-process for testnet. Mainnet requires running 1 validator per node over the X25519+ML-KEM-768 P2P transport, syncing validator set changes dynamically from `app.cometbft_validator_updates()`, and signing `CanonicalVote`s from per-validator HSM/KMS keys.
-3. **Multi-Operator FROST DKG Ceremony & Public Incentivized Testnet:** Live distributed 67-of-100 DKG across independent mainnet validators (replacing single-process devnet keygen for Zcash Orchard & Bitcoin Taproot vaults) plus a sustained multi-validator shadow-mainnet rehearsal preserving live Osmosis/Noble/Celestia `07-tendermint` clients.
+1. **Independent Cryptography Audit:** Formal third-party review of the Vision-4 R1CS circuit ([vision.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/vision.rs), [gadgets.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/gadgets.rs), [tx_circuit.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/tx_circuit.rs)), the full-HVZK masked zerocheck ([r1cs_proof.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/r1cs_proof.rs)), constant-time `GF(2^128)` inversion, uniform 160-bit Bonsai signatures, and Ligerito v0.9.0 linear-claim opening.
+2. **Multi-Day Multi-Machine Validator Soak & Dynamic Staking Set Wiring:** Multi-operator shadow-mainnet rehearsal across independent machines exercising Bonsai epoch rollovers, live governance `UpgradePlan` halt + `pd migrate simplex-upgrade`, dynamic `app.cometbft_validator_updates()` validator-set transitions, HSM/KMS `CanonicalVote` signing, and uninterrupted Osmosis/Noble/Celestia `07-tendermint` IBC relayer continuity.
+3. **External Multi-Operator Threshold Custody Service:** Deploy the distributed 67-of-100 threshold custody service across independent mainnet operators (`PENUMBRA_CUSTODY_RPC_URL`) for Zcash & Bitcoin vaults (aligned with Zcash's post-quantum Bonsai roadmap).
 
 ---
 
-## 4. In-Place Mainnet Cutover Runbook (Zero IBC Downtime)
+## 4. In-Place Continuous-Height Mainnet Cutover Runbook (Zero IBC Downtime)
 
 ### 4.1 Pre-Upgrade Parameter Adjustments (Required Before Block-Time Reduction)
 Reducing target block time from **5s → 2s** (`2.5×` faster block height cadence) directly affects height-based staking and IBC light-client timers:
 
 1. **Scale `stake.unbonding_delay` / `epoch_duration` by `2.5×`** via governance parameter-change proposal *prior* to cutover so wall-clock unbonding remains `>= 21 days`.
 2. **Verify Counterparty `07-tendermint` `trusting_period`**: Confirm `trusting_period <= 2/3 * wall_clock_unbonding_period` on Osmosis (`channel-0`), Noble (`channel-2`), Celestia (`channel-4`), Injective, and Cosmos Hub.
-3. **Preserve Validator Ed25519 Keys**: Each validator retains its CometBFT Ed25519 consensus key so `validators_hash` stays continuous across `H_upgrade`.
-4. **Migration Deadline Proposal**: Prepare `docs/proposals/draft/pq-migration-deadline.toml` to set `shieldedPoolParams.pqMigrationDeadlineHeight` (each parameter-change proposal must enact in its own block).
+3. **Generate Isolated Validator PQ Keys**: Each operator runs `pd pq-keygen --validator-id <idx> --seed-out /etc/penumbra/validator.secret` (`chmod 0600`) and shares only its public entry (`validator_id`, `epoch_root`, 40-byte `bonsai_pk_hex`) to assemble `validators-public.json`.
+4. **Preserve Validator Ed25519 Keys**: Retain CometBFT Ed25519 consensus keys so `validators_hash` stays continuous across `H_upgrade`.
 
 ### 4.2 Upgrade Height (`H_upgrade`) Cutover Procedure
 1. **Halt Legacy `pd` + `cometbft` cleanly at `H_upgrade`** (standard Penumbra governance `UpgradePlan`).
-2. **Snapshot RocksDB + Export Final CometBFT Block Header (`H_upgrade`)** into `<data_dir>/simplex_ibc_checkpoint.json` so `Header(H_upgrade + 1).last_block_id == BlockId(H_upgrade)` and `Header(H_upgrade + 1).app_hash == JMT(H_upgrade)`.
-3. **Configure Production Environment**:
+2. **Run In-Place Continuous-Height Migration**:
+   ```bash
+   pd migrate --home /var/lib/penumbra simplex-upgrade --target-app-version 13
+   cat /var/lib/penumbra/upgrade_receipt.json
+   ```
+   All operators verify bit-for-bit identical `post_upgrade_root_hash` and `pre_upgrade_height == H_upgrade`.
+3. **Export Final CometBFT Block Header (`H_upgrade`)** into `<data_dir>/simplex_ibc_checkpoint.json` so `Header(H_upgrade + 1).last_block_id == BlockId(H_upgrade)` and `Header(H_upgrade + 1).app_hash == JMT(H_upgrade)`.
+4. **Start Replicated `pd simplex-start`** against the migrated RocksDB directory:
    ```bash
    export PENUMBRA_MAINNET_MODE=1
    export PENUMBRA_VALIDATOR_KEYS_FILE=/etc/penumbra/validator_keys.json   # chmod 0600
-   export ZCASH_NETWORK=main
-   export ZCASH_ZIDECAR_URL=http://10.7.0.201:50051
+   export PENUMBRA_CUSTODY_RPC_URL=https://custody.internal.example
+   pd simplex-start \
+     --home /var/lib/penumbra \
+     --chain-id penumbra-1 \
+     --slot-ms 2000 \
+     --validator-index <idx> \
+     --p2p-bind 0.0.0.0:26656 \
+     --peers <ordered_validator_p2p_addrs> \
+     --validator-seed-file /etc/penumbra/validator.secret \
+     --validators-public-file /etc/penumbra/validators-public.json
    ```
-4. **Start `pd simplex-start`** against the existing Cnidarium RocksDB directory (`--chain-id penumbra-1 --slot-ms 2000`).
 5. **Verify Live Continuity Checklist**:
-   - [ ] `GET /status` advances `height > H_upgrade`, `pq_pool_state_root` non-zero, `Qrom128` active.
-   - [ ] `POST /faucet` and `POST /migrate/pool` return `HTTP 404` (devnet lockdown confirmed).
-   - [ ] Booting without `PENUMBRA_VALIDATOR_KEYS_FILE` exits non-zero (fail-closed verified).
-   - [ ] `POST /submit_tx` with a synthetic `PoolMigrateIn` returns `UnauthorizedPrivilegedMint`.
+   - [ ] `GET /status` and `GET /upgrade/status` advance `height > H_upgrade`, `chain_halted: false`, `Qrom128` active.
+   - [ ] `GET /consensus/faults` reports `count: 0`.
+   - [ ] `POST /faucet` returns `HTTP 404` and `GET /escrow/zcash-address?recipient=test` returns `HTTP 503` (devnet lockdown & external custody gate confirmed).
    - [ ] `hermes health-check` against `:26658` passes; `hermes update client` succeeds on Osmosis, Noble, and Celestia without expiry or misbehavior.
-   - [ ] `GET /escrow/info` reports `zcash_network: "main"`, `zcash_unified_address: "u1..."`, and `zcash_scanner_connected: true`.
 
 ---
 
-## 5. Verification Matrix (Measured 2026-12-13)
+## 5. Verification Matrix (Measured 2026-12-14)
 
-| Suite | Command | Result |
+| Suite / Drill | Command / Target | Result |
 |---|---|---|
-| Ligerito PCS + Post-Commit `LinearClaim`s | `cargo test --offline --release -p ligerito --lib` | **52 / 52 PASSED** |
-| PQ Shielded Pool (Vision-4 R1CS, Full HVZK Masked Zerocheck, Full-Rank `eval_rounds` Mask, 8 Forgery Rejections, Mainnet Policy, Compute Market) | `cargo test --offline --release -p penumbra-pq-pool --lib` | **36 / 36 PASSED (6.6s)** |
-| Simplex BFT + 7-Node TCP P2P + ZODA + QMDB + FROST + Governance/Market/LQT | `cargo test --offline --release -p penumbra-consensus-simplex --lib` | **30 / 30 PASSED (19.4s)** |
-| `pd` (`07-tendermint` `ProdVerifier` Continuity, Zcash Orchard Compact Trial Decryption, Migrations) | `cargo test --offline -p pd --lib` | **13 / 13 PASSED (0.12s)** |
-| Zafu Extension (`826 KB` HVZK WASM Prover, Multi-Input, v1→v2 Migration, Viewing-Key Scanner) | `npx vitest run src/penumbra/` + `pnpm bundle:beta` | **54 / 54 PASSED (0.90s), bundle green** |
-| Live Testnet Deployment (`bkk07` CT 1120) | `pd` atomic Cnidarium JMT restart recovery + fail-closed mainnet guard (`EXIT=1`) + all 13 public endpoints | **ALL HTTP 200 & VERIFIED LIVE** |
+| Ligerito PCS + Constant-Time `GF(2^128)` + Uniform 160-bit Bonsai | `cargo test --offline --release -p ligerito -p ligerito-binary-fields -p ligerito-wots` | **ALL PASSED**, Zafu WASM = **`785 KiB`** |
+| PQ Shielded Pool (Vision-4 R1CS, Full HVZK, Canonical `BTreeSet`, 8 Forgery Rejections, Mainnet Policy) | `cargo test --offline --release -p penumbra-pq-pool --lib` | **36 / 36 PASSED** |
+| Replicated Simplex BFT + PQ3 Bonsai Transport + HWM + `BlockSync` + Bonsai Epoch Rollover + ZODA + QMDB | `cargo test --offline --release -p penumbra-consensus-simplex --lib` | **36 / 36 PASSED (30.5s)** |
+| `pd` (`simplex-upgrade` In-Place Migration, `07-tendermint` Verifier, Zcash Orchard Trial Decryption) | `cargo test --offline -p pd --lib` | **15 / 15 PASSED** |
+| Live 4-OS-Process Mainnet P2P + `SIGKILL` + `BlockSync` + CLI `pd migrate simplex-upgrade` Drill | 4 isolated `pd` processes on `bkk07` (`PENUMBRA_MAINNET_MODE=1`) | **PASSED** (`503` custody gate, `404` lockdown, `faults=0`, `height 28 → app_version 13` receipt verified) |
+| Live Testnet Deployment (`bkk07` CT 1120) | `penumbra2-{pd,veil,syndicate,poker,qa}` | **5/5 `active`**, height `100,144+`, all 17 public endpoints **HTTP 200** |

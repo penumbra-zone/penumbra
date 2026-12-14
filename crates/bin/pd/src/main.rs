@@ -559,6 +559,25 @@ async fn main() -> anyhow::Result<()> {
                     .await
                     .context("failed to perform no-op migration")?;
                 }
+                Some(MigrateCommand::SimplexUpgrade { target_app_version }) => {
+                    tracing::info!(
+                        target_app_version,
+                        "performing continuous-height Penumbra v2 Simplex upgrade migration"
+                    );
+                    pd::migrate::Migration::SimplexUpgrade
+                        .migrate_with_params(
+                            pd_home,
+                            comet_home,
+                            None,
+                            force,
+                            vec![target_app_version
+                                .map(|v| v.to_string())
+                                .unwrap_or_default()],
+                        )
+                        .instrument(pd_migrate_span)
+                        .await
+                        .context("failed to perform simplex-upgrade migration")?;
+                }
                 None => {
                     if ready_to_start {
                         // backward compatible interface.

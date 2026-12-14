@@ -808,6 +808,9 @@ struct PqBridgeState {
     consensus_faults: Vec<ConsensusFaultEvidence>,
     ibc_relayed_msgs: u64,
     encrypted_notes: Vec<PqEncryptedNoteEntry>,
+    app_version: u64,
+    chain_halted: bool,
+    next_upgrade_height: Option<u64>,
 }
 
 /// Options for running `pd simplex-start` as one isolated-secret validator in a real
@@ -1014,7 +1017,8 @@ fn persist_pq_pool_fsync(path: &std::path::Path, bytes: &[u8]) {
 #[derive(Clone)]
 struct PqHttpState {
     bridge: Arc<Mutex<PqBridgeState>>,
-    zcash_vault: Arc<Mutex<crate::zcash_scanner::ZcashVaultRuntime>>,
+    zcash_vault: Option<Arc<Mutex<crate::zcash_scanner::ZcashVaultRuntime>>>,
+    custody_rpc_url: Option<String>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
     v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
@@ -1346,6 +1350,25 @@ async fn handle_pq_notes(
     })))
 }
 
+async fn handle_upgrade_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "app_version": g.app_version,
+        "binary_app_version": penumbra_sdk_app::APP_VERSION,
+        "chain_halted": g.chain_halted,
+        "next_upgrade_height": g.next_upgrade_height,
+        "height": g.height,
+        "app_hash": hex::encode(g.last_app_hash),
+        "pq_pool_notes": g.pool.state_tree.len(),
+        "pq_pool_root": hex::encode(g.pool.state_commitment()),
+    })))
+}
+
 async fn handle_pq_status(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<PqStatusResponse>, StatusCode> {
@@ -1610,13 +1633,21 @@ async fn handle_escrow_info(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         build_escrow_info(&g)
     };
-    if let Ok(zv) = st.zcash_vault.lock() {
-        info.zcash_network = zv.network_label.clone();
-        info.zcash_unified_address = zv.default_ua.clone();
-        info.zcash_ufvk = zv.ufvk.clone();
-        info.zcash_scanned_height = zv.last_scanned_height;
-        info.zcash_tip_height = zv.tip_height;
-        info.zcash_scanner_connected = zv.scanner_connected;
+    if let Some(ref vault_arc) = st.zcash_vault {
+        if let Ok(zv) = vault_arc.lock() {
+            info.zcash_network = zv.network_label.clone();
+            info.zcash_unified_address = zv.default_ua.clone();
+            info.zcash_ufvk = zv.ufvk.clone();
+            info.zcash_scanned_height = zv.last_scanned_height;
+            info.zcash_tip_height = zv.tip_height;
+            info.zcash_scanner_connected = zv.scanner_connected;
+        }
+    } else {
+        info.zcash_network = st
+            .custody_rpc_url
+            .clone()
+            .unwrap_or_else(|| "external-threshold-custody (in-process sk disabled)".to_string());
+        info.zcash_scanner_connected = false;
     }
     Ok(Json(info))
 }
@@ -1625,8 +1656,13 @@ async fn handle_escrow_zcash_address(
     State(st): State<PqHttpState>,
     axum::extract::Query(q): axum::extract::Query<ZcashAddressQuery>,
 ) -> std::result::Result<Json<crate::zcash_scanner::ZcashUserAddressInfo>, (StatusCode, String)> {
-    let mut zv = st
-        .zcash_vault
+    let Some(ref vault_arc) = st.zcash_vault else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "in-process single-key Zcash custody is disabled in mainnet/replicated-P2P mode; use external threshold custody".to_string(),
+        ));
+    };
+    let mut zv = vault_arc
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "zcash vault lock poisoned".to_string()))?;
     let info = zv
@@ -5889,6 +5925,14 @@ pub async fn run_simplex_node(
         .await
         .map(|r| r.0)
         .unwrap_or([0u8; 32]);
+    if existing_height.is_some() && !App::is_ready(storage.latest_snapshot()).await {
+        anyhow::bail!(
+            "chain is HALTED for governance upgrade at height={} app_hash={} — run `pd migrate simplex-upgrade --home {}` before restarting",
+            current_height,
+            hex::encode(last_app_hash),
+            data_dir.display()
+        );
+    }
 
     let v1_validators = if p2p_loaded.is_some() {
         load_deterministic_v1_validators(&chain_id, &identities)?
@@ -6024,37 +6068,59 @@ pub async fn run_simplex_node(
         val_roots_buf.extend_from_slice(&id.epoch_root);
     }
     let validator_pq_root = blake3_hash(b"penumbra2-validator-pq-epoch-root", &val_roots_buf);
-    let zcash_network_env =
-        std::env::var("ZCASH_NETWORK").unwrap_or_else(|_| "test".to_string());
-    let default_zidecar_url = if zcash_network_env.eq_ignore_ascii_case("main")
-        || zcash_network_env.eq_ignore_ascii_case("mainnet")
-    {
-        "http://10.7.0.201:50051".to_string()
+    let custody_rpc_url = std::env::var("PENUMBRA_CUSTODY_RPC_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let allow_devnet_custody = std::env::var("PENUMBRA_ALLOW_DEVNET_CUSTODY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let external_custody_only =
+        (mainnet_mode || replicated_driver.is_some()) && !allow_devnet_custody;
+
+    let (zcash_vault, zcash_frost) = if external_custody_only {
+        tracing::info!(
+            mainnet_mode,
+            replicated_p2p = replicated_driver.is_some(),
+            custody_rpc_url = custody_rpc_url.as_deref().unwrap_or("unconfigured"),
+            "single-process Zcash Orchard sk custody DISABLED (external threshold custody mode)"
+        );
+        let zf = ZcashFrostCommittee::run_quantum_recoverable_dkg(0, stake_allocation.clone())
+            .map_err(|e| anyhow!("zcash QR frost public committee init: {e}"))?;
+        (None, zf)
     } else {
-        "http://10.7.0.202:50051".to_string()
+        let zcash_network_env =
+            std::env::var("ZCASH_NETWORK").unwrap_or_else(|_| "test".to_string());
+        let default_zidecar_url = if zcash_network_env.eq_ignore_ascii_case("main")
+            || zcash_network_env.eq_ignore_ascii_case("mainnet")
+        {
+            "http://10.7.0.201:50051".to_string()
+        } else {
+            "http://10.7.0.202:50051".to_string()
+        };
+        let zcash_zidecar_url =
+            std::env::var("ZCASH_ZIDECAR_URL").unwrap_or(default_zidecar_url);
+        let zcash_vault_rt = crate::zcash_scanner::ZcashVaultRuntime::load_or_create(
+            &data_dir,
+            &zcash_network_env,
+            zcash_zidecar_url.clone(),
+        )
+        .map_err(|e| anyhow!("init persisted Zcash Orchard vault: {e}"))?;
+        tracing::info!(
+            zcash_network = %zcash_vault_rt.network_label,
+            zcash_ua = %zcash_vault_rt.default_ua,
+            zidecar_url = %zcash_vault_rt.zidecar_url,
+            routes = zcash_vault_rt.routes.len(),
+            "loaded persisted Zcash Orchard devnet custody vault"
+        );
+        let zf = ZcashFrostCommittee::from_orchard_sk(
+            0,
+            stake_allocation.clone(),
+            zcash_vault_rt.sk,
+        )
+        .map_err(|e| anyhow!("zcash QR frost DKG: {e}"))?;
+        (Some(Arc::new(Mutex::new(zcash_vault_rt))), zf)
     };
-    let zcash_zidecar_url =
-        std::env::var("ZCASH_ZIDECAR_URL").unwrap_or(default_zidecar_url);
-    let zcash_vault_rt = crate::zcash_scanner::ZcashVaultRuntime::load_or_create(
-        &data_dir,
-        &zcash_network_env,
-        zcash_zidecar_url.clone(),
-    )
-    .map_err(|e| anyhow!("init persisted Zcash Orchard vault: {e}"))?;
-    tracing::info!(
-        zcash_network = %zcash_vault_rt.network_label,
-        zcash_ua = %zcash_vault_rt.default_ua,
-        zidecar_url = %zcash_vault_rt.zidecar_url,
-        routes = zcash_vault_rt.routes.len(),
-        "loaded persisted Zcash Orchard custody vault"
-    );
-    let zcash_frost = ZcashFrostCommittee::from_orchard_sk(
-        0,
-        stake_allocation.clone(),
-        zcash_vault_rt.sk,
-    )
-    .map_err(|e| anyhow!("zcash QR frost DKG: {e}"))?;
-    let zcash_vault = Arc::new(Mutex::new(zcash_vault_rt));
     let bitcoin_frost = BitcoinTaprootCommittee::run_quantum_recoverable_dkg(
         0,
         stake_allocation.clone(),
@@ -7029,6 +7095,10 @@ pub async fn run_simplex_node(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    let init_snap = storage.latest_snapshot();
+    let initial_app_version = crate::migrate::simplex_upgrade::read_app_version(&init_snap).await;
+    let initial_next_upgrade_height =
+        crate::migrate::simplex_upgrade::read_next_upgrade_height(&init_snap).await;
     let pq_bridge = Arc::new(Mutex::new(PqBridgeState {
         pool: pq_pool,
         zcash_frost,
@@ -7090,6 +7160,9 @@ pub async fn run_simplex_node(
         consensus_faults: Vec::new(),
         ibc_relayed_msgs: 0,
         encrypted_notes: restored_encrypted_notes,
+        app_version: initial_app_version,
+        chain_halted: false,
+        next_upgrade_height: initial_next_upgrade_height,
     }));
 
     // Spawn the Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
@@ -7932,6 +8005,22 @@ pub async fn run_simplex_node(
             last_app_hash = jmt_root.0;
             current_height = next_height;
 
+            // Check Penumbra governance UpgradePlan halt bit + version state after every block!
+            let (post_app_version, post_chain_halted, post_next_upgrade_height) = {
+                use penumbra_sdk_governance::StateReadExt as _;
+                let post_snap = driver_storage.latest_snapshot();
+                let v = crate::migrate::simplex_upgrade::read_app_version(&post_snap).await;
+                let halted = post_snap.is_chain_halted().await;
+                let next_up =
+                    crate::migrate::simplex_upgrade::read_next_upgrade_height(&post_snap).await;
+                (v, halted, next_up)
+            };
+            if let Ok(mut bg) = driver_bridge.lock() {
+                bg.app_version = post_app_version;
+                bg.chain_halted = post_chain_halted;
+                bg.next_upgrade_height = post_next_upgrade_height;
+            }
+
             // 4. Finality certificate: in replicated multi-process P2P mode, consensus + ZODA DA
             //    was ALREADY finalized by >= 2f+1 remote validators; ACK the new JMT root back!
             let (
@@ -8157,6 +8246,18 @@ pub async fn run_simplex_node(
                     "finalized full Penumbra App + PQ Simplex + ZODA block"
                 );
             }
+            if post_chain_halted {
+                tracing::warn!(
+                    height = current_height,
+                    app_version = post_app_version,
+                    app_hash = %hex::encode(last_app_hash),
+                    "GOVERNANCE UPGRADE HALT REACHED: stopping Simplex consensus cleanly; run `pd migrate simplex-upgrade --home <data_dir>` and restart upgraded pd"
+                );
+                if let Some((ref p2p_handle, _)) = replicated_driver {
+                    p2p_handle.shutdown();
+                }
+                break;
+            }
             view += 1;
         }
     });
@@ -8166,10 +8267,10 @@ pub async fn run_simplex_node(
         .into_axum_router()
         .layer(CorsLayer::permissive());
 
-    let scanner_bridge = pq_bridge.clone();
-    let scanner_vault = zcash_vault.clone();
-    let scanner_pq_path = data_dir.join("pq_pool_state.postcard");
-    tokio::spawn(async move {
+    if let Some(scanner_vault) = zcash_vault.clone() {
+        let scanner_bridge = pq_bridge.clone();
+        let scanner_pq_path = data_dir.join("pq_pool_state.postcard");
+        tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
@@ -8411,10 +8512,12 @@ pub async fn run_simplex_node(
             }
         }
     });
+    }
 
     let pq_http_state = PqHttpState {
         bridge: pq_bridge,
         zcash_vault,
+        custody_rpc_url,
         pq_submit: pq_tx_sender,
         v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
@@ -8423,6 +8526,7 @@ pub async fn run_simplex_node(
     let tm_http_state = pq_http_state.clone();
     let mut pq_router = Router::new()
         .route("/status", get(handle_pq_status))
+        .route("/upgrade/status", get(handle_upgrade_status))
         .route("/consensus/faults", get(handle_consensus_faults))
         .route("/compute/market", get(handle_compute_market))
         .route("/compute/models", get(handle_compute_models))

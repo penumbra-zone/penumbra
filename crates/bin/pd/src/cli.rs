@@ -335,6 +335,13 @@ pub enum MigrateCommand {
         #[clap(long, value_name = "VERSION")]
         target_app_version: Option<u64>,
     },
+    /// In-place continuous-height upgrade for Penumbra v2 Simplex BFT nodes
+    /// (verifies PQ pool JMT integrity, bumps app_version, resets halt bit, writes upgrade_receipt.json).
+    SimplexUpgrade {
+        /// Optional app version to set during migration (defaults to current APP_VERSION if behind).
+        #[clap(long, value_name = "VERSION")]
+        target_app_version: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
