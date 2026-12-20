@@ -1,6 +1,6 @@
 //! Browser WASM prover & zero-trust verifier for `penumbra-2` (`zafu-beta` & `penumbra-web`).
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use penumbra_pq_pool::{
     asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
@@ -2114,7 +2114,7 @@ pub fn pq_verify_tx_standalone(tx_hex: &str, anchor_hex: &str) -> Result<String,
     let raw = hex::decode(tx_hex.trim()).map_err(err_js)?;
     let tx: PqTransaction = postcard::from_bytes(&raw).map_err(|e| err_js(format!("{e:?}")))?;
     let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
-    let mut anchors = HashSet::new();
+    let mut anchors = BTreeSet::new();
     anchors.insert(anchor);
     let t0 = now_ms();
     let res = verify_tx_independent(&tx, &anchors, |_| false);

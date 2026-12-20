@@ -28,9 +28,12 @@
 use std::sync::OnceLock;
 
 use ligerito::{
-    proof_to_bytes, prove_with_post_commit_linear_claims, prover_config_narrow_r8,
-    verifier_config_narrow_r8, verify_with_post_commit_linear_claims, FiatShamir,
-    FinalizedLigeritoProof, LinearClaim, Transcript, ZkLayout,
+    admit, max_proof_bytes_for_config, proof_to_bytes,
+    prove_grinded_with_post_commit_linear_claims, prove_with_post_commit_linear_claims,
+    prover_config_narrow_r8, verifier_config_narrow_r8,
+    verify_grinded_with_post_commit_linear_claims, verify_with_post_commit_linear_claims,
+    AdmissionPolicy, FiatShamir, FinalizedLigeritoProof, GrindedLigeritoProof, LinearClaim,
+    Transcript, ZkLayout, MAX_GRIND_BITS,
 };
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
 use rand::{CryptoRng, RngCore};
@@ -64,12 +67,23 @@ pub struct R1csProof {
     pub c_r: u128,
     /// Claimed inner product `Σ γ_{g,col} · U_g[col]` for the Ligerito `eval_rounds` HVZK mask.
     pub eval_mask: u128,
+    /// Per-phase Fiat-Shamir query grinding difficulty (0 = legacy ungrinded proof).
+    #[serde(default)]
+    pub grind_bits: u32,
+    /// Per-phase grinding nonces (empty when `grind_bits == 0`).
+    #[serde(default)]
+    pub grind_nonces: Vec<u64>,
     pub pcs: Vec<u8>,
 }
 
 impl R1csProof {
     pub fn byte_size(&self) -> usize {
-        self.pcs.len() + self.rounds.len() * 64 + 64 + 8
+        let grind_bytes = if self.grind_bits > 0 {
+            4 + self.grind_nonces.len() * 8
+        } else {
+            0
+        };
+        self.pcs.len() + self.rounds.len() * 64 + 64 + 8 + grind_bytes
     }
 }
 
@@ -259,22 +273,33 @@ fn select_layout(
     n_wit: usize,
     m: usize,
     queries: usize,
+    grind_bits: u32,
 ) -> Option<(u32, ligerito::VerifierConfig, ZkLayout)> {
     (MIN_LOG..=MAX_LOG).find_map(|log| {
         let vcfg = vcfg_for(log, queries);
-        let layout = ZkLayout::for_config(&vcfg, PUBLIC_ROWS).ok()?;
+        let layout = ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, grind_bits).ok()?;
         let needed = total_private_limbs(&vcfg, &layout, n_wit, m);
         (layout.private_capacity() >= needed).then_some((log, vcfg, layout))
     })
 }
 
-fn init_transcript(domain: &[u8], context: &[u8], cs: &Cs, log_size: u32, queries: usize) -> FiatShamir {
+fn init_transcript(
+    domain: &[u8],
+    context: &[u8],
+    cs: &Cs,
+    log_size: u32,
+    queries: usize,
+    grind_bits: u32,
+) -> FiatShamir {
     let mut fs = FiatShamir::new_blake3();
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-domain", domain);
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-context", context);
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-shape", &cs.shape_digest());
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-log", &log_size.to_le_bytes());
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-queries", &(queries as u64).to_le_bytes());
+    if grind_bits > 0 {
+        fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-grind", &grind_bits.to_le_bytes());
+    }
     absorb_f(&mut fs, b"penumbra2-r1cs-v3-hvzk-public", &cs.public);
     fs
 }
@@ -425,24 +450,35 @@ pub enum R1csError {
     Ligerito(String),
 }
 
-/// Prove a satisfied prover-mode `cs`. `domain` names the statement, `context` binds
-/// application data (e.g. the transaction effect hash).
+/// Prove a satisfied prover-mode `cs` with legacy ungrinded settings (`grind_bits = 0`).
 pub fn prove(cs: &Cs, domain: &[u8], context: &[u8], queries: usize) -> Result<R1csProof, R1csError> {
+    prove_grinded(cs, domain, context, queries, 0)
+}
+
+/// Prove a satisfied prover-mode `cs` with `grind_bits` of per-phase Fiat-Shamir query grinding.
+pub fn prove_grinded(
+    cs: &Cs,
+    domain: &[u8],
+    context: &[u8],
+    queries: usize,
+    grind_bits: u32,
+) -> Result<R1csProof, R1csError> {
     let z = cs.values.as_ref().expect("prover-mode constraint system");
     if let Some(i) = cs.first_unsatisfied(z) {
         return Err(R1csError::Unsatisfied(i));
     }
-    prove_core(cs, domain, context, queries)
+    prove_split_grinded(cs, z, domain, context, queries, grind_bits)
 }
 
 /// The prover without its satisfaction check. Tests use it as a cheating prover.
 pub(crate) fn prove_core(cs: &Cs, domain: &[u8], context: &[u8], queries: usize) -> Result<R1csProof, R1csError> {
     let z = cs.values.as_ref().expect("prover-mode constraint system");
-    prove_split(cs, z, domain, context, queries)
+    prove_split_grinded(cs, z, domain, context, queries, 0)
 }
 
 /// Commits `committed_z` but computes the sumcheck from `cs.values`. Honest provers pass the
 /// same vector; tests pass different ones to check that the commitment binds the sumcheck.
+#[cfg(test)]
 pub(crate) fn prove_split(
     cs: &Cs,
     committed_z: &[F],
@@ -450,11 +486,26 @@ pub(crate) fn prove_split(
     context: &[u8],
     queries: usize,
 ) -> Result<R1csProof, R1csError> {
+    prove_split_grinded(cs, committed_z, domain, context, queries, 0)
+}
+
+pub(crate) fn prove_split_grinded(
+    cs: &Cs,
+    committed_z: &[F],
+    domain: &[u8],
+    context: &[u8],
+    queries: usize,
+    grind_bits: u32,
+) -> Result<R1csProof, R1csError> {
+    if grind_bits > MAX_GRIND_BITS {
+        return Err(R1csError::Ligerito(format!("grind_bits {grind_bits} > MAX_GRIND_BITS")));
+    }
     let z = cs.values.as_ref().expect("prover-mode constraint system");
     let first_wit = 1 + cs.n_pub;
     let m = row_log(cs);
     let rows = 1usize << m;
-    let (log_size, vcfg, layout) = select_layout(cs.n_wit, m, queries).ok_or(R1csError::TooLarge)?;
+    let (log_size, vcfg, layout) =
+        select_layout(cs.n_wit, m, queries, grind_bits).ok_or(R1csError::TooLarge)?;
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(&vcfg, &layout);
 
@@ -534,82 +585,89 @@ pub(crate) fn prove_split(
     tb[m0 + 2] = b_v;
     tc[m0 + 2] = b_w;
 
-    let fs = init_transcript(domain, context, cs, log_size, queries);
-    let res =
-        prove_with_post_commit_linear_claims(&cfg, &poly, fs, |fs, _root| {
-            let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
-            let rho_raw = challenge(fs);
-            let rho = if rho_raw == F::zero() { F::one() } else { rho_raw };
+    let fs = init_transcript(domain, context, cs, log_size, queries, grind_bits);
+    let select_fn = |fs: &mut FiatShamir, _root: &[u8; 32]| {
+        let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
+        let rho_raw = challenge(fs);
+        let rho = if rho_raw == F::zero() { F::one() } else { rho_raw };
 
-            let mut te = eq_table(&tau);
-            let (mut ta, mut tb, mut tc) = (ta, tb, tc);
-            let mut rounds = Vec::with_capacity(m);
-            let mut r = Vec::with_capacity(m);
-            let mut s_mask = F::zero();
-            let pts = points();
-            for j in 0..m {
-                let half = te.len() / 2;
-                let mut g = [F::zero(); 4];
-                for i in 0..half {
-                    let (e0, e1) = (te[2 * i], te[2 * i + 1]);
-                    let (a0, a1) = (ta[2 * i], ta[2 * i + 1]);
-                    let (b0, b1) = (tb[2 * i], tb[2 * i + 1]);
-                    let (c0, c1) = (tc[2 * i], tc[2 * i + 1]);
-                    for (k, &t) in pts.iter().enumerate() {
-                        let lerp = |u0: F, u1: F| u0.add(&t.mul(&u1.add(&u0)));
-                        let term = lerp(e0, e1)
-                            .mul(&lerp(a0, a1).mul(&lerp(b0, b1)).add(&lerp(c0, c1)));
-                        g[k] = g[k].add(&term);
-                    }
-                }
-                // Add ρ · R_j(t) = ρ · (P_j(t) + (1 + t) · S_j)
+        let mut te = eq_table(&tau);
+        let (mut ta, mut tb, mut tc) = (ta, tb, tc);
+        let mut rounds = Vec::with_capacity(m);
+        let mut r = Vec::with_capacity(m);
+        let mut s_mask = F::zero();
+        let pts = points();
+        for j in 0..m {
+            let half = te.len() / 2;
+            let mut g = [F::zero(); 4];
+            for i in 0..half {
+                let (e0, e1) = (te[2 * i], te[2 * i + 1]);
+                let (a0, a1) = (ta[2 * i], ta[2 * i + 1]);
+                let (b0, b1) = (tb[2 * i], tb[2 * i + 1]);
+                let (c0, c1) = (tc[2 * i], tc[2 * i + 1]);
                 for (k, &t) in pts.iter().enumerate() {
-                    let r_val = eval_mask_poly(mask_coeffs[j], t)
-                        .add(&F::one().add(&t).mul(&s_mask));
-                    g[k] = g[k].add(&rho.mul(&r_val));
+                    let lerp = |u0: F, u1: F| u0.add(&t.mul(&u1.add(&u0)));
+                    let term = lerp(e0, e1)
+                        .mul(&lerp(a0, a1).mul(&lerp(b0, b1)).add(&lerp(c0, c1)));
+                    g[k] = g[k].add(&term);
                 }
-                absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-round", &g);
-                rounds.push(g.map(val));
-                let rj = challenge(fs);
-                r.push(rj);
-                s_mask = F::one()
-                    .add(&rj)
-                    .mul(&s_mask)
-                    .add(&eval_mask_poly(mask_coeffs[j], rj));
-                let fold = |t: &mut Vec<F>| {
-                    let n: Vec<F> = (0..half)
-                        .map(|i| t[2 * i].add(&rj.mul(&t[2 * i + 1].add(&t[2 * i]))))
-                        .collect();
-                    *t = n;
-                };
-                fold(&mut te);
-                fold(&mut ta);
-                fold(&mut tb);
-                fold(&mut tc);
             }
-            let finals = [ta[0], tb[0], tc[0]];
-            zeroize_slice(&mut ta, F::zero());
-            zeroize_slice(&mut tb, F::zero());
-            zeroize_slice(&mut tc, F::zero());
-            absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-finals", &finals);
+            // Add ρ · R_j(t) = ρ · (P_j(t) + (1 + t) · S_j)
+            for (k, &t) in pts.iter().enumerate() {
+                let r_val = eval_mask_poly(mask_coeffs[j], t)
+                    .add(&F::one().add(&t).mul(&s_mask));
+                g[k] = g[k].add(&rho.mul(&r_val));
+            }
+            absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-round", &g);
+            rounds.push(g.map(val));
+            let rj = challenge(fs);
+            r.push(rj);
+            s_mask = F::one()
+                .add(&rj)
+                .mul(&s_mask)
+                .add(&eval_mask_poly(mask_coeffs[j], rj));
+            let fold = |t: &mut Vec<F>| {
+                let n: Vec<F> = (0..half)
+                    .map(|i| t[2 * i].add(&rj.mul(&t[2 * i + 1].add(&t[2 * i]))))
+                    .collect();
+                *t = n;
+            };
+            fold(&mut te);
+            fold(&mut ta);
+            fold(&mut tb);
+            fold(&mut tc);
+        }
+        let finals = [ta[0], tb[0], tc[0]];
+        zeroize_slice(&mut ta, F::zero());
+        zeroize_slice(&mut tb, F::zero());
+        zeroize_slice(&mut tc, F::zero());
+        absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-finals", &finals);
 
-            // Sample independent weights γ_{g,col} for the Ligerito eval_rounds HVZK mask.
-            let gammas: Vec<F> = (0..n_groups * dc).map(|_| challenge(fs)).collect();
-            let eval_mask = eval_u
-                .iter()
-                .zip(&gammas)
-                .fold(F::zero(), |acc, (&u, &g)| acc.add(&u.mul(&g)));
+        // Sample independent weights γ_{g,col} for the Ligerito eval_rounds HVZK mask.
+        let gammas: Vec<F> = (0..n_groups * dc).map(|_| challenge(fs)).collect();
+        let eval_mask = eval_u
+            .iter()
+            .zip(&gammas)
+            .fold(F::zero(), |acc, (&u, &g)| acc.add(&u.mul(&g)));
 
-            Ok((
-                linear_claims(cs, &vcfg, &layout, &r, finals, s_mask, &gammas, eval_mask),
-                (rounds, finals, eval_mask),
-            ))
-        })
-        .map_err(|e| R1csError::Ligerito(format!("{e:?}")));
+        Ok((
+            linear_claims(cs, &vcfg, &layout, &r, finals, s_mask, &gammas, eval_mask),
+            (rounds, finals, eval_mask),
+        ))
+    };
+    let res = if grind_bits == 0 {
+        prove_with_post_commit_linear_claims(&cfg, &poly, fs, select_fn)
+            .map(|(p, aux)| (p, Vec::new(), aux))
+            .map_err(|e| R1csError::Ligerito(format!("{e:?}")))
+    } else {
+        prove_grinded_with_post_commit_linear_claims(&cfg, &poly, fs, grind_bits, select_fn)
+            .map(|(gp, aux)| (gp.proof, gp.grind_nonces, aux))
+            .map_err(|e| R1csError::Ligerito(format!("{e:?}")))
+    };
     zeroize_slice(&mut poly, T::zero());
     zeroize_slice(&mut eval_u, F::zero());
     zeroize_slice(&mut mask_coeffs, [F::zero(); 3]);
-    let (proof, (rounds, finals, eval_mask)) = res?;
+    let (proof, grind_nonces, (rounds, finals, eval_mask)) = res?;
 
     Ok(R1csProof {
         log_size,
@@ -619,27 +677,41 @@ pub(crate) fn prove_split(
         b_r: val(finals[1]),
         c_r: val(finals[2]),
         eval_mask: val(eval_mask),
+        grind_bits,
+        grind_nonces,
         pcs: proof_to_bytes(&proof).map_err(|e| R1csError::Ligerito(format!("{e:?}")))?,
     })
 }
 
-/// Verify against a constraint system the verifier synthesized itself (verifier mode, same
-/// public inputs). Returns `false` on any failure.
-/// `min_queries` is the verifier's security floor; the proof's own query count must meet it.
-pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_queries: usize) -> bool {
+/// Verify against a constraint system the verifier synthesized itself under an explicit
+/// [`AdmissionPolicy`]. Rejects oversized `proof.pcs` payloads BEFORE decoding.
+pub fn verify_with_policy(
+    cs: &Cs,
+    domain: &[u8],
+    context: &[u8],
+    proof: &R1csProof,
+    policy: AdmissionPolicy,
+) -> bool {
     let m = row_log(cs);
     let queries = proof.queries as usize;
     if proof.rounds.len() != m
         || !(MIN_LOG..=MAX_LOG).contains(&proof.log_size)
-        || queries < min_queries
+        || proof.grind_bits > MAX_GRIND_BITS
+        || (proof.grind_bits == 0 && !proof.grind_nonces.is_empty())
+        || queries == 0
         || queries > 1024
     {
         return false;
     }
-    let Some((log_size, vcfg, layout)) = select_layout(cs.n_wit, m, queries) else {
+    let Some((log_size, vcfg, layout)) =
+        select_layout(cs.n_wit, m, queries, proof.grind_bits)
+    else {
         return false;
     };
-    if log_size != proof.log_size {
+    if log_size != proof.log_size || admit(&vcfg, proof.grind_bits, policy).is_err() {
+        return false;
+    }
+    if proof.pcs.len() > max_proof_bytes_for_config::<T, F>(&vcfg) {
         return false;
     }
     let Ok(pcs) = postcard::from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs) else {
@@ -650,8 +722,8 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
     let eval_mask = fe(proof.eval_mask);
 
-    let fs = init_transcript(domain, context, cs, log_size, queries);
-    let ok = verify_with_post_commit_linear_claims(&vcfg, &pcs, fs, |fs, _root| {
+    let fs = init_transcript(domain, context, cs, log_size, queries, proof.grind_bits);
+    let select_fn = |fs: &mut FiatShamir, _root: &[u8; 32]| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
         let rho_raw = challenge(fs);
         let rho = if rho_raw == F::zero() { F::one() } else { rho_raw };
@@ -670,6 +742,83 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
         }
         // Final check: claim = eq(τ, r)·(a_r·b_r + c_r) + ρ·R(r)
         // Therefore R(r) = ρ^{-1} · (claim + eq(τ, r)·(a_r·b_r + c_r)).
+        let f_at_r = eq_eval(&tau, &r).mul(&finals[0].mul(&finals[1]).add(&finals[2]));
+        let r_expected = claim.add(&f_at_r).mul(&rho.inv());
+
+        absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-finals", &finals);
+        let gammas: Vec<F> = (0..n_groups * dc).map(|_| challenge(fs)).collect();
+
+        Some(linear_claims(
+            cs,
+            &vcfg,
+            &layout,
+            &r,
+            finals,
+            r_expected,
+            &gammas,
+            eval_mask,
+        ))
+    };
+    let ok = if proof.grind_bits == 0 {
+        verify_with_post_commit_linear_claims(&vcfg, &pcs, fs, select_fn)
+    } else {
+        let gp = GrindedLigeritoProof {
+            grind_bits: proof.grind_bits,
+            grind_nonces: proof.grind_nonces.clone(),
+            proof: pcs,
+        };
+        verify_grinded_with_post_commit_linear_claims(&vcfg, &gp, fs, policy, select_fn)
+    };
+    matches!(ok, Ok(true))
+}
+
+/// Verify against a constraint system the verifier synthesized itself (verifier mode, same
+/// public inputs). Returns `false` on any failure.
+/// `min_queries` is the verifier's security floor; the proof's own query count must meet it.
+pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_queries: usize) -> bool {
+    let m = row_log(cs);
+    let queries = proof.queries as usize;
+    if proof.rounds.len() != m
+        || !(MIN_LOG..=MAX_LOG).contains(&proof.log_size)
+        || proof.grind_bits != 0
+        || !proof.grind_nonces.is_empty()
+        || queries < min_queries
+        || queries > 1024
+    {
+        return false;
+    }
+    let Some((log_size, vcfg, layout)) = select_layout(cs.n_wit, m, queries, 0) else {
+        return false;
+    };
+    if log_size != proof.log_size || proof.pcs.len() > max_proof_bytes_for_config::<T, F>(&vcfg) {
+        return false;
+    }
+    let Ok(pcs) = postcard::from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs) else {
+        return false;
+    };
+    let dc = layout.data_cols();
+    let n_groups = eval_mask_groups(&vcfg, &layout);
+    let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
+    let eval_mask = fe(proof.eval_mask);
+
+    let fs = init_transcript(domain, context, cs, log_size, queries, 0);
+    let ok = verify_with_post_commit_linear_claims(&vcfg, &pcs, fs, |fs, _root| {
+        let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
+        let rho_raw = challenge(fs);
+        let rho = if rho_raw == F::zero() { F::one() } else { rho_raw };
+
+        let mut claim = F::zero();
+        let mut r = Vec::with_capacity(m);
+        for g in &proof.rounds {
+            let g = g.map(fe);
+            if g[0].add(&g[1]) != claim {
+                return None;
+            }
+            absorb_f(fs, b"penumbra2-r1cs-v3-hvzk-round", &g);
+            let rj = challenge(fs);
+            claim = interpolate(&g, rj);
+            r.push(rj);
+        }
         let f_at_r = eq_eval(&tau, &r).mul(&finals[0].mul(&finals[1]).add(&finals[2]));
         let r_expected = claim.add(&f_at_r).mul(&rho.inv());
 
@@ -783,7 +932,7 @@ pub(crate) fn prove_with_cfg(
     tb[m0 + 2] = b_v;
     tc[m0 + 2] = b_w;
 
-    let fs = init_transcript(domain, context, cs, log_size, queries);
+    let fs = init_transcript(domain, context, cs, log_size, queries, 0);
     let (proof, (rounds, finals, eval_mask)) =
         prove_with_post_commit_linear_claims(cfg, &poly, fs, |fs, _root| {
             let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
@@ -856,6 +1005,8 @@ pub(crate) fn prove_with_cfg(
         b_r: val(finals[1]),
         c_r: val(finals[2]),
         eval_mask: val(eval_mask),
+        grind_bits: 0,
+        grind_nonces: Vec::new(),
         pcs: proof_to_bytes(&proof).map_err(|e| R1csError::Ligerito(format!("{e:?}")))?,
     })
 }
@@ -885,7 +1036,7 @@ pub(crate) fn verify_with_cfg(
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
     let eval_mask = fe(proof.eval_mask);
 
-    let fs = init_transcript(domain, context, cs, log_size, queries);
+    let fs = init_transcript(domain, context, cs, log_size, queries, 0);
     let ok = verify_with_post_commit_linear_claims(vcfg, &pcs, fs, |fs, _root| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
         let rho_raw = challenge(fs);
@@ -1224,6 +1375,55 @@ mod tests {
             (0.45..=0.55).contains(&frac),
             "HVZK masked transcript bit density should be ~0.50, got {frac:.4}"
         );
+    }
+
+    #[test]
+    fn grinded_hvzk_proofs_shrink_and_reject_tamper_and_oversized_pcs() {
+        let pre = [1u128, 2, 3, 4];
+        let digest = crate::vision::hash_elems(99, &pre.map(fe));
+        let mut pcs = Cs::new_prover();
+        preimage_circuit(&mut pcs, digest, Some(pre));
+        let mut vcs = Cs::new_verifier();
+        preimage_circuit(&mut vcs, digest, None);
+
+        let q128_0 = 155usize;
+        let q128_12 = ligerito::queries_for_bits_udr_grinded(3, 128.0, 12).unwrap();
+        let q128_16 = ligerito::queries_for_bits_udr_grinded(3, 128.0, 16).unwrap();
+
+        let p0 = prove_grinded(&pcs, b"gr", b"ctx", q128_0, 0).unwrap();
+        let p12 = prove_grinded(&pcs, b"gr", b"ctx", q128_12, 12).unwrap();
+        let p16 = prove_grinded(&pcs, b"gr", b"ctx", q128_16, 16).unwrap();
+
+        assert!(verify_with_policy(&vcs, b"gr", b"ctx", &p0, AdmissionPolicy::Release128));
+        assert!(verify_with_policy(&vcs, b"gr", b"ctx", &p12, AdmissionPolicy::Release128));
+        assert!(verify_with_policy(&vcs, b"gr", b"ctx", &p16, AdmissionPolicy::Release128));
+        assert!(p12.byte_size() < p0.byte_size());
+        assert!(p16.byte_size() < p12.byte_size());
+        eprintln!(
+            "preimage HVZK Release128: grind=0 ({q128_0}Q) {} B | grind=12 ({q128_12}Q) {} B | grind=16 ({q128_16}Q) {} B",
+            p0.byte_size(),
+            p12.byte_size(),
+            p16.byte_size(),
+        );
+
+        // Tampered or missing grind nonces MUST fail!
+        let mut bad = p12.clone();
+        bad.grind_nonces[0] ^= 1;
+        assert!(!verify_with_policy(&vcs, b"gr", b"ctx", &bad, AdmissionPolicy::Release128));
+        let mut missing = p12.clone();
+        missing.grind_nonces.pop();
+        assert!(!verify_with_policy(&vcs, b"gr", b"ctx", &missing, AdmissionPolicy::Release128));
+
+        // Oversized PCS bytes MUST be rejected before decoding!
+        let mut huge = p12.clone();
+        let cap = max_proof_bytes_for_config::<T, F>(&vcfg_for(p12.log_size, p12.queries as usize));
+        huge.pcs.resize(cap + 1, 0);
+        assert!(!verify_with_policy(&vcs, b"gr", b"ctx", &huge, AdmissionPolicy::Release128));
+
+        // Release100 proof MUST be rejected by Release128!
+        let p100 = prove_grinded(&pcs, b"gr", b"ctx", 121, 0).unwrap();
+        assert!(verify_with_policy(&vcs, b"gr", b"ctx", &p100, AdmissionPolicy::Release100));
+        assert!(!verify_with_policy(&vcs, b"gr", b"ctx", &p100, AdmissionPolicy::Release128));
     }
 
     fn prove_unchecked(cs: &Cs, domain: &[u8], context: &[u8]) -> R1csProof {

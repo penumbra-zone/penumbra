@@ -573,6 +573,9 @@ impl Default for SecurityProfile {
     }
 }
 
+/// Default Binary-Jolt-style per-phase Fiat-Shamir query grinding difficulty for new proofs.
+pub const DEFAULT_GRIND_BITS: u32 = 12;
+
 impl SecurityProfile {
     /// Minimum Ligerito query count at rate `1/8` (`log_inv_rate = 3`) in the proven unique-decoding regime.
     pub const fn num_queries(self) -> usize {
@@ -580,6 +583,38 @@ impl SecurityProfile {
             Self::Classical100 => 121,
             Self::Qrom128 => 155,
         }
+    }
+
+    /// Certified verifier admission policy corresponding to this profile.
+    pub const fn admission_policy(self) -> ligerito::AdmissionPolicy {
+        match self {
+            Self::Classical100 => ligerito::AdmissionPolicy::Release100,
+            Self::Qrom128 => ligerito::AdmissionPolicy::Release128,
+        }
+    }
+
+    /// Minimum Ligerito query count at rate `1/8` with `grind_bits` of per-phase query grinding.
+    /// Returns the legacy `num_queries()` verbatim when `grind_bits == 0`.
+    pub fn num_queries_with_grind(self, grind_bits: u32) -> usize {
+        if grind_bits == 0 {
+            return self.num_queries();
+        }
+        let target = match self {
+            Self::Classical100 => 101.0,
+            Self::Qrom128 => 128.0,
+        };
+        let mut q = ligerito::queries_for_bits_udr_grinded(3, target, grind_bits)
+            .unwrap_or_else(|| self.num_queries());
+        let policy = self.admission_policy();
+        for _ in 0..8 {
+            let ok_16 = ligerito::admit(&ligerito::verifier_config_narrow_r8(16, q), grind_bits, policy).is_ok();
+            let ok_20 = ligerito::admit(&ligerito::verifier_config_narrow_r8(20, q), grind_bits, policy).is_ok();
+            if ok_16 && ok_20 {
+                break;
+            }
+            q += 1;
+        }
+        q
     }
 
     /// Per-level auditable soundness accounting report for this profile at `log_size`.
@@ -1278,6 +1313,7 @@ fn compute_and_check_balance(
 /// Reusable client-side `penumbra-2` Ligerito HVZK transaction prover (zero trusted setup!).
 pub struct PqTxProver {
     profile: SecurityProfile,
+    pub grind_bits: u32,
     vcfg16: VerifierConfig,
 }
 
@@ -1293,8 +1329,16 @@ impl PqTxProver {
     }
 
     pub fn with_profile(profile: SecurityProfile) -> Self {
-        let vcfg16 = profile.verifier_config_16();
-        Self { profile, vcfg16 }
+        Self::with_profile_and_grind(profile, DEFAULT_GRIND_BITS)
+    }
+
+    pub fn with_profile_and_grind(profile: SecurityProfile, grind_bits: u32) -> Self {
+        let vcfg16 = ligerito::verifier_config_narrow_r8(16, profile.num_queries_with_grind(grind_bits));
+        Self {
+            profile,
+            grind_bits,
+            vcfg16,
+        }
     }
 
     pub fn profile(&self) -> SecurityProfile {
@@ -1446,7 +1490,8 @@ impl PqTxProver {
         synthesize(&mut cs, &tx_public, Some(&tx_witness));
         let r1cs_constraints = cs.constraints.len() as u32;
         let t_prove = PerfTimer::start();
-        let proof = r1cs_proof::prove(&cs, STATEMENT, &effect_hash, self.profile.num_queries()).map_err(|e| match e {
+        let q = self.profile.num_queries_with_grind(self.grind_bits);
+        let proof = r1cs_proof::prove_grinded(&cs, STATEMENT, &effect_hash, q, self.grind_bits).map_err(|e| match e {
             r1cs_proof::R1csError::Unsatisfied(i) => {
                 PqPoolError::ConstraintUnsatisfied(format!("transaction statement not satisfied (constraint {i})"))
             }
@@ -2142,7 +2187,7 @@ pub fn verify_tx_independent_with_min_profile(
     let tx_public = tx_statement(&tx.body)?;
     let mut cs = Cs::new_verifier();
     synthesize(&mut cs, &tx_public, None);
-    if !r1cs_proof::verify(&cs, STATEMENT, &effect_hash, &tx.proof, tx.body.profile.num_queries()) {
+    if !r1cs_proof::verify_with_policy(&cs, STATEMENT, &effect_hash, &tx.proof, tx.body.profile.admission_policy()) {
         return Err(PqPoolError::ConstraintUnsatisfied("transaction proof does not verify".into()));
     }
 
@@ -2552,6 +2597,48 @@ mod forgery_tests {
         let mut upgraded = tx.clone();
         upgraded.body.profile = SecurityProfile::Qrom128;
         assert!(verify_tx_independent(&upgraded, &anchors, |_| false).is_err(), "profile upgrade accepted");
+    }
+
+    #[test]
+    fn grinded_tx_proofs_shrink_and_keep_legacy_compat() {
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0x71u8; 32]);
+        let bob = PqSpendKey::from_seed([0x72u8; 32]);
+        let note = PqNote::new(um, 1000, alice.address(0), [0x11u8; 32]);
+        let mut tree = PqStateTree::new();
+        let pos = tree.insert(note.commitment());
+        let anchors: BTreeSet<Hash32> = [tree.root()].into_iter().collect();
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![SpendPlan { note, position: pos }],
+            outputs: vec![
+                PqNote::new(um, 700, bob.address(0), [0x22u8; 32]),
+                PqNote::new(um, 300, alice.address(1), [0x33u8; 32]),
+            ],
+            swaps: vec![],
+            external_flows: vec![],
+        };
+
+        for profile in [SecurityProfile::Classical100, SecurityProfile::Qrom128] {
+            let mut prev_bytes = usize::MAX;
+            for grind in [0u32, 12u32, 16u32] {
+                let prover = PqTxProver::with_profile_and_grind(profile, grind);
+                let t0 = std::time::Instant::now();
+                let (tx, _m) = prover.prove_tx(&plan, &tree, &alice).expect("prove");
+                let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let t1 = std::time::Instant::now();
+                let vm = verify_tx_independent(&tx, &anchors, |_| false).expect("verify");
+                let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let sz = tx.proof.byte_size();
+                eprintln!(
+                    "tx [{profile:?} grind={grind:>2} Q={:>3}]: {sz:>6} B | prove={prove_ms:>6.1}ms | verify={verify_ms:>5.1}ms | wots_ok={}",
+                    tx.proof.queries, vm.wots_ok
+                );
+                assert!(sz < prev_bytes, "grinding {grind} must shrink {profile:?} proof");
+                prev_bytes = sz;
+            }
+        }
     }
 
     /// ATTACK: "upgrade" v1 funds that were never owned: PoolMigrateIn with a made-up
