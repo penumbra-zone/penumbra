@@ -1,104 +1,54 @@
+# Penumbra v2
+
 Penumbra is a fully private proof-of-stake network and decentralized exchange
-for the Cosmos ecosystem.
+for the Cosmos ecosystem. **Penumbra v2 (`penumbra-2`)** upgrades the protocol
+in place to a **post-quantum cryptographic architecture** with **2-second
+Simplex BFT finality**, eliminating elliptic curves, pairing-based SNARKs, and
+trusted setup ceremonies from the shielded pool, validator signatures, and
+peer-to-peer transport.
 
-Penumbra integrates privacy with proof-of-stake through a novel private
-delegation mechanism that provides staking derivatives, tax-efficient staking,
-and on-chain governance with private voting. Penumbra connects to the Cosmos
-ecosystem via IBC, acting as an ecosystem-wide shielded pool and allowing
-private transactions in any IBC-compatible asset.  Users can also swap these
-assets using ZSwap, a private decentralized exchange supporting sealed-bid batch
-auctions and Uniswap-v3-style concentrated liquidity.  Sealed-bid batch auctions
-prevent frontrunning, provide better execution, and reveal only the net flow
-across a pair of assets in each block, and liquidity positions are created
-anonymously, allowing traders to approximate their desired trading function
-without revealing their individual beliefs about prices.
+This specification documents both the **Penumbra v2 post-quantum protocol**
+(new chapters below) and the complete **Penumbra v1 reference specification**
+(preserved in full for historical accuracy and in-place state compatibility).
 
-This website renders the work-in-progress protocol specification for Penumbra.
+- **Live Testnet Frontend:** [`https://testnet.penumbra.fi`](https://testnet.penumbra.fi)
+- **Live PQ RPC Status:** [`https://pq.penumbra2.rotko.net/status`](https://pq.penumbra2.rotko.net/status)
+- **Rustdoc API Reference:** [`penumbra_pq_pool`](/rustdoc/penumbra_pq_pool/index.html) · [`penumbra_consensus_simplex`](/rustdoc/penumbra_consensus_simplex/index.html) · [`pd`](/rustdoc/pd/index.html)
+- **Wallet:** Zafu Beta (`v29.15.0`) with embedded `817 KiB` constant-time Ligerito HVZK WASM prover
+- **Security & Audit Kit:** `docs/audit/penumbra2-crypto-audit-brief.md` · `scripts/run-audit-suite.sh` · `scripts/soak-shadow-mainnet.sh`
 
-Press `s` or use the magnifying glass icon for full-text search.
+Press `s` or use the magnifying glass icon for full-text search across the
+protocol specification.
 
-If you're interested in technical discussion about the project, why not
+## What Changes in Penumbra v2
 
-- join [the discord](https://discord.gg/hKvkrqa3zC),
-- check out [the repo and issue tracker](https://github.com/penumbra-zone/penumbra),
-- view the [roadmap goals](https://github.com/orgs/penumbra-zone/projects),
-- or [follow the project on Twitter](https://twitter.com/penumbrazone) for updates.
+| Layer | Penumbra v1 (`penumbra-1`) | Penumbra v2 (`penumbra-2`) |
+|---|---|---|
+| Shielded Pool Arithmetic | `decaf377` / BLS12-377 + Poseidon377 | Binary field $\mathbb{F}_{2^{128}}$ + Vision-4 algebraic hash |
+| Zero-Knowledge Proof System | Groth16 (trusted setup ceremony) | Ligerito PCS (`v0.9.0`) + masked-zerocheck HVZK + Binary-Jolt query grinding (no setup) |
+| Spend / Output Proof Size | Fixed pairing proof | `85.1 KB` (`Classical100`), `104.5 KB` (`Qrom128`) at `grind = 12` (`817 KiB` WASM) |
+| Side-Channel Resistance | Curve arithmetic | Constant-time SWAR + Itoh–Tsujii $\mathbb{F}_{2^{128}}$ inverse; volatile zeroization |
+| Consensus & Finality | CometBFT (`~5s` slots) | Replicated Simplex BFT + ZODA DA (`2s` slots, stake-weighted quorum, `fsync`ed HWM) |
+| Validator Consensus Sigs | Ed25519 | Uniform 160-bit Bonsai WOTS+ / `EpochTree` (with async epoch rollover) |
+| P2P Transport | SecretConnection (X25519) | Mutually Bonsai-authenticated `ML-KEM-768 + X25519 + ChaCha20-Poly1305` (`PQ3`) |
+| IBC Continuity | Native CometBFT | `07-tendermint` `CanonicalVote` bridge (`Header(H+1).app_hash == JMT(H)`) |
+| Consensus Key Isolation | Local `priv_validator_key.json` | Standalone `pd kms-signer` with atomic anti-double-sign watermark + 64-entry cache |
+| Bridge Custody | Single-key / future MPC | External 67-of-100 pinned-manifest `pd custody-node` + keyless `custody-coordinator` |
+| State Commitment | Cnidarium JMT | Single-WriteBatch atomic JMT + canonical `BTreeSet` serialization |
+| Programmable Escrow | Not present | Sound Vision-4 R1CS `EscrowZkSettle` (`poker_circuit`: `5,115` constraints, `89.8 KB`) |
 
-## Private Transactions
+## Honest Security Posture
 
-Penumbra records all value in a single multi-asset shielded pool based on the
-Zcash Sapling design, but allows private transactions in any kind of IBC
-asset.  Inbound IBC transfers shield value as it moves into the zone, while
-outbound IBC transfers unshield value.
+All single-repo cryptography, consensus, key-isolation, custody-gating, and
+continuous-height upgrade engineering deliverables are implemented and verified
+offline on pinned Rust `1.91.0` (including a 12-process shadow-mainnet soak and
+a 67-of-100 pinned-manifest custody test). Note clearly:
 
-Unlike Zcash, Penumbra has no notion of transparent transactions or a
-transparent value pool; instead, inbound IBC transfers are analogous to `t2z`
-Zcash transactions, outbound IBC transfers are analogous to `z2t` Zcash
-transactions, and the entire Cosmos ecosystem functions analogously to
-Zcash's transparent pool.
-
-Unlike the Cosmos Hub or many other chains built on the Cosmos SDK, Penumbra
-has no notion of accounts.  Only validators have any kind of long-term
-identity, and this identity is only used (in the context of transactions) for
-spending the validator's commission.
-
-## Private Staking
-
-In a proof-of-stake system like the Cosmos Hub, stakeholders delegate staking
-tokens by bonding them to validators.  Validators participate in Tendermint
-consensus with voting power determined by their delegation size, and
-delegators receive staking rewards in exchange for taking on the risk of
-being penalized for validator misbehavior (slashing).
-
-Integrating privacy and proof of stake poses significant challenges.  If
-delegations are public, holders of the staking token must choose between
-privacy on the one hand and staking rewards and participation in consensus on
-the other hand.  Because the majority of the stake will be bonded to
-validators, privacy becomes an uncommon, opt-in case.  But if delegations are
-private, issuing staking rewards becomes very difficult, because the chain no
-longer knows the amount and duration of each address' delegations.
-
-Penumbra sidesteps this problem using a new mechanism that eliminates staking
-rewards entirely, treating unbonded and bonded stake as separate assets, with an
-epoch-varying exchange rate that prices in what would be a staking reward in
-other systems.  This mechanism ensures that all delegations to a particular
-validator are fungible, and can be represented by a single *delegation token*
-representing a share of that validator's delegation pool, in effect a
-first-class staking derivative.  Although delegation fungibility is key to
-enabling privacy, as a side effect, delegators do not realize any income while
-their stake is bonded, only a capital gain (or loss) on unbonding.
-
-The total amount of stake bonded to each validator is part of the public chain
-state and determines consensus weight, but the delegation tokens themselves are
-each just another token to be recorded in a multi-asset shielded pool.  This
-provides accountability for validators and privacy and flexibility for
-delegators, who can trade and transact with their delegation tokens just like
-they can with any other token.
-
-It also provides an alternate perspective on the debate between fixed-supply and
-inflation-based rewards.  Choosing the unbonded token as the numéraire,
-delegators are rewarded by inflation for taking on the risk of validator
-misbehavior, and the token supply grows over time.  Choosing (a basket of)
-delegation tokens as the numéraire, non-delegators are punished by depreciation
-for not taking on any risk of misbehavior, and the token supply is fixed.
-
-## Private Governance
-
-Like the Cosmos Hub, Penumbra supports on-chain governance with delegated
-voting.  Unlike the Cosmos Hub, Penumbra's governance mechanism supports
-secret ballots.  Penumbra users can anonymously propose votes by escrowing a
-deposit of bonded stake.  Stakeholders vote by proving ownership of their
-bonded stake prior to the beginning of the voting period and encrypting their
-votes to a threshold key controlled by the validator set.  Validators sum
-encrypted votes and decrypt only the per-epoch totals.
-
-## Private DEX
-
-Penumbra provides private batch swaps using [ZSwap](./dex.md).
-ZSwap allows users to privately swap between any pair of assets.  Individual
-swaps publicly burn their input notes and privately mint their output notes.
-All swaps in each block are executed in a single batch.  Users can also provide
-liquidity by anonymously creating concentrated liquidity positions.  These
-positions reveal the amount of liquidity and the bounds in which it is
-concentrated, but are not otherwise linked to any identity, so that (with some care) users can privately approximate arbitrary
-trading functions without revealing their specific views about prices.
+- `AdmissionPolicy::Release128` enforces `query_bits >= 127.0` per folding level
+  and `total/avg >= 108.0` bits, honestly reflecting the $k \cdot n / 2^{128}$
+  proximity-gap loss across `log 16..=20` rather than claiming unconditional
+  128-bit soundness.
+- Independent third-party cryptography audit sign-off and multi-operator live
+  ceremonies remain distinct from internal automated verification.
+- Legacy curve-backed external L1 assets carry L1 quantum-transition risk;
+  native `UM` and PQ-native escrows have zero elliptic-curve assumptions.

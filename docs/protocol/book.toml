@@ -1,28 +1,20 @@
 [book]
-authors = ["Penumbra Team"]
+authors = ["Penumbra v2 Contributors", "Rotko Networks"]
 language = "en"
-multilingual = false
 src = "src"
-title = "The Penumbra Protocol"
-
-[preprocessor.katex]
-
-[preprocessor.mermaid]
-command = "mdbook-mermaid"
+title = "The Penumbra v2 Protocol"
 
 [output.html]
 default-theme = "coal"
 preferred-dark-theme = "coal"
-curly-quotes = true
+smart-punctuation = true
+mathjax-support = true
 fold = { enable = true, level = 1 }
-git-repository-url = "https://github.com/penumbra-zone/penumbra"
-additional-js =["theme/js/mermaid.min.js", "theme/js/mermaid-init.js"]
+git-repository-url = "https://github.com/penumbrafi/penumbra"
+additional-js = ["theme/js/mermaid.min.js", "theme/js/mermaid-init.js"]
 
 [output.linkcheck]
-# Consider setting `follow-web-links=true` ad-hoc, to validate external URLs.
+optional = true
 follow-web-links = false
 warning-policy = "ignore"
-
-# The buf.build website doesn't support HTTP HEAD calls, returning 405.
-# Only relevant when `follow-web-links=true`.
 exclude = ['buf\.build']
