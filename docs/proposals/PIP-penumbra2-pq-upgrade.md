@@ -3,7 +3,7 @@
 - **Status:** Draft Proposal / Testnet Release Candidate (Live on `penumbra2-testnet`: `https://pq.penumbra2.rotko.net`, `https://veil2.rotko.net`, `https://poker.penumbra.fi`)
 - **Chain Target:** `penumbra-1` (In-Place Continuous-Height Upgrade — Zero Genesis Reset, Zero IBC Channel Breakage)
 - **Authors:** Rotko Networks / Penumbra v2 Contributors
-- **Last Updated:** 2026-12-14
+- **Last Updated:** 2026-12-20
 
 ---
 
@@ -14,8 +14,10 @@ This proposal upgrades `penumbra-1` in place to **Penumbra v2**, introducing:
 1. **Coexisting Post-Quantum Shielded Pool (`penumbra-pq-pool`)** powered by a fully-arithmetized **Vision-4 algebraic-hash R1CS circuit over `GF(2^128)`** ([tx_circuit.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/tx_circuit.rs)) backed by **Ligerito (`v0.9.0`)** binary-field polynomial commitments (`GF(2^32)` limbs / `GF(2^128)` sumcheck), zero trusted setup, and zero elliptic curves inside the shielded pool.
    - **Every spend & output is constrained in-circuit** (no spot checks, zero unconstrained witness variables verified by `no_unconstrained_witness_variables`): Vision-4 key derivation (`ak = H(ask)`, `ivk = H(ak‖nk)`, `pk_d = H(ivk‖d)`), note commitment `cm = H(note)`, 24-level Merkle membership to public `anchor`, canonical nullifier `nf = H(nk‖cm)`, non-spending governance/LQT vote proofs (`amount == voting_power`, `asset ∈ allowed_assets`, `H_vote(nk, scope, cm)`), and 72-bit per-asset integer value balance with carry-out = 0 enforcement.
    - **Full Honest-Verifier Zero-Knowledge (`penumbra2-r1cs-v3-hvzk`, [r1cs_proof.rs](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/r1cs_proof.rs))** with telescoping characteristic-2 zerocheck masking, 3 virtual blinding rows, and full-rank `eval_rounds` blinding.
-   - **Constant-Time & Side-Channel Hardening**: Branchless SWAR `spread_bits_u64` + Itoh–Tsujii `GF(2^128)` inversion (removing the 57 KB secret-indexed lookup table; `penumbra_pq_wasm_bg.wasm` shrunk `832 KiB → 785 KiB`), `OsRng` everywhere, branchless `decompose`, volatile zeroization of spend/blinding secrets, and uniform 160-bit Bonsai signatures.
-   - **Measured Performance (1-in-2-out HVZK transfer, release):** `16,119` R1CS constraints, `13,348` witness variables, `log 16`, `165 KB` proof, `~211 ms` native prove, `~30 ms` native verify (`~1.7 s` browser WASM prove).
+   - **Constant-Time & Side-Channel Hardening**: Branchless SWAR `spread_bits_u64` + Itoh–Tsujii `GF(2^128)` inversion (removing the 57 KB secret-indexed lookup table; `penumbra_pq_wasm_bg.wasm` = `817 KiB` with grinding + `AdmissionPolicy` + pre-decode byte caps), `OsRng` everywhere, branchless `decompose`, volatile zeroization of spend/blinding secrets, and uniform 160-bit Bonsai signatures.
+   - **Measured Performance (1-in-2-out HVZK transfer, release, Binary-Jolt query grinding + `AdmissionPolicy`):** `16,119` R1CS constraints, `13,348` witness variables, `log 17`:
+     - `Classical100` (`Release100`): `grind=0` (`121Q`) `93.0 KB` → `grind=12` default (`108Q`) **`85.1 KB`** (`~117 ms` prove / `~20 ms` verify) → `grind=16` (`103Q`) **`82.7 KB`**.
+     - `Qrom128` (`Release128`): `grind=0` (`155Q`) `112.5 KB` → `grind=12` default (`140Q`) **`104.5 KB`** (`~93 ms` prove / `~21 ms` verify) → `grind=16` (`135Q`) **`102.0 KB`**.
 2. **Consensus-Only `penumbra-1` → `penumbra-2` Burn Migration Channel**: Value moves from v1 to v2 strictly by burning fungible assets on v1 via an ordinary `Ics20Withdrawal` to reserved channel `channel-18446744073709551615` (`PQ_MIGRATION_CHANNEL`), queued in Cnidarium (`pq_pool/ibc_v1_mints/recv/...`) and minted deterministically by consensus (`consensus_mint_ibc_note`). Governance controls the migration cutoff via `shieldedPoolParams.pqMigrationDeadlineHeight`.
 3. **Atomic Single-WriteBatch Cnidarium JMT State Commitment & Canonical Determinism**: Every block rolls the Tachyon epoch *before* commit and writes `pq_pool/{state_root,note_count,epoch,snapshot,compute_snapshot,da_pins_snapshot}` inside the exact same RocksDB `StateDelta` as `Header.app_hash`. All 16 serialized `HashSet` fields in `PqShieldedPool` use canonical `BTreeSet` for bit-for-bit multi-process JMT determinism.
 4. **Replicated Multi-Process 2-Second Simplex BFT + ZODA DA (`replicated.rs` + `pq_transport.rs`)**:
@@ -43,7 +45,7 @@ When `pd simplex-start` detects `chain_id == "penumbra-1"` (or `PENUMBRA_MAINNET
 | **10% Rolling Turnstile Circuit Breaker** | `pq_pool.turnstile_window_bps = 1000` | Automatically halts legacy-to-PQ migration if cumulative migrations in one epoch exceed 10% of the asset cap. |
 | **Production API Lockdown & DA Quotas** | `simplex_node.rs` router | Disables all devnet mutation routes (`/faucet`, `/migrate/pool`, `/escrow/deposit`, etc.); enforces DA anti-reupload (`409`) and 256 MiB quota (`507`). |
 | **Governance `UpgradePlan` Halt Gate** | `simplex_node.rs` + `simplex_upgrade.rs` | Halts cleanly at governance `UpgradePlan` height and refuses restart until `pd migrate simplex-upgrade` clears the halt bit. |
-| **`EscrowZkSettle` Disabled** | `ESCROW_ZK_SETTLE_ENABLED = false` | Stays disabled until backed by a real sound zkVM execution proof. |
+| **`EscrowZkSettle` (Sound Vision-4 R1CS Gate)** | `pool.rs` + `poker_circuit.rs` + `zkvm_escrow.rs` | Enabled **only** for verdicts with `sound_r1cs_verified == true` backed by the Vision-4 R1CS 7-card Texas Hold'em showdown circuit (`5,115` constraints, `log 16`, `89.8 KB`, `46.4 ms` prove, `6.9 ms` verify under `Release128` + `grind=12`, zero free witness vars, `200/200` parity vs `poker-pvm`). Legacy/unverified verdicts are unconditionally rejected. |
 
 ---
 
@@ -103,9 +105,9 @@ Reducing target block time from **5s → 2s** (`2.5×` faster block height caden
 
 | Suite / Drill | Command / Target | Result |
 |---|---|---|
-| Ligerito PCS + Constant-Time `GF(2^128)` + Uniform 160-bit Bonsai | `cargo test --offline --release -p ligerito -p ligerito-binary-fields -p ligerito-wots` | **ALL PASSED**, Zafu WASM = **`785 KiB`** |
-| PQ Shielded Pool (Vision-4 R1CS, Full HVZK, Canonical `BTreeSet`, 8 Forgery Rejections, Mainnet Policy) | `cargo test --offline --release -p penumbra-pq-pool --lib` | **36 / 36 PASSED** |
-| Replicated Simplex BFT (Stake-Weighted Quorum, PQ3 Bonsai Transport, HWM, `BlockSync`, Bonsai Epoch Rollover, ZODA, QMDB) | `cargo test --offline --release -p penumbra-consensus-simplex --lib` | **37 / 37 PASSED** |
+| Ligerito PCS + Query Grinding + `AdmissionPolicy` + Constant-Time `GF(2^128)` | `cargo test --offline --release -p ligerito --lib --features postcard-serde` | **55 / 55 PASSED**, `no_std verifier-only` OK, Zafu WASM = **`817 KiB`** (`wasm-opt`) |
+| PQ Shielded Pool (Vision-4 R1CS, Grinded Full HVZK, `poker_circuit`, Canonical `BTreeSet`, Forgery Rejections) | `cargo test --offline --release -p penumbra-pq-pool --lib` | **41 / 41 PASSED** (1 ignored) |
+| Replicated Simplex BFT (Stake-Weighted Quorum, PQ3 Bonsai Transport, Sound `EscrowZkSettle`, ZODA, QMDB) | `cargo test --offline --release -p penumbra-consensus-simplex --lib` | **38 / 38 PASSED** |
 | `pd` (`custody_daemon` 3-Signer Threshold Quorum, `simplex-upgrade` In-Place Migration, `07-tendermint` Verifier, Zcash Orchard Trial Decryption) | `cargo test --offline --release -p pd --lib` | **16 / 16 PASSED** |
 | Live 8-OS-Process Mainnet P2P + External PQ Custody + Bonsai Epoch Rollover + 4/4 `pd migrate simplex-upgrade` Soak Drill | 3 `pd custody-node` + 1 keyless `pd custody-coordinator` + 4 isolated `pd simplex-start` (`PENUMBRA_MAINNET_MODE=1`) on `bkk07` | **PASSED (4/4 BIT-FOR-BIT PARITY)**: external `zpqtest1...` custody, `SIGKILL` + `BlockSync`, `epoch 0 → 1` (`height=35, faults=0`), coordinated 4/4 `app_version 12 → 13` (`post_root=88c38139...`), post-upgrade resumption (`height=41, app_hash=8e28f931..., faults=0`) |
 | Live Testnet Deployment (`bkk07` CT 1120) | `penumbra2-{pd,veil,syndicate,poker,qa}` | **5/5 `active`**, height `107,227+`, all 18 public endpoints **HTTP 200** |

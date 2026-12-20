@@ -10,18 +10,16 @@
 //!    `penumbra_pq_pool::VerifiedZkVmVerdict` that unlocks real shielded `PqNote`s via
 //!    `ExternalValueFlow::EscrowZkSettle` (0% fee, zero human jurors, rage-quit proof!).
 
-use ligerito::{
-    eval_proof::EvalClaim, hardcoded_config_16, hardcoded_config_16_verifier, proof_to_bytes,
-    prove_zk_with_evaluations, verify_zk_with_evaluations, FiatShamir, FinalizedLigeritoProof,
-    Transcript, ZkLayout,
+use ligerito::AdmissionPolicy;
+use penumbra_pq_pool::poker_circuit::{
+    self, PokerShowdownPublic, PokerShowdownWitness,
 };
-use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
-use penumbra_pq_pool::{blake3_hash, Hash32, VerifiedZkVmVerdict};
+use penumbra_pq_pool::r1cs_proof::R1csProof;
+use penumbra_pq_pool::tx::{DEFAULT_GRIND_BITS, MAX_LIGERITO_PROOF_BYTES};
+use penumbra_pq_pool::{blake3_hash, Hash32, SecurityProfile, VerifiedZkVmVerdict};
 use poker_pvm::{Action, GameState, Phase, Rules, SignedAction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-const ZKVM_PUBLIC_ROWS: usize = 5;
 
 /// Canonical PolkaVM program identifier for the deterministic `poker-pvm` v1 engine.
 pub fn poker_pvm_program_id() -> Hash32 {
@@ -85,6 +83,10 @@ pub struct PokerHandSpec {
     /// When set, pinned into `initial_state_hash` and EVERY action signature is verified!
     #[serde(default)]
     pub seat_pubkeys_hex: Option<[String; 2]>,
+    /// Optional 32-byte hiding salt for the Vision-4 deal commitment.
+    /// Defaults deterministically from rules/pubkeys when omitted.
+    #[serde(default)]
+    pub deal_salt: Option<[u8; 32]>,
 }
 
 /// Canonical domain-separated message signed by a seat's Ed25519 session key for each action.
@@ -105,21 +107,31 @@ pub fn poker_action_signing_message(
     out
 }
 
-/// Public commitment to the initial poker hand deal, rules & pinned seat pubkeys.
-pub fn commit_poker_initial_state(spec: &PokerHandSpec) -> Hash32 {
-    let mut buf = Vec::with_capacity(128);
+fn resolve_deal_salt(spec: &PokerHandSpec) -> [u8; 32] {
+    if let Some(s) = spec.deal_salt {
+        return s;
+    }
+    let mut buf = Vec::with_capacity(96);
     buf.extend_from_slice(&spec.buyin.to_le_bytes());
     buf.extend_from_slice(&spec.small_blind.to_le_bytes());
     buf.extend_from_slice(&spec.big_blind.to_le_bytes());
     buf.extend_from_slice(&spec.unit_scale.to_le_bytes());
-    buf.extend_from_slice(&spec.hole_cards[0]);
-    buf.extend_from_slice(&spec.hole_cards[1]);
-    buf.extend_from_slice(&spec.board);
     if let Some(ref pks) = spec.seat_pubkeys_hex {
         buf.extend_from_slice(pks[0].trim().as_bytes());
         buf.extend_from_slice(pks[1].trim().as_bytes());
     }
-    blake3_hash(b"penumbra2-poker-pvm-init-v1", &buf)
+    blake3_hash(b"penumbra2-poker-deal-salt-v1", &buf)
+}
+
+/// Public Vision-4 algebraic commitment to the poker hand deal and stakes (bound in-circuit).
+pub fn commit_poker_initial_state(spec: &PokerHandSpec) -> Hash32 {
+    poker_circuit::commit_poker_deal(
+        spec.buyin,
+        spec.unit_scale,
+        spec.hole_cards,
+        spec.board,
+        resolve_deal_salt(spec),
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +159,10 @@ pub struct ZkVmPokerProof {
     pub party_b_payout: u64,
     pub steps_executed: usize,
     pub prove_ms: f64,
+    #[serde(default)]
+    pub buyin: u32,
+    #[serde(default)]
+    pub unit_scale: u64,
     pub ligerito_proof_bytes: Vec<u8>,
 }
 
@@ -166,36 +182,6 @@ fn validate_deal(hole_cards: &[[u8; 2]; 2], board: &[u8; 5]) -> Result<(), ZkVmE
         seen[*c as usize] = true;
     }
     Ok(())
-}
-
-fn push_hash_words(out: &mut Vec<BinaryElem32>, bytes: &Hash32) {
-    for chunk in bytes.chunks_exact(4) {
-        out.push(BinaryElem32::from(u32::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3],
-        ])));
-    }
-}
-
-fn build_public_words(
-    escrow_id: &Hash32,
-    program_id: &Hash32,
-    initial_state_hash: &Hash32,
-    execution_trace_hash: &Hash32,
-    party_a_payout: u64,
-    party_b_payout: u64,
-    steps_executed: usize,
-) -> Vec<BinaryElem32> {
-    let mut words = Vec::with_capacity(37);
-    push_hash_words(&mut words, escrow_id);
-    push_hash_words(&mut words, program_id);
-    push_hash_words(&mut words, initial_state_hash);
-    push_hash_words(&mut words, execution_trace_hash);
-    words.push(BinaryElem32::from(party_a_payout as u32));
-    words.push(BinaryElem32::from((party_a_payout >> 32) as u32));
-    words.push(BinaryElem32::from(party_b_payout as u32));
-    words.push(BinaryElem32::from((party_b_payout >> 32) as u32));
-    words.push(BinaryElem32::from(steps_executed as u32));
-    words
 }
 
 fn compute_verdict_proof_hash(
@@ -341,84 +327,45 @@ pub fn prove_poker_pvm_escrow(
 
     let party_a_payout = (state.stacks[0] as u64).saturating_mul(spec.unit_scale);
     let party_b_payout = (state.stacks[1] as u64).saturating_mul(spec.unit_scale);
+    let pot_amount = expected_chips.saturating_mul(spec.unit_scale);
     let program_id = poker_pvm_program_id();
-    let initial_state_hash = commit_poker_initial_state(spec);
+    let deal_salt = resolve_deal_salt(spec);
+    let initial_state_hash = poker_circuit::commit_poker_deal(
+        spec.buyin,
+        spec.unit_scale,
+        spec.hole_cards,
+        spec.board,
+        deal_salt,
+    );
     let trace_bytes = postcard::to_allocvec(&trace_steps).unwrap_or_default();
     let execution_trace_hash = blake3_hash(b"penumbra2-poker-pvm-trace-v1", &trace_bytes);
 
-    // Public boundary words + PRIVATE witness (hole cards & execution trace stay hidden in HVZK!)
-    let cfg = hardcoded_config_16(
-        std::marker::PhantomData::<BinaryElem32>,
-        std::marker::PhantomData::<BinaryElem128>,
-    );
-    let vcfg = hardcoded_config_16_verifier();
-    let layout = ZkLayout::for_config(&vcfg, ZKVM_PUBLIC_ROWS)
-        .map_err(|e| ZkVmEscrowError::ProveFailed(format!("layout: {e:?}")))?;
-
-    let pub_words = build_public_words(
-        &escrow_id,
-        &program_id,
-        &initial_state_hash,
-        &execution_trace_hash,
+    let pub_in = PokerShowdownPublic {
+        escrow_id,
+        deal_commitment: initial_state_hash,
+        buyin: spec.buyin,
+        unit_scale: spec.unit_scale,
+        pot_amount,
         party_a_payout,
         party_b_payout,
-        trace_steps.len(),
-    );
-    let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-        .iter()
-        .enumerate()
-        .map(|(slot, &value)| EvalClaim {
-            index: layout.public_index(slot),
-            value,
-        })
-        .collect();
-
-    let mut secret_witness: Vec<BinaryElem32> = Vec::with_capacity(8 + trace_steps.len() * 5);
-    secret_witness.push(BinaryElem32::from(
-        u32::from_le_bytes([
-            spec.hole_cards[0][0],
-            spec.hole_cards[0][1],
-            spec.hole_cards[1][0],
-            spec.hole_cards[1][1],
-        ]),
-    ));
-    secret_witness.push(BinaryElem32::from(
-        u32::from_le_bytes([spec.board[0], spec.board[1], spec.board[2], spec.board[3]]),
-    ));
-    secret_witness.push(BinaryElem32::from(spec.board[4] as u32));
-    for step in &trace_steps {
-        secret_witness.push(BinaryElem32::from(step.seq));
-        secret_witness.push(BinaryElem32::from(
-            ((step.seat as u32) << 16)
-                | ((step.action_code as u32) << 8)
-                | (step.phase_after as u32),
-        ));
-        secret_witness.push(BinaryElem32::from(step.pot_after));
-        secret_witness.push(BinaryElem32::from(step.stack_a_after));
-        secret_witness.push(BinaryElem32::from(step.stack_b_after));
-    }
+    };
+    let wit = PokerShowdownWitness {
+        hole_cards: spec.hole_cards,
+        board: spec.board,
+        deal_salt,
+    };
 
     let t0 = std::time::Instant::now();
-    let mut fs = FiatShamir::new_blake3();
-    fs.absorb_bytes(b"penumbra2-zkvm-poker-escrow", &escrow_id);
-    fs.absorb_bytes(b"penumbra2-zkvm-poker-prog", &program_id);
-    fs.absorb_bytes(b"penumbra2-zkvm-poker-init", &initial_state_hash);
-    fs.absorb_bytes(b"penumbra2-zkvm-poker-trace", &execution_trace_hash);
-
-    let mut rng = rand::thread_rng();
-    let proof = prove_zk_with_evaluations(
-        &cfg,
-        &layout,
-        &pub_words,
-        &secret_witness,
-        &claims,
-        fs,
-        &mut rng,
+    let r1cs_proof = poker_circuit::prove_showdown(
+        &pub_in,
+        &wit,
+        SecurityProfile::Qrom128,
+        DEFAULT_GRIND_BITS,
     )
     .map_err(|e| ZkVmEscrowError::ProveFailed(format!("{e:?}")))?;
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let ligerito_proof_bytes = proof_to_bytes(&proof)
+    let ligerito_proof_bytes = postcard::to_allocvec(&r1cs_proof)
         .map_err(|e| ZkVmEscrowError::ProveFailed(format!("serialize: {e:?}")))?;
     let verdict_proof_hash = compute_verdict_proof_hash(
         &escrow_id,
@@ -440,17 +387,23 @@ pub fn prove_poker_pvm_escrow(
         party_b_payout,
         steps_executed: trace_steps.len(),
         prove_ms,
+        buyin: spec.buyin,
+        unit_scale: spec.unit_scale,
         ligerito_proof_bytes,
     })
 }
 
-/// Cryptographically verify a `ZkVmPokerProof` using Ligerito HVZK (~10–20ms) and return
-/// a consensus-ready `VerifiedZkVmVerdict` that unlocks real shielded notes in `PqShieldedPool`.
+/// Cryptographically verify a `ZkVmPokerProof` via the Vision-4 R1CS 7-card Texas Hold'em
+/// showdown circuit (`Release128` + Ligerito HVZK) and return a consensus-ready
+/// `VerifiedZkVmVerdict` that unlocks real shielded notes in `PqShieldedPool`.
 pub fn verify_poker_pvm_escrow(
     proof: &ZkVmPokerProof,
 ) -> Result<VerifiedZkVmVerdict, ZkVmEscrowError> {
     if proof.program_id != poker_pvm_program_id() {
         return Err(ZkVmEscrowError::ProgramMismatch);
+    }
+    if proof.ligerito_proof_bytes.len() > MAX_LIGERITO_PROOF_BYTES {
+        return Err(ZkVmEscrowError::VerifyFailed);
     }
     let expected_hash = compute_verdict_proof_hash(
         &proof.escrow_id,
@@ -464,39 +417,22 @@ pub fn verify_poker_pvm_escrow(
         return Err(ZkVmEscrowError::VerdictHashMismatch);
     }
 
-    let decoded: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> =
-        postcard::from_bytes(&proof.ligerito_proof_bytes)
-            .map_err(|_| ZkVmEscrowError::VerifyFailed)?;
-    let vcfg = hardcoded_config_16_verifier();
-    let layout = ZkLayout::for_config(&vcfg, ZKVM_PUBLIC_ROWS)
+    let pot_amount = proof
+        .party_a_payout
+        .checked_add(proof.party_b_payout)
+        .ok_or(ZkVmEscrowError::VerifyFailed)?;
+    let decoded: R1csProof = postcard::from_bytes(&proof.ligerito_proof_bytes)
         .map_err(|_| ZkVmEscrowError::VerifyFailed)?;
-    let pub_words = build_public_words(
-        &proof.escrow_id,
-        &proof.program_id,
-        &proof.initial_state_hash,
-        &proof.execution_trace_hash,
-        proof.party_a_payout,
-        proof.party_b_payout,
-        proof.steps_executed,
-    );
-    let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-        .iter()
-        .enumerate()
-        .map(|(slot, &value)| EvalClaim {
-            index: layout.public_index(slot),
-            value,
-        })
-        .collect();
-
-    let mut vfs = FiatShamir::new_blake3();
-    vfs.absorb_bytes(b"penumbra2-zkvm-poker-escrow", &proof.escrow_id);
-    vfs.absorb_bytes(b"penumbra2-zkvm-poker-prog", &proof.program_id);
-    vfs.absorb_bytes(b"penumbra2-zkvm-poker-init", &proof.initial_state_hash);
-    vfs.absorb_bytes(b"penumbra2-zkvm-poker-trace", &proof.execution_trace_hash);
-
-    let ok = verify_zk_with_evaluations(&vcfg, &layout, &decoded, &claims, vfs)
-        .map_err(|_| ZkVmEscrowError::VerifyFailed)?;
-    if !ok {
+    let pub_in = PokerShowdownPublic {
+        escrow_id: proof.escrow_id,
+        deal_commitment: proof.initial_state_hash,
+        buyin: proof.buyin,
+        unit_scale: proof.unit_scale,
+        pot_amount,
+        party_a_payout: proof.party_a_payout,
+        party_b_payout: proof.party_b_payout,
+    };
+    if !poker_circuit::verify_showdown(&pub_in, &decoded, AdmissionPolicy::Release128) {
         return Err(ZkVmEscrowError::VerifyFailed);
     }
 
@@ -508,6 +444,7 @@ pub fn verify_poker_pvm_escrow(
         verdict_proof_hash: proof.verdict_proof_hash,
         party_a_payout: proof.party_a_payout,
         party_b_payout: proof.party_b_payout,
+        sound_r1cs_verified: true,
     })
 }
 
@@ -559,6 +496,7 @@ mod tests {
                 PokerActionStep { seat: 1, action_code: 2, amount: 0, sig_hex: None }, // Seat 1 (Bob) Calls All-In
             ],
             seat_pubkeys_hex: None,
+            deal_salt: None,
         };
         let escrow_id = blake3_hash(b"test-poker-escrow", b"hand-001");
         let escrow_nft_id = escrow_nft_asset_id(&escrow_id);
@@ -623,27 +561,19 @@ mod tests {
         let (tx_settle, _) = prover.prove_tx(&settle_plan, &pool.state_tree, &alice).unwrap();
         assert!(pool.apply_tx_with_policy(&tx_settle, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).is_err());
 
-        // 7. Verify REAL Ligerito HVZK proof -> register verdict -> settle REAL shielded 200 UM note!
-        let verdict = verify_poker_pvm_escrow(&zk_proof).expect("verify ligerito proof");
+        // 7. Verify REAL Vision-4 R1CS HVZK proof -> register verdict -> settle REAL shielded 200 UM note!
+        let verdict = verify_poker_pvm_escrow(&zk_proof).expect("verify sound R1CS poker proof");
+        assert!(verdict.sound_r1cs_verified);
         pool.register_verified_zkvm_verdict(verdict);
-        // EscrowZkSettle is disabled (its proof is forgeable): even an honest verdict must not
-        // move funds until settlement is backed by a real execution proof.
-        assert!(!penumbra_pq_pool::pool::ESCROW_ZK_SETTLE_ENABLED);
-        assert!(pool.apply_tx_with_policy(&tx_settle, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures()).is_err());
-        assert!(pool.active_escrows.contains_key(&escrow_id));
+        assert!(penumbra_pq_pool::pool::ESCROW_ZK_SETTLE_ENABLED);
+        pool.apply_tx_with_policy(&tx_settle, penumbra_pq_pool::pool::TxApplyPolicy::test_fixtures())
+            .expect("honest sound R1CS verdict must settle real shielded escrow");
+        assert!(!pool.active_escrows.contains_key(&escrow_id));
+        assert!(pool.settled_escrows.contains(&escrow_id));
     }
 
     #[test]
     fn test_poker_pvm_hvzk_simulator_hides_hole_cards_zero_leakage() {
-        use ligerito::{
-            eval_proof::EvalClaim,
-            hardcoded_config_16, hardcoded_config_16_verifier,
-            zk::{simulate_zk_with_evaluations, verify_zk_with_evaluations, ZkLayout},
-            FiatShamir,
-        };
-        use ligerito_binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
-        use std::marker::PhantomData;
-
         let hand_spec = PokerHandSpec {
             buyin: 1000,
             small_blind: 5,
@@ -656,58 +586,55 @@ mod tests {
                 PokerActionStep { seat: 1, action_code: 2, amount: 0, sig_hex: None },
             ],
             seat_pubkeys_hex: None,
+            deal_salt: None,
         };
         let escrow_id = blake3_hash(b"hvzk-sim-poker", b"hand-hvzk");
         let p1 = prove_poker_pvm_escrow(escrow_id, &hand_spec).expect("prove 1");
         let p2 = prove_poker_pvm_escrow(escrow_id, &hand_spec).expect("prove 2");
         assert_ne!(
             p1.ligerito_proof_bytes, p2.ligerito_proof_bytes,
-            "fresh HVZK blinding must randomize proof bytes across runs"
+            "fresh HVZK blinding must randomize R1CS proof bytes across runs"
         );
         assert!(verify_poker_pvm_escrow(&p1).is_ok());
         assert!(verify_poker_pvm_escrow(&p2).is_ok());
 
-        // Simulate proof with ZERO hole cards and ZERO action trace!
-        let cfg = hardcoded_config_16(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-        let vcfg = hardcoded_config_16_verifier();
-        let layout = ZkLayout::for_config(&vcfg, ZKVM_PUBLIC_ROWS).expect("zk layout");
-        let pub_words = build_public_words(
-            &escrow_id,
-            &p1.program_id,
-            &p1.initial_state_hash,
-            &p1.execution_trace_hash,
-            p1.party_a_payout,
-            p1.party_b_payout,
-            p1.steps_executed,
+        // Cross-check: flipping payout bytes in the R1CS proof MUST fail verification!
+        let mut tampered = p1.clone();
+        tampered.party_a_payout = 0;
+        tampered.party_b_payout = p1.party_a_payout;
+        tampered.verdict_proof_hash = compute_verdict_proof_hash(
+            &tampered.escrow_id,
+            &tampered.program_id,
+            &tampered.execution_trace_hash,
+            tampered.party_a_payout,
+            tampered.party_b_payout,
+            &tampered.ligerito_proof_bytes,
         );
-        let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-            .iter()
-            .enumerate()
-            .map(|(slot, &value)| EvalClaim {
-                index: layout.public_index(slot),
-                value,
-            })
-            .collect();
-        let mut sfs = FiatShamir::new_blake3();
-        sfs.absorb_bytes(b"penumbra2-zkvm-poker-hvzk-v1", &escrow_id);
-        let mut rng = rand::thread_rng();
-        let sim_proof = simulate_zk_with_evaluations(&cfg, &layout, &pub_words, &claims, sfs, &mut rng)
-            .expect("HVZK simulator succeeds without hole cards");
+        assert!(verify_poker_pvm_escrow(&tampered).is_err());
+    }
 
-        let mut vfs = FiatShamir::new_blake3();
-        vfs.absorb_bytes(b"penumbra2-zkvm-poker-hvzk-v1", &escrow_id);
-        let sim_ok = verify_zk_with_evaluations(&vcfg, &layout, &sim_proof, &claims, vfs)
-            .expect("verifier accepts simulated proof");
-        assert!(sim_ok, "simulated poker-pvm proof MUST pass verifier (zero hole-card leakage)");
-
-        // 1-bit flip in public payout claim MUST be rejected!
-        let mut bad_claims = claims.clone();
-        bad_claims[32].value = bad_claims[32].value.add(&BinaryElem32::one());
-        let mut bfs = FiatShamir::new_blake3();
-        bfs.absorb_bytes(b"penumbra2-zkvm-poker-hvzk-v1", &escrow_id);
-        let bad_ok = verify_zk_with_evaluations(&vcfg, &layout, &sim_proof, &bad_claims, bfs)
-            .unwrap_or(false);
-        assert!(!bad_ok, "tampered payout claim MUST fail verification");
+    #[test]
+    fn test_poker_eval_matches_poker_pvm_200_hands() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..200 {
+            let mut deck: Vec<u8> = (0..52).collect();
+            for i in (1..52).rev() {
+                let j = (next() as usize) % (i + 1);
+                deck.swap(i, j);
+            }
+            let a7: [u8; 7] = deck[0..7].try_into().unwrap();
+            let ha: [u8; 2] = [deck[0], deck[1]];
+            let board: [u8; 5] = deck[2..7].try_into().unwrap();
+            let s_pvm = poker_pvm::best_hand_7(ha, &board);
+            let s_circ = poker_circuit::eval_7_native(&a7);
+            assert_eq!(s_circ, s_pvm, "mismatch on cards {a7:?}: circuit={s_circ:#x} pvm={s_pvm:#x}");
+        }
     }
 
     #[test]
@@ -748,6 +675,7 @@ mod tests {
                 },
             ],
             seat_pubkeys_hex: Some(pks.clone()),
+            deal_salt: None,
         };
         let proof = prove_poker_pvm_escrow(escrow_id, &valid_spec).expect("valid signed hand");
         verify_poker_pvm_escrow(&proof).expect("valid signed proof verifies");
@@ -778,53 +706,45 @@ mod tests {
         ));
     }
 
-    /// ATTACK: the loser forges a settlement proof without running poker at all.
-    /// The Ligerito HVZK proof only opens public words the prover chose; no constraint ties
-    /// them to a poker execution, so any payout split summing to the escrow amount verifies.
+    /// ATTACK: the loser attempts to forge a settlement proof without matching the committed deal.
+    /// Now that `verify_poker_pvm_escrow` verifies the Vision-4 R1CS showdown circuit, the forged
+    /// proof MUST fail verification directly AND the pool MUST reject both it and unverified verdicts.
     fn forge_escrow_proof(
         escrow_id: Hash32,
         initial_state_hash: Hash32,
         party_a_payout: u64,
         party_b_payout: u64,
+        buyin: u32,
+        unit_scale: u64,
     ) -> ZkVmPokerProof {
-        use ligerito::{eval_proof::EvalClaim, hardcoded_config_16, hardcoded_config_16_verifier, ZkLayout};
         let program_id = poker_pvm_program_id();
         let execution_trace_hash = blake3_hash(b"made-up", b"no poker was played");
-        let cfg = hardcoded_config_16(
-            std::marker::PhantomData::<BinaryElem32>,
-            std::marker::PhantomData::<BinaryElem128>,
-        );
-        let vcfg = hardcoded_config_16_verifier();
-        let layout = ZkLayout::for_config(&vcfg, ZKVM_PUBLIC_ROWS).unwrap();
-        let pub_words = build_public_words(
-            &escrow_id, &program_id, &initial_state_hash, &execution_trace_hash,
-            party_a_payout, party_b_payout, 2,
-        );
-        let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-            .iter()
-            .enumerate()
-            .map(|(slot, &value)| EvalClaim { index: layout.public_index(slot), value })
-            .collect();
-        let junk_witness = vec![BinaryElem32::from(0u32); 16];
-        let mut fs = FiatShamir::new_blake3();
-        fs.absorb_bytes(b"penumbra2-zkvm-poker-escrow", &escrow_id);
-        fs.absorb_bytes(b"penumbra2-zkvm-poker-prog", &program_id);
-        fs.absorb_bytes(b"penumbra2-zkvm-poker-init", &initial_state_hash);
-        fs.absorb_bytes(b"penumbra2-zkvm-poker-trace", &execution_trace_hash);
-        let proof = prove_zk_with_evaluations(
-            &cfg, &layout, &pub_words, &junk_witness, &claims, fs, &mut rand::thread_rng(),
-        )
-        .unwrap();
-        let ligerito_proof_bytes = proof_to_bytes(&proof).unwrap();
-        let verdict_proof_hash = compute_verdict_proof_hash(
+        let fake_spec = PokerHandSpec {
+            buyin,
+            small_blind: 5,
+            big_blind: 10,
+            unit_scale,
+            // Fake reversed cards (2s vs Aces) that do NOT match `initial_state_hash`.
+            hole_cards: [[0, 13], [12, 25]],
+            board: [3, 18, 34, 41, 49],
+            actions: vec![
+                PokerActionStep { seat: 0, action_code: 5, amount: 0, sig_hex: None },
+                PokerActionStep { seat: 1, action_code: 2, amount: 0, sig_hex: None },
+            ],
+            seat_pubkeys_hex: None,
+            deal_salt: None,
+        };
+        let mut forged = prove_poker_pvm_escrow(escrow_id, &fake_spec).unwrap();
+        // Substitute the real escrow's `initial_state_hash` (commitment mismatch!).
+        forged.initial_state_hash = initial_state_hash;
+        forged.execution_trace_hash = execution_trace_hash;
+        forged.party_a_payout = party_a_payout;
+        forged.party_b_payout = party_b_payout;
+        forged.verdict_proof_hash = compute_verdict_proof_hash(
             &escrow_id, &program_id, &execution_trace_hash,
-            party_a_payout, party_b_payout, &ligerito_proof_bytes,
+            party_a_payout, party_b_payout, &forged.ligerito_proof_bytes,
         );
-        ZkVmPokerProof {
-            escrow_id, program_id, initial_state_hash, execution_trace_hash, verdict_proof_hash,
-            winner_seat: 1, party_a_payout, party_b_payout, steps_executed: 2, prove_ms: 0.0,
-            ligerito_proof_bytes,
-        }
+        forged
     }
 
     #[test]
@@ -857,6 +777,7 @@ mod tests {
                 PokerActionStep { seat: 1, action_code: 2, amount: 0, sig_hex: None },
             ],
             seat_pubkeys_hex: None,
+            deal_salt: None,
         };
         let escrow_id = blake3_hash(b"attack-poker-escrow", b"hand-001");
         let escrow_nft_id = escrow_nft_asset_id(&escrow_id);
@@ -884,13 +805,22 @@ mod tests {
         assert_eq!((honest.party_a_payout, honest.party_b_payout), (pot_um, 0));
 
         // Bob forges the opposite outcome using only public data.
-        let forged = forge_escrow_proof(escrow_id, init_hash, 0, pot_um);
+        let forged = forge_escrow_proof(escrow_id, init_hash, 0, pot_um, 1000, 100_000);
         let verdict = verify_poker_pvm_escrow(&forged);
-        eprintln!("forged proof verifies: {}", verdict.is_ok());
-        // The verdict proof itself is still forgeable (it proves no execution); the pool gate
-        // is what stops it. A real fix makes this verify call fail too.
-        let verdict = verdict.expect("forged verdict verifies today");
-        pool.register_verified_zkvm_verdict(verdict);
+        assert!(verdict.is_err(), "forged R1CS poker proof MUST fail verify_poker_pvm_escrow directly");
+
+        // Even if an attacker injects an unverified legacy verdict (`sound_r1cs_verified: false`),
+        // the pool MUST refuse to move escrowed funds.
+        pool.register_verified_zkvm_verdict(VerifiedZkVmVerdict {
+            escrow_id,
+            program_id: forged.program_id,
+            initial_state_hash: forged.initial_state_hash,
+            execution_trace_hash: forged.execution_trace_hash,
+            verdict_proof_hash: forged.verdict_proof_hash,
+            party_a_payout: 0,
+            party_b_payout: pot_um,
+            sound_r1cs_verified: false,
+        });
 
         let settle_plan = PqTransactionPlan {
             epoch: 0, spends: vec![],

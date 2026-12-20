@@ -21,13 +21,11 @@ use crate::tx::{
 /// Maximum historical anchor roots retained in memory to prevent unbounded anchor growth.
 pub const MAX_VALID_ANCHORS: usize = 256;
 
-/// `EscrowZkSettle` lets a single party settle an escrow by presenting a "zkVM verdict".
-/// The current verdict proof (`consensus-simplex::zkvm_escrow`) is a Ligerito opening of
-/// prover-chosen public words: nothing ties the payout to an execution of the program, so
-/// either party can forge any payout split (see the `attack_loser_forges_settlement_and_takes_pot`
-/// test). Disabled until settlement is backed by a real execution proof with public inputs
-/// recomputed from chain state.
-pub const ESCROW_ZK_SETTLE_ENABLED: bool = false;
+/// `EscrowZkSettle` is enabled ONLY for verdicts backed by a verified Vision-4 R1CS
+/// execution proof (`VerifiedZkVmVerdict::sound_r1cs_verified == true`), such as
+/// `penumbra_pq_pool::poker_circuit::verify_showdown`. Legacy or unverified verdicts
+/// (opening prover-chosen words with no circuit constraints) are unconditionally rejected.
+pub const ESCROW_ZK_SETTLE_ENABLED: bool = true;
 
 /// Finalized withdrawal instruction queued for the validator set's `pd custody-signer` FROST session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +167,10 @@ pub struct VerifiedZkVmVerdict {
     pub verdict_proof_hash: Hash32,
     pub party_a_payout: u64,
     pub party_b_payout: u64,
+    /// Must be `true` iff the verdict was produced by verifying a sound R1CS execution proof
+    /// (e.g. `poker_circuit::verify_showdown`). Defaults to `false` for legacy payloads.
+    #[serde(default)]
+    pub sound_r1cs_verified: bool,
 }
 
 /// Active real shielded P2P lending offer locked inside `penumbra-2`.
@@ -1280,6 +1282,11 @@ impl PqShieldedPool {
                             "missing verified PolkaVM + Ligerito zkVM proof for escrow".into(),
                         )
                     })?;
+                    if !verdict.sound_r1cs_verified {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "EscrowZkSettle requires a verified sound R1CS execution proof".into(),
+                        ));
+                    }
                     if verdict.program_id != *program_id
                         || verdict.initial_state_hash != *initial_state_hash
                         || verdict.execution_trace_hash != *execution_trace_hash

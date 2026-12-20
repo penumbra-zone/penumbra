@@ -4,6 +4,7 @@ pub mod compute;
 pub mod hub;
 pub mod keys;
 pub mod memo;
+pub mod poker_circuit;
 pub mod pool;
 pub mod tree;
 pub mod tx_circuit;
