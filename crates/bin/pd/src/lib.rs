@@ -11,6 +11,7 @@ pub mod cli;
 pub mod compute_provider;
 pub mod custody_daemon;
 pub mod hub;
+pub mod kms_signer;
 pub mod migrate;
 pub mod network;
 pub mod pq;

@@ -331,24 +331,78 @@ pub enum RootCommand {
         /// Network label (`test` or `main`).
         #[clap(long, default_value = "test")]
         network: String,
+        /// Custody epoch / reshare version number.
+        #[clap(long, default_value_t = 1)]
+        epoch: u64,
+        /// Optional path for the persisted anti-equivocation withdrawal ledger (defaults to `<share_file>.withdrawals.json`).
+        #[clap(long)]
+        ledger_file: Option<PathBuf>,
     },
-    /// Run a stateless, keyless threshold custody coordinator querying t-of-n isolated custody-node peers.
-    CustodyCoordinator {
-        /// HTTP listen address for `pd simplex-start` (`PENUMBRA_CUSTODY_RPC_URL`).
+    /// Generate/load a `chmod 0600` OsRng custody share file and print ONLY its public operator entry JSON.
+    CustodyKeygen {
+        /// Zero-based operator signer index.
         #[clap(long)]
-        bind: SocketAddr,
-        /// Comma-separated base URLs of independent `pd custody-node` operator daemons.
-        #[clap(long, use_value_delimiter = true, value_delimiter = ',')]
-        signers: Vec<String>,
-        /// Minimum verified distinct Bonsai-160 signer attestations required (`t` of `n`).
+        signer_index: usize,
+        /// Path to this operator's 32-byte hex share file (`chmod 0600`).
         #[clap(long)]
-        threshold: usize,
+        share_file: PathBuf,
+        /// Base URL where this operator's `pd custody-node` will listen.
+        #[clap(long)]
+        url: String,
+        /// Human-readable operator name for the pinned manifest.
+        #[clap(long, default_value = "")]
+        operator_name: String,
         /// Custody cryptographic backend (`orchard-frost` or `zcash-pq-bonsai`).
         #[clap(long, default_value = "zcash-pq-bonsai")]
         backend: String,
         /// Network label (`test` or `main`).
         #[clap(long, default_value = "test")]
         network: String,
+    },
+    /// Run a stateless, keyless threshold custody coordinator querying t-of-n isolated custody-node peers.
+    CustodyCoordinator {
+        /// HTTP listen address for `pd simplex-start` (`PENUMBRA_CUSTODY_RPC_URL`).
+        #[clap(long)]
+        bind: SocketAddr,
+        /// Comma-separated base URLs of independent `pd custody-node` operator daemons (optional if `--manifest` is set).
+        #[clap(long, use_value_delimiter = true, value_delimiter = ',')]
+        signers: Vec<String>,
+        /// Minimum verified distinct Bonsai-160 signer attestations required (`t` of `n`, optional if `--manifest` is set).
+        #[clap(long)]
+        threshold: Option<usize>,
+        /// Custody cryptographic backend (`orchard-frost` or `zcash-pq-bonsai`).
+        #[clap(long, default_value = "zcash-pq-bonsai")]
+        backend: String,
+        /// Network label (`test` or `main`).
+        #[clap(long, default_value = "test")]
+        network: String,
+        /// Custody epoch / reshare version number (overridden by `--manifest` when set).
+        #[clap(long, default_value_t = 1)]
+        epoch: u64,
+        /// Optional path to pinned `custody-manifest.json` (`CustodyOperatorManifest`).
+        #[clap(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Run a standalone external Ed25519 `CanonicalVote` KMS signer daemon (`tmkms`-style) with persisted anti-double-sign watermark.
+    KmsSigner {
+        /// HTTP listen address for `pd simplex-start` remote `CanonicalVote` signing.
+        #[clap(long)]
+        bind: SocketAddr,
+        /// Path to this validator's 32-byte hex Ed25519 seed file (`chmod 0600`, created via OsRng if absent).
+        #[clap(long)]
+        key_file: PathBuf,
+        /// Optional path for the persisted anti-double-sign watermark (defaults to `<key_file>.watermark.json`).
+        #[clap(long)]
+        watermark_file: Option<PathBuf>,
+        /// Chain ID enforced by this KMS signer.
+        #[clap(long, default_value = "penumbra2-testnet")]
+        chain_id: String,
+    },
+    /// Generate/load a `chmod 0600` OsRng Ed25519 KMS key file and print ONLY its public key hex to stdout.
+    KmsKeygen {
+        /// Path to this validator's 32-byte hex Ed25519 seed file (`chmod 0600`).
+        #[clap(long)]
+        key_file: PathBuf,
     },
 }
 

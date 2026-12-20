@@ -716,6 +716,8 @@ async fn main() -> anyhow::Result<()> {
             share_file,
             backend,
             network,
+            epoch,
+            ledger_file,
         } => {
             pd::custody_daemon::run_custody_signer(
                 signer_index,
@@ -723,8 +725,28 @@ async fn main() -> anyhow::Result<()> {
                 share_file,
                 backend,
                 network,
+                epoch,
+                ledger_file,
             )
             .await?;
+        }
+        RootCommand::CustodyKeygen {
+            signer_index,
+            share_file,
+            url,
+            operator_name,
+            backend,
+            network,
+        } => {
+            let entry = pd::custody_daemon::load_or_init_operator_entry(
+                signer_index,
+                operator_name,
+                url,
+                &share_file,
+                &backend,
+                &network,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&entry)?);
         }
         RootCommand::CustodyCoordinator {
             bind,
@@ -732,6 +754,8 @@ async fn main() -> anyhow::Result<()> {
             threshold,
             backend,
             network,
+            epoch,
+            manifest,
         } => {
             pd::custody_daemon::run_custody_coordinator(
                 bind,
@@ -739,8 +763,22 @@ async fn main() -> anyhow::Result<()> {
                 threshold,
                 backend,
                 network,
+                epoch,
+                manifest,
             )
             .await?;
+        }
+        RootCommand::KmsSigner {
+            bind,
+            key_file,
+            watermark_file,
+            chain_id,
+        } => {
+            pd::kms_signer::run_kms_signer(bind, key_file, watermark_file, chain_id).await?;
+        }
+        RootCommand::KmsKeygen { key_file } => {
+            let pk = pd::kms_signer::load_or_create_kms_pubkey(&key_file)?;
+            println!("{}", hex::encode(pk));
         }
     }
     Ok(())

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use crate::simplex_ibc::{SimplexSignedHeaderDto, SimplexTendermintBridge};
+use crate::simplex_ibc::{SimplexSignedHeaderDto, SimplexTendermintBridge, ValidatorKeySpec};
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
@@ -7221,23 +7221,59 @@ pub async fn run_simplex_node(
             .with_context(|| format!("read PENUMBRA_VALIDATOR_KEYS_FILE {key_file}"))?;
         #[derive(serde::Deserialize)]
         struct ValKeySpec {
-            seed_hex: String,
+            #[serde(default)]
+            seed_hex: Option<String>,
+            #[serde(default)]
+            kms_url: Option<String>,
+            #[serde(default)]
+            pubkey_hex: Option<String>,
             voting_power: u64,
             name: String,
         }
+        let kms_auth_token = std::env::var("PENUMBRA_KMS_RPC_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         let specs: Vec<ValKeySpec> = serde_json::from_str(&raw)
             .with_context(|| format!("parse PENUMBRA_VALIDATOR_KEYS_FILE {key_file}"))?;
-        let mut keys = Vec::with_capacity(specs.len());
+        let mut parsed_specs = Vec::with_capacity(specs.len());
         for s in specs {
-            let b = hex::decode(s.seed_hex.trim())
-                .with_context(|| format!("decode seed_hex for {}", s.name))?;
-            let arr: [u8; 32] = b
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow!("validator seed_hex must be 32 bytes for {}", s.name))?;
-            keys.push((arr, s.voting_power, s.name));
+            if let Some(kms_url) = s.kms_url.filter(|u| !u.trim().is_empty()) {
+                let pk_hex = s.pubkey_hex.ok_or_else(|| {
+                    anyhow!("validator {} specifies kms_url without pubkey_hex", s.name)
+                })?;
+                let b = hex::decode(pk_hex.trim())
+                    .with_context(|| format!("decode pubkey_hex for {}", s.name))?;
+                let pubkey_bytes: [u8; 32] = b
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("validator pubkey_hex must be 32 bytes for {}", s.name))?;
+                parsed_specs.push(ValidatorKeySpec::RemoteKms {
+                    pubkey_bytes,
+                    kms_url,
+                    auth_token: kms_auth_token.clone(),
+                    voting_power: s.voting_power,
+                    name: s.name,
+                });
+            } else if let Some(seed_hex) = s.seed_hex {
+                let b = hex::decode(seed_hex.trim())
+                    .with_context(|| format!("decode seed_hex for {}", s.name))?;
+                let seed: [u8; 32] = b
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("validator seed_hex must be 32 bytes for {}", s.name))?;
+                parsed_specs.push(ValidatorKeySpec::LocalSeed {
+                    seed,
+                    voting_power: s.voting_power,
+                    name: s.name,
+                });
+            } else {
+                anyhow::bail!(
+                    "validator {} must specify either seed_hex or (kms_url + pubkey_hex)",
+                    s.name
+                );
+            }
         }
-        SimplexTendermintBridge::from_validator_keys(&chain_id, keys)?
+        SimplexTendermintBridge::from_validator_specs(&chain_id, parsed_specs)?
     } else if mainnet_mode && std::env::var("PENUMBRA_ALLOW_DEVNET_KEYS").ok().as_deref() != Some("1") {
         anyhow::bail!(
             "PENUMBRA_MAINNET_MODE is active for chain_id={chain_id} but PENUMBRA_VALIDATOR_KEYS_FILE is not set; refusing to boot with deterministic devnet validator keys (set PENUMBRA_VALIDATOR_KEYS_FILE, or PENUMBRA_ALLOW_DEVNET_KEYS=1 for local rehearsals only)"
@@ -7330,6 +7366,10 @@ pub async fn run_simplex_node(
     let driver_bridge = pq_bridge.clone();
     let driver_chain_id = chain_id.clone();
     tokio::spawn(async move {
+        let kms_http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let mut view: u64 = 0;
         let mut last_header_digest = [0u8; 32];
         let mut last_slot_time_ms: u64 = 0;
@@ -8313,7 +8353,7 @@ pub async fn run_simplex_node(
             // Update PQ bridge metadata & 07-tendermint co-signing (epoch rollover + JMT snapshot
             // already committed atomically above before `app.commit`).
             let mut pq_epoch = 0u64;
-            if let Ok(mut bg) = driver_bridge.lock() {
+            let prepared_tm = if let Ok(mut bg) = driver_bridge.lock() {
                 pq_epoch = bg.pool.nullifiers.current_epoch;
                 bg.height = current_height;
                 bg.view = view;
@@ -8339,28 +8379,54 @@ pub async fn run_simplex_node(
                     );
                     bg.consensus_faults.push(fault);
                 }
-                if let Err(e) = bg.tm_bridge.sign_finalized_block(
+                let prepared_tm = bg.tm_bridge.prepare_finalized_block(
                     current_height,
                     slot_time_ms,
                     header_app_hash,
-                    last_app_hash,
-                ) {
-                    tracing::error!(?e, height = current_height, "07-tendermint header co-signing failed");
-                }
+                );
                 if !block_ibc_events.is_empty() {
                     bg.tm_bridge.record_block_events(current_height, block_ibc_events);
                 }
                 for (tx_hash, evs) in relayed_tx_records {
                     bg.tm_bridge.record_tx_events(tx_hash, current_height, evs);
                 }
-                if let Err(e) = bg.tm_bridge.save_checkpoint(&tm_checkpoint_path) {
-                    tracing::warn!(?e, "failed to save simplex_ibc_checkpoint.json");
-                }
                 if let Some(encoded_da) = local_encoded_da {
                     bg.da_blocks.push(encoded_da);
                     if bg.da_blocks.len() > 16 {
                         bg.da_blocks.remove(0);
                     }
+                }
+                prepared_tm
+            } else {
+                Err(anyhow!("pq_bridge mutex poisoned"))
+            };
+            // Sign 07-tendermint CanonicalVote OUTSIDE `driver_bridge.lock()` so remote KMS HTTP calls never block RPCs.
+            match prepared_tm {
+                Ok(prep) => {
+                    match SimplexTendermintBridge::sign_prepared_block(&prep, &kms_http_client).await {
+                        Ok(sigs) => {
+                            if let Ok(mut bg) = driver_bridge.lock() {
+                                if let Err(e) = bg.tm_bridge.commit_signed_block(prep, sigs, last_app_hash) {
+                                    tracing::error!(?e, height = current_height, "07-tendermint header commit failed");
+                                } else if let Err(e) = bg.tm_bridge.save_checkpoint(&tm_checkpoint_path) {
+                                    tracing::warn!(?e, "failed to save simplex_ibc_checkpoint.json");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(?e, height = current_height, "07-tendermint CanonicalVote signing failed; advancing deterministic header chain without storing SignedHeader");
+                            if let Ok(mut bg) = driver_bridge.lock() {
+                                bg.tm_bridge
+                                    .advance_header_chain_without_commit(prep, last_app_hash);
+                                if let Err(ce) = bg.tm_bridge.save_checkpoint(&tm_checkpoint_path) {
+                                    tracing::warn!(?ce, "failed to save simplex_ibc_checkpoint.json");
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(?e, height = current_height, "07-tendermint header prepare failed");
                 }
             }
             // compute market first: a crash between the two writes leaves the market at least as
