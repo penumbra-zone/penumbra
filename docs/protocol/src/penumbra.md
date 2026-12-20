@@ -35,20 +35,15 @@ protocol specification.
 | Consensus Key Isolation | Local `priv_validator_key.json` | Standalone `pd kms-signer` with atomic anti-double-sign watermark + 64-entry cache |
 | Bridge Custody | Single-key / future MPC | External 67-of-100 pinned-manifest `pd custody-node` + keyless `custody-coordinator` |
 | State Commitment | Cnidarium JMT | Single-WriteBatch atomic JMT + canonical `BTreeSet` serialization |
-| Programmable Escrow | Not present | Sound Vision-4 R1CS `EscrowZkSettle` (`poker_circuit`: `5,115` constraints, `89.8 KB`) |
+| Programmable Shielded Escrow | Not present | Cooperative 0% P2P (`EscrowRelease`) + fail-closed R1CS settlement (`EscrowZkSettle`) |
 
-## Honest Security Posture
-
-All single-repo cryptography, consensus, key-isolation, custody-gating, and
-continuous-height upgrade engineering deliverables are implemented and verified
-offline on pinned Rust `1.91.0` (including a 12-process shadow-mainnet soak and
-a 67-of-100 pinned-manifest custody test). Note clearly:
+## Security Parameters & Status
 
 - `AdmissionPolicy::Release128` enforces `query_bits >= 127.0` per folding level
-  and `total/avg >= 108.0` bits, honestly reflecting the $k \cdot n / 2^{128}$
-  proximity-gap loss across `log 16..=20` rather than claiming unconditional
+  and `total/avg >= 108.0` bits, reflecting the $k \cdot n / 2^{128}$
+  proximity-gap loss across `log 16..=20` rather than assuming unconditional
   128-bit soundness.
-- Independent third-party cryptography audit sign-off and multi-operator live
-  ceremonies remain distinct from internal automated verification.
-- Legacy curve-backed external L1 assets carry L1 quantum-transition risk;
-  native `UM` and PQ-native escrows have zero elliptic-curve assumptions.
+- Native `UM` and shielded escrows have zero elliptic-curve assumptions.
+  Bridged L1 assets depend on the quantum security of their source chains.
+- Automated test suites and shadow-mainnet drills do not substitute for an
+  independent third-party cryptography audit or multi-operator ceremonies.

@@ -23,7 +23,6 @@ roots, and live Cosmos IBC channels).
 
 1. **Zero elliptic curves inside the shielded pool.** Every constraint in
    [`tx_circuit.rs`](https://github.com/penumbrafi/penumbra/blob/penumbra2pqpool/crates/pq/pq-pool/src/tx_circuit.rs)
-   and [`poker_circuit.rs`](https://github.com/penumbrafi/penumbra/blob/penumbra2pqpool/crates/pq/pq-pool/src/poker_circuit.rs)
    is expressed purely over the binary extension field $\mathbb{F}_{2^{128}}$
    using the Vision-4 algebraic hash and Ligerito polynomial commitments.
 2. **Single-synthesizer soundness.** Prover and verifier run the exact same
@@ -63,7 +62,7 @@ Cnidarium JMT:
 
 | Property | Status |
 |---|---|
-| Vision-4 R1CS (`16,119` constraints) & Poker R1CS (`5,115` constraints) soundness tests | Verified offline (`penumbra-pq-pool` 41/41, `consensus-simplex` 38/38) |
+| Vision-4 R1CS (`16,119` constraints) soundness & forgery tests | Verified offline (`penumbra-pq-pool` 41/41, `consensus-simplex` 38/38) |
 | Full HVZK + Binary-Jolt grinding (`grind=12`/`16`) + `AdmissionPolicy` | Verified offline (`ligerito` 55/55, Zafu WASM `817 KiB`) |
 | 67-of-100 pinned-manifest custody + anti-equivocation ledger | Verified offline (`pd --lib` 19/19 on Rust `1.91.0`) |
 | 12-process mainnet-mode soak (4 KMS, 3 custody, 1 coord, 4 `pd`) | Verified (`4/4` `app_hash` parity, `SIGKILL` + `BlockSync`, epoch rollover, upgrade) |

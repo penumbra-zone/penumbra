@@ -36,43 +36,25 @@ All 8 forgery classes are rejected in `penumbra-pq-pool --lib`:
 - forged nullifier / split-commitment attack
 - forged Merkle path / mismatched `anchor`
 
-## Poker Showdown Circuit (`poker_circuit.rs`) & `EscrowZkSettle`
+## Programmable Shielded Escrow (`EscrowOpen`, `EscrowRelease`, `EscrowZkSettle`)
 
-- **Size:** `5,115` R1CS constraints, `4,575` witness variables (`log 16`).
-- **Proof size & latency (`Release128`, `grind = 12`):** **`89,807 B`**,
-  **`46.4 ms` prove**, **`6.9 ms` verify**.
-- **Source:** `crates/pq/pq-pool/src/poker_circuit.rs` (1,032 LOC),
-  `crates/pq/consensus-simplex/src/zkvm_escrow.rs` (847 LOC).
+Penumbra v2 supports shielded conditional escrow natively inside the pool
+state machine (`crates/pq/pq-pool/src/pool.rs`):
 
-Earlier zkVM escrow prototypes only opened prover-chosen public words, which
-allowed a losing player to forge a winning payout. Penumbra v2 replaces that
-path with a fully constrained Vision-4 R1CS 7-card Texas Hold'em showdown
-circuit:
+- **`EscrowOpen`:** Spends a shielded note and locks its value inside a
+  shielded escrow NFT committed to `(program_id, initial_state_hash,
+  deadline_height)` and the two participant public keys.
+- **`EscrowRelease`:** Cooperative 0%-fee peer-to-peer release or mutual
+  split signed by the participants, minting fresh shielded output notes.
+- **`EscrowZkSettle`:** Unilateral settlement without counterparty
+  cooperation, conditioned on a verified zero-knowledge execution verdict
+  matching the locked `program_id` and `initial_state_hash`.
 
-- **36 card-pair distinctness constraints:** Ensures all 9 dealt cards
-  (2 hole cards × 2 players + 5 community cards) are pairwise distinct valid
-  indices in `0..52`.
-- **All 9 hand-ranking categories:** High card, pair, two pair, trips,
-  straight (including A-2-3-4-5 wheel), flush, full house, quads, and straight
-  flush, with exact tie-breaking kickers.
-- **64-bit pot conservation:** Output payouts sum identically to the locked
-  escrow pot.
-- **Parity check:** `200/200` bit-for-bit agreement with `poker-pvm::best_hand_7`.
+### Fail-Closed Settlement Gate
 
-### Fail-Closed Settlement Gate (`pool.rs`)
-
-`ESCROW_ZK_SETTLE_ENABLED` is `true` **strictly** for verdicts carrying
-`VerifiedZkVmVerdict::sound_r1cs_verified == true`. Legacy or unverified
-verdicts are unconditionally rejected. In `zkvm_escrow.rs`,
-`attack_loser_forges_settlement_and_takes_pot` fails directly inside
-`verify_poker_pvm_escrow`, while honest showdowns settle real shielded notes.
-
-## Note on General-Purpose `zkVM` Workloads
-
-Separately, `/steam/rotko/ligerito/ligerito-vm` implements a sound 31-opcode
-RV32I binary-field zkVM (`ZkMode::Fast` and `ZkMode::Hvzk`, 2-commit
-multiplicative offline memory checking, 3 blinding rows per commitment) for
-small verifiable programs (`fib-32`: `28,323` constraints, `148 ms` HVZK;
-`poker-hvzk-64`: `321.9 ms`, `212 KiB`). Full software-rendered 1993 Doom on
-CPU produces `~22 MiB` proofs per tic at `~427s` prove time and is explicitly
-**out of scope** for Penumbra consensus.
+`ESCROW_ZK_SETTLE_ENABLED` is strictly gated on
+`VerifiedZkVmVerdict::sound_r1cs_verified == true`. Any verdict that is not
+backed by a full R1CS constraint proof (including legacy spot-checked or
+unverified transcripts) is unconditionally rejected before state transition.
+Payout conservation is enforced so total released outputs equal the locked
+escrow balance.

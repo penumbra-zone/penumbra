@@ -2,7 +2,7 @@
 - [Penumbra v2 (Post-Quantum)](./v2/overview.md)
   - [Binary Fields & Vision-4](./v2/binary_fields_vision.md)
   - [Ligerito HVZK & Query Grinding](./v2/ligerito_hvzk.md)
-  - [R1CS Circuits & EscrowZkSettle](./v2/circuits.md)
+  - [R1CS Circuits & Shielded Escrow](./v2/circuits.md)
   - [Keys, Notes, Memos & Nullifiers](./v2/keys_notes_nullifiers.md)
   - [Migration & Rolling Turnstile](./v2/migration_turnstile.md)
 - [Consensus, Transport & Custody (v2)](./consensus_v2/simplex_bft.md)

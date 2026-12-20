@@ -5,7 +5,7 @@ transparent, hash-based polynomial commitment scheme over binary extension
 fields. There is **no trusted setup** and **no elliptic-curve pairing**.
 
 Implementation:
-- `ligerito` (`/steam/rotko/ligerito/ligerito`)
+- `ligerito` (binary-field polynomial commitment crate)
 - `crates/pq/pq-pool/src/r1cs_proof.rs` (Ligerito R1CS HVZK, 1,432 LOC)
 - `crates/pq/pq-pool/src/tx.rs` (2,731 LOC)
 

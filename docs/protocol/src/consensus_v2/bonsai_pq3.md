@@ -5,7 +5,7 @@ Validator authentication and peer-to-peer encryption in Penumbra v2 rely on
 a **hybrid post-quantum authenticated transport (`PQ3`)**.
 
 Implementation:
-- `ligerito-wots` (`/steam/rotko/ligerito/ligerito-wots`)
+- `ligerito-wots` (uniform 160-bit Bonsai WOTS+ / `EpochTree` crate)
 - `crates/pq/consensus-simplex/src/pq_transport.rs` (862 LOC)
 
 ## Isolated Validator Key Generation (`pd pq-keygen`)
