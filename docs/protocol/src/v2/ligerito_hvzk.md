@@ -6,10 +6,10 @@ fields. There is **no trusted setup** and **no elliptic-curve pairing**.
 
 Implementation:
 - `ligerito` (`/steam/rotko/ligerito/ligerito`)
-- `crates/pq/pq-pool/src/r1cs_proof.rs` (`penumbra2-r1cs-v3-hvzk`, 1,432 LOC)
+- `crates/pq/pq-pool/src/r1cs_proof.rs` (Ligerito R1CS HVZK, 1,432 LOC)
 - `crates/pq/pq-pool/src/tx.rs` (2,731 LOC)
 
-## Honest-Verifier Zero-Knowledge (`penumbra2-r1cs-v3-hvzk`)
+## Honest-Verifier Zero-Knowledge (Ligerito R1CS HVZK)
 
 Standard sumcheck + Ligerito openings leak evaluations of the witness
 polynomial unless masked at every interactive step. `r1cs_proof.rs` implements
