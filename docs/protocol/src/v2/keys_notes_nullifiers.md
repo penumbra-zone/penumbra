@@ -1,72 +1,133 @@
-# Keys, Notes, Memos & Tachyon Nullifiers
+# Keys, Notes, Memos & Nullifiers
 
-Implementation:
-- `crates/pq/pq-pool/src/keys.rs`
-- `crates/pq/pq-pool/src/memo.rs`
-- `crates/pq/pq-pool/src/tree.rs` (498 LOC)
-- `crates/pq/pq-pool/src/pool.rs` (1,894 LOC)
+## Domain Separators
 
-## Post-Quantum Key Hierarchy
+Every algebraic hash in the Penumbra v2 shielded pool passes a distinct 128-bit
+domain tag in state lane `s[2]` of `Vision-4` `hash_elems`:
 
-Every `penumbra-2` account derives its keys purely from a 32-byte secret seed
-using domain-separated Vision-4 hashes (zero elliptic curves):
+| Constant | Hex Value | Purpose |
+|---|---|---|
+| `D_ASK` | `0x7032_6173_6b00_0000_0000_0000_0000_0001` | Spend authorization key derivation |
+| `D_NK` | `0x7032_6e6b_0000_0000_0000_0000_0000_0002` | Nullifier key derivation |
+| `D_AK` | `0x7032_616b_0000_0000_0000_0000_0000_0003` | Authorization verification key `ak` |
+| `D_IVK` | `0x7032_6976_6b00_0000_0000_0000_0000_0004` | Incoming viewing key `ivk` |
+| `D_PKD` | `0x7032_706b_6400_0000_0000_0000_0000_0005` | Diversified transmission key `pk_d` |
+| `D_CM` | `0x7032_636d_0000_0000_0000_0000_0000_0006` | Note commitment `cm` |
+| `D_NF` | `0x7032_6e66_0000_0000_0000_0000_0000_0007` | Spend nullifier `nf` |
+| `D_EMPTY` | `0x7032_656d_7074_7900_0000_0000_0000_0008` | Empty leaf hash in commitment tree |
+| `D_VOTE` | `0x7032_766f_7465_0000_0000_0000_0000_0009` | Scoped governance/LQT vote nullifier |
 
-1. **Spend authority:** $(\text{ask}, \text{nk})$ derived from the root seed.
-2. **Public authorizing key:** $\text{ak} = H_{\text{ak}}(\text{ask})$.
-3. **Incoming viewing key:** $\text{ivk} = H_{\text{ivk}}(\text{ak} \parallel \text{nk})$.
-4. **Diversified address:** $\text{pk}_d = H_{\text{pk}_d}(\text{ivk} \parallel d)$,
-   encoded with the `penumbra2_...` prefix.
+The leading ASCII bytes encode `"p2"` followed by the tag name (`ask`, `nk`,
+`ak`, `ivk`, `pkd`, `cm`, `nf`, `empty`, `vote`) and a unique trailing byte.
 
-In Zafu Beta, `pq_derive_wallet(secret_material, account_index)` deterministically
-derives the PQ wallet from the existing vault mnemonic without storing a
-separate unbacked seed.
+## Key Hierarchy & Diversified Addresses
 
-## 512-Byte Padded Encrypted Memos
+From secret spending material `ask` $\in \mathbb{F}_{2^{128}}^2$ and `nk`
+$\in \mathbb{F}_{2^{128}}^2$:
 
-To enable cross-device note discovery (change notes, swap outputs, IBC mints,
-escrow payouts) without leaking plaintext sizes:
+$$\begin{aligned}
+\mathsf{ak} &= \mathsf{Vision}_4(D_{\text{AK}},\; \mathsf{ask}) \\
+\mathsf{ivk} &= \mathsf{Vision}_4(D_{\text{IVK}},\; \mathsf{ak} \parallel \mathsf{nk}) \\
+\mathsf{pk}_d &= \mathsf{Vision}_4(D_{\text{PKD}},\; \mathsf{ivk} \parallel d)
+\end{aligned}$$
 
-- Every note output carries a fixed-size **512-byte padded `PqEncryptedMemo`**.
-- Self-notes (change, LP/swap returns) are encrypted under the sender's private
-  `ivk` (`pq_encrypt_note_memo(..., self_note = true)`).
-- Peer notes are encrypted for the recipient's `PqAddress`
-  (`pq_encrypt_note_memo(..., self_note = false)`).
-- Wallet scanning calls `pq_try_decrypt_note_memo` locally; failed trials
-  reveal nothing to the node.
+### Why `pk_d` is 256 Bits
 
-## Commitment Tree & Tachyon Epoch-Pruned Nullifiers
+`pk_d` occupies two field elements ($\mathbb{F}_{2^{128}}^2$, 32 bytes) rather
+than one. If `pk_d` were 128 bits, a birthday attack of work $\sim 2^{64}$ could
+find two distinct viewing keys mapping to the same `pk_d`, yielding two distinct
+nullifiers for a single note commitment and breaking double-spend soundness.
 
-Unlike unbounded append-only nullifier sets that grow forever, `tree.rs`
-organizes nullifiers into **Tachyon pruning epochs** (`blocks_per_epoch`):
+### Address Wire Format
 
-- Each note commitment sits in a depth-24 Vision-4 Merkle tree whose root
-  forms the public `anchor` input to spend proofs.
-- Nullifiers spent in epoch $e$ remain in the active double-spend set until
-  epoch rollover, after which expired epochs are pruned while maintaining the
-  pruned counter (`total_pruned_nullifiers`) and rolling epoch anchor.
-- On-chain `/status` exposes `anchor_root`, `state_root`, `note_count`,
-  `active_nullifiers`, `pruned_nullifiers`, and `epoch` live.
+A Penumbra v2 payment address encodes **48 raw bytes**:
 
-## Atomic Single-WriteBatch JMT Persistence & Canonical Determinism
+```text
+address (48 B) = diversifier (16 B) || pk_d (32 B)
+```
 
-A major source of subtle multi-validator divergence is storing shielded-pool
-state in sidecar JSON files or serializing `HashSet`s whose iteration order
-depends on per-process SipHash keys.
+Decoders MUST reject addresses whose 32-byte `pk_d` is all zeros. Addresses are
+encoded for users via BIP-350 Bech32m with HRP `penumbra2` (`penumbra21...`),
+or as canonical lowercase hex with prefix `penumbra2_` (96 hex characters).
 
-Penumbra v2 eliminates both risks:
+## Notes & Commitments
 
-1. **Canonical `BTreeSet` everywhere:** All 16 serialized `HashSet` fields across
-   `pool.rs`, `tree.rs`, and `tx.rs` were replaced with `BTreeSet`, guaranteeing
-   bit-for-bit identical `postcard` snapshots across independent processes and
-   hosts.
-2. **Same-WriteBatch Cnidarium JMT commit:** At every block, epoch rollover
-   completes *before* commit, and all PQ state keys are written inside the
-   **exact same RocksDB `StateDelta`** as `Header.app_hash`:
-   - `pq_pool/state_root`
-   - `pq_pool/note_count`
-   - `pq_pool/epoch`
-   - `pq_pool/snapshot`
-   - `pq_pool/compute_snapshot`
-   - `pq_pool/da_pins_snapshot`
-3. **DA Blob Quotas:** Uploaded DA pin blobs enforce anti-reupload (`HTTP 409`)
-   and a `256 MiB` storage quota (`HTTP 507`).
+A note consists of `(asset, amount, d, pk_d, rseed)` where `asset`, `pk_d`, and
+`rseed` are 256-bit digests (`[F; 2]`), `d` is a 128-bit diversifier (`F`), and
+`amount` is a 64-bit unsigned integer embedded as a field element.
+
+Its commitment is:
+
+$$\mathsf{cm} = \mathsf{Vision}_4(D_{\text{CM}},\; \mathsf{asset}_0, \mathsf{asset}_1, \mathsf{fe}(\mathsf{amount}), d, \mathsf{pk}_{d,0}, \mathsf{pk}_{d,1}, \mathsf{rseed}_0, \mathsf{rseed}_1)$$
+
+Empty leaves in the commitment tree evaluate to the domain-separated empty leaf
+digest under `D_EMPTY`.
+
+## Commitment Tree & Anchor Window
+
+Note commitments are appended to a binary Merkle tree of fixed depth
+`TREE_DEPTH = 24` using Vision-4 2-to-1 MMO compression.
+
+To allow concurrent transaction proving without unbounded memory growth,
+consensus maintains a bounded FIFO sliding window `anchor_history` of at most
+`MAX_VALID_ANCHORS = 256` recent roots (mirrored by `valid_anchors`). Spends
+and votes referencing any root outside this window are rejected.
+
+## Nullifiers & Tachyon Accumulator
+
+A spend nullifier is:
+
+$$\mathsf{nf} = \mathsf{Vision}_4(D_{\text{NF}},\; \mathsf{nk}_0, \mathsf{nk}_1, \mathsf{cm}_0, \mathsf{cm}_1)$$
+
+### Epoch Accumulator Chain
+
+`TachyonNullifierAccumulator` tracks nullifiers per epoch and folds closed
+epochs into a rolling 32-byte root:
+
+1. Genesis:
+   $$\text{root}_0 = \mathsf{BLAKE3}(\text{"penumbra2-nf-genesis"},\; \emptyset)$$
+2. On `seal_and_prune_epoch()` for epoch $e$:
+   - Sort all nullifiers spent during epoch $e$.
+   - Compute the Merkle root $\text{epoch\_root}_e$ (using domain tag
+     `"penumbra2-nf-epoch-empty"` if the epoch had no spends).
+   - Advance the historical chain root:
+     $$\text{root}_{e+1} = \mathsf{BLAKE3}(\text{"penumbra2-nf-anchor-chain"},\; \text{root}_e \parallel \mathrm{le64}(e) \parallel \text{epoch\_root}_e)$$
+   - Clear the accumulator's active set and return the sorted nullifiers for
+     ZODA DA archival.
+
+### Current Double-Spend Enforcement
+
+> **Invariant.** `TachyonNullifierAccumulator` compacts epoch roots for
+> archival and future recursive non-membership proofs, **but the pool does not
+> yet prune `spent_canonical_nullifiers: BTreeSet<Nullifier>` on epoch rollover.**
+
+Every spend is checked against the complete, permanent
+`spent_canonical_nullifiers` set. Cross-epoch double-spends are therefore
+rejected unconditionally without relying on unimplemented cross-epoch
+non-membership proofs.
+
+## Fee-Tiered Encrypted DA Memos
+
+Encrypted memos ride in the ZODA DA payload rather than validator consensus
+state and are padded into fixed-size buckets so message length never leaks:
+
+| Tier | Bucket Size | Max Plaintext | Extra DA Fee |
+|---|---:|---:|---:|
+| `DaMemoTier::None` | `0 B` | `0 B` | `0 uUM` |
+| `DaMemoTier::Standard512` | `512 B` | `510 B` | `500 uUM` |
+| `DaMemoTier::Extended2048` | `2048 B` | `2046 B` | `2000 uUM` |
+
+Each non-empty `PqEncryptedMemo` contains `(tier, nonce[24], ciphertext, tag[32])`
+and uses Encrypt-then-MAC over BLAKE3 (256-bit symmetric post-quantum security):
+
+1. Subkey derivation:
+   - $K_{\text{enc}} = \mathsf{BLAKE3}(\text{"penumbra2-pq-memo-kenc-v1"},\; K)$
+   - $K_{\text{mac}} = \mathsf{BLAKE3}(\text{"penumbra2-pq-memo-kmac-v1"},\; K)$
+2. Plaintext framing: 2-byte little-endian length prefix followed by plaintext
+   and zero padding to the tier bucket length (`512` or `2048` bytes).
+3. Keystream XOR (counter index $i = 0, 1, \dots$ for 32-byte blocks):
+   $$\text{ks}_i = \mathsf{BLAKE3}(\text{"penumbra2-pq-memo-ks-v1"},\; K_{\text{enc}} \parallel \text{nonce} \parallel \mathrm{le64}(i))$$
+4. Authentication tag bound to `aad` (e.g. `tx_effect_hash`):
+   $$\text{tag} = \mathsf{BLAKE3}(\text{"penumbra2-pq-memo-mac-v1"},\; K_{\text{mac}} \parallel \text{nonce} \parallel \mathrm{le32}(\text{bucket\_bytes}) \parallel \mathrm{le32}(|\text{aad}|) \parallel \text{aad} \parallel \text{ciphertext})$$
+5. Decryption checks bucket size, recomputes `tag`, compares tags in constant
+   time (`ct_eq_32`), and only then decrypts and validates the length header.

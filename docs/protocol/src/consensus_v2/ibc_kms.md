@@ -1,75 +1,73 @@
-# `07-tendermint` IBC Continuity & External KMS (`pd kms-signer`)
+# IBC Continuity & External KMS
 
-Counterparty Cosmos chains (Osmosis, Noble, Celestia, Injective, Neutron,
-Cosmos Hub) verify Penumbra state proofs using the standard **`07-tendermint`**
-light client. Penumbra v2 preserves **100% compatibility** with live IBC v1
-channels without requiring counterparty upgrades or `08-wasm` governance
-proposals.
+To remain compatible with existing Cosmos `07-tendermint` light clients and
+relayers, Penumbra v2 emits CometBFT-compatible headers and canonical votes
+committed by a validator's signing key — isolated inside a standalone
+`pd kms-signer` process.
 
-Implementation:
-- `crates/bin/pd/src/simplex_ibc.rs` (1,192 LOC)
-- `crates/bin/pd/src/kms_signer.rs` (688 LOC)
+## The `07-tendermint` ABCI State-Root Invariant
 
-## ABCI Off-by-One App-Hash Contract
+Following standard ABCI semantics, block `H + 1` commits the application state
+root produced by executing block `H`:
 
-Per CometBFT ABCI & ICS-23 semantics:
-
-$$\text{Header}(H + 1).\text{app\_hash} = \text{JMT}(H)$$
-
-At every finalized Simplex block $H$, validators co-sign the deterministic
-Tendermint `CanonicalVote` (`VoteType::Precommit`) committing to `chain_id`,
-`height`, `time`, `validators_hash`, and `app_hash`, and expose standard
-CometBFT JSON-RPC 2.0 endpoints (`/status`, `/abci_info`, `/header`, `/block`,
-`/commit`, `/validators`, `/block_results`, `/tx`, `/tx_search`, `/genesis`,
-`/health`) for `hermes`.
-
-`simplex_ibc_checkpoint.json` persists `last_block_id`, `last_commit_hash`,
-and `last_committed_app_hash` atomically across restarts so `Header(H+1)`
-always chains cleanly onto `BlockId(H)`.
-
-## Standalone External KMS Signer (`pd kms-signer`)
-
-To ensure `pd simplex-start` holds **zero raw Ed25519 consensus keys** in
-memory, `PENUMBRA_VALIDATOR_KEYS_FILE` accepts remote KMS specs:
-
-```json
-[
-  {
-    "kms_url": "http://10.0.0.10:26950",
-    "pubkey_hex": "<32-byte-ed25519-pubkey-hex>",
-    "voting_power": 100,
-    "name": "validator-0"
-  }
-]
+```text
+Header(H + 1).app_hash == JMT(H)
 ```
 
-Each `pd kms-signer` daemon:
-- Stores its `OsRng` Ed25519 seed in a `chmod 0600` file (`pd kms-keygen`
-  prints **only** the public key hex to stdout).
-- Authenticates requests with constant-time `Authorization: Bearer <PENUMBRA_KMS_RPC_TOKEN>`
-  (run over WireGuard / mTLS in production).
-- Persists an **atomic (`tmp` + `File::sync_all()` + `rename`)
-  anti-double-sign watermark** (`KmsWatermark`) **before** returning any
-  signature:
-  - Wrong `chain_id` → `HTTP 400`.
-  - Height, round, or `vote_type` regression below watermark → `HTTP 409 Conflict`.
-  - Conflicting `blake3(sign_bytes)` at any already-signed `(height, round, vote_type)` → `HTTP 409 Conflict` (persists across restarts).
-- Maintains a bounded **64-entry `recent_signed` cache** of exact
-  already-signed `(height, round, vote_type) → (sign_bytes_hash, signature)`
-  so lagging peers and short `BlockSync` replays safely retrieve the identical
-  signature without creating a new one or triggering spurious `409`s.
+When a node catches up via `BlockSync` without re-executing a committed height,
+it advances the header chain continuity tracker (`last_block_id`) through
+`advance_header_chain_without_commit` so subsequent `CanonicalVote` structures
+remain valid for light-client verification.
 
-## Mutex-Free Signing & `BlockSync` Continuity
+## External KMS Signer (`pd kms-signer`)
 
-In `simplex_ibc.rs`, `SignedHeader` assembly is split into three phases so
-`pd` never holds `driver_bridge.lock()` across network I/O:
+Validator `07-tendermint` bridge signing keys are isolated from the main `pd`
+networking process behind `pd kms-signer` (initialized with `pd kms-keygen`).
 
-1. `prepare_finalized_block(...)` — builds `Header`, `BlockId`, and `CanonicalVote` synchronously under lock.
-2. `sign_prepared_block(&prep, &http).await` — fans out concurrently to remote KMS daemons outside the lock and cryptographically verifies every returned Ed25519 signature against `expected_pk`.
-3. `commit_signed_block(prep, sigs, last_app_hash)` — stores the verified `SignedHeader` and saves `simplex_ibc_checkpoint.json`.
+### Wire API
 
-If historical `BlockSync` replay receives `HTTP 409` from a KMS whose
-watermark has already moved past a replayed height, `pd` invokes
-`advance_header_chain_without_commit(prep, last_app_hash)` so `last_block_id`
-and `last_commit_hash` stay **byte-for-byte identical to peers** when signing
-resumes at the live tip.
+- `KmsPubkeyResp` — returns the signer's public key and `chain_id`.
+- `KmsSignVoteReq` / `KmsSignVoteResp` — accepts canonical vote metadata and
+  sign bytes, enforces monotonicity, persists the updated watermark, and returns
+  the signature.
+
+Remote KMS signing runs outside global consensus mutexes so slow or restarting
+signers cannot deadlock P2P loops.
+
+### Anti-Double-Sign Watermark State Machine
+
+`KmsWatermark` is persisted atomically with `fsync` before any signature is
+returned:
+
+```rust
+pub struct KmsWatermark {
+    pub chain_id: String,
+    pub last_height: u64,
+    pub last_round: u32,
+    pub last_vote_type: u8,
+    pub last_sign_bytes_hash_hex: String,
+    pub last_signature_hex: String,
+    pub recent_signed: BTreeMap<String, CachedKmsVote>,
+}
+```
+
+Key format: `"{height}:{round}:{vote_type}"`.
+
+Decision rules on incoming `(height, round, vote_type, sign_bytes_hash)`:
+
+1. **Chain ID mismatch:** reject immediately.
+2. **Idempotent replay:** if `(height, round, vote_type)` exists in
+   `recent_signed` (bounded to `MAX_RECENT_SIGNED_VOTES = 64`) and
+   `sign_bytes_hash` matches the cached value, return the cached signature
+   without re-signing.
+3. **Equivocation:** if `(height, round, vote_type)` matches a cached entry or
+   the watermark tuple with a **different** `sign_bytes_hash`, refuse to sign
+   and return an error.
+4. **Regression:** if `(height, round, vote_type)` is strictly lower than
+   `(last_height, last_round, last_vote_type)`, refuse to sign.
+5. **Advance:** update the watermark, insert into `recent_signed`, prune oldest
+   entries above 64, atomically write and `fsync` to disk, and return the new
+   signature.
+
+This ensures safe restarts and idempotent `BlockSync` retries while strictly
+preventing equivocation at any `(height, round, vote_type)`.

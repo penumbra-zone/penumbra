@@ -77,8 +77,7 @@ These commitments are homomorphic, even for different asset types, say values
 $(x, \mathsf a)$ and $(y, \mathsf b)$:
 $$
 ([x]V_{\mathsf a} + [\widetilde{x}]\widetilde{V}) + ([y] V_{\mathsf b} + [\widetilde{y}]\widetilde{V})
-=
-[x]V_{\mathsf a} + [y] V_{\mathsf b} + [\widetilde{x} + \widetilde{y}]\widetilde{V}.
+= [x]V_{\mathsf a} + [y] V_{\mathsf b} + [\widetilde{x} + \widetilde{y}]\widetilde{V}.
 $$
 
 where $V_{\mathsf b}$ and $V_{\mathsf a}$ are generators of the group $\mathbb G$, and $\widetilde{x}$ and $\widetilde{y}$ are random blinding factors from $\mathbb F_r$.

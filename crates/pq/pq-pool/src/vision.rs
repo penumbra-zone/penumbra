@@ -54,7 +54,7 @@ pub fn b_inv(x: F) -> F {
     acc
 }
 
-/// MDS matrix [[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]] where 2 = x and 3 = x + 1.
+/// MDS matrix `[[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]]` where `2 = x` and `3 = x + 1`.
 pub fn mds(a: &mut [F; M]) {
     let x = fe(2);
     let sum = a[0].add(&a[1]).add(&a[2]).add(&a[3]);

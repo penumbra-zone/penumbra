@@ -1,52 +1,99 @@
-# Bonsai-160 Signatures & PQ3 Transport
+# Bonsai-160 & PQ3 Transport
 
-Validator authentication and peer-to-peer encryption in Penumbra v2 rely on
-**uniform 160-bit post-quantum hash-based signatures (`ligerito-wots`)** and
-a **hybrid post-quantum authenticated transport (`PQ3`)**.
+Validator peer-to-peer links replace X25519-only SecretConnection with a
+hybrid post-quantum authenticated transport (`PQ3`) using FIPS 203 `ML-KEM-768`,
+ephemeral `X25519`, `ChaCha20-Poly1305`, and 160-bit Bonsai hash-based validator
+identities.
 
-Implementation:
-- `ligerito-wots` (uniform 160-bit Bonsai WOTS+ / `EpochTree` crate)
-- `crates/pq/consensus-simplex/src/pq_transport.rs` (862 LOC)
+## Bonsai-160 Validator Identities
 
-## Isolated Validator Key Generation (`pd pq-keygen`)
+Each validator maintains a uniform 160-bit Bonsai WOTS+ identity keypair
+(`BonsaiKeyPair` / `BonsaiPublicKey`, `BONSAI_PK_BYTES`) alongside its
+consensus `EpochTree`. Validators register epoch trees asynchronously ahead of
+expiration so key rollover proceeds without stalling consensus views.
 
-Each validator generates its own 32-byte `OsRng` seed file (`chmod 0600`)
-offline and publishes **only** its public `ValidatorPublicEntry` JSON:
+Peer public keys are pinned per validator index in `peer_bonsai_pks`.
 
-```bash
-pd pq-keygen --validator-id 0 --seed-out /etc/penumbra/val0.seed --epoch-upper-depth 4
+## Wire Handshake (`PQ3S` / `PQ3C`)
+
+The `PQ3` handshake establishes a persistent bidirectional AEAD session with
+mutual Bonsai authentication in 1.5 RTT:
+
+### Message 1: ServerHello (`PQ3S`, `1,224 B`)
+
+```text
+magic("PQ3S", 4 B) || server_index(le32, 4 B) || ml_kem_768_ek(1184 B) || server_x25519_pk(32 B)
 ```
 
-The assembled `validators-public.json` holds zero private keys.
+The server generates a fresh ephemeral `ML-KEM-768` keypair and ephemeral
+`X25519` keypair for each connection.
 
-## Uniform 160-Bit Bonsai `EpochTree` Signatures
+### Key Derivation
 
-Hash-based one-time signatures (WOTS+) are bound into a Merkle `EpochTree`
-with `views_per_epoch = 32 << epoch_upper_depth` (default depth `4` → `512`
-views per epoch; depth `1` → `64` views in rapid soak tests):
+After encapsulating to `server_ek` (`ct`, `ss_pq`) and computing the `X25519`
+shared secret (`ss_x25519`), both parties compute:
 
-- Every consensus vote, `EpochAnnounce`, and threshold custody attestation
-  uses uniform 160-bit security (`ligerito-wots`).
-- Before reaching the end of an epoch, validators derive the next epoch's
-  `EpochTree` asynchronously via `spawn_blocking` (never stalling consensus
-  ticks), sign an `EpochAnnounce` with the current epoch key, and broadcast it
-  to peers.
-- Peers verify the Bonsai-160 signature and atomically swap the validator's
-  active `epoch_root` at the epoch boundary (`rolled over Simplex EpochTree via Bonsai-signed registrations`).
+```text
+transcript = BLAKE3("penumbra2-pq-p2p-v3-transcript",
+                    le32(server_index) || le32(client_index) ||
+                    server_ek || server_x25519_pk || ct || client_x25519_pk)
 
-## Mutually Authenticated `PQ3` Transport (`PQ3S` / `PQ3C`)
+ikm        = ss_pq || ss_x25519 || transcript
+key_c2s    = BLAKE3("penumbra2-pq-p2p-v3-c2s", ikm)
+key_s2c    = BLAKE3("penumbra2-pq-p2p-v3-s2c", ikm)
+```
 
-Validator-to-validator TCP P2P streams do not use classical-only TLS or
-unauthenticated Noise. Each persistent stream executes the `PQ3` handshake:
+### Nonce & AAD Discipline
 
-1. **Hybrid Key Agreement:** `ML-KEM-768` (FIPS 203 post-quantum KEM) combined
-   with `X25519` (defense in depth against any future lattice weakness).
-2. **Mutual Bonsai Authentication (`PQ3S` / `PQ3C`):** Both server and client
-   bind their `ML-KEM-768 + X25519` transcript digest under their registered
-   Bonsai-160 identity key from `validators-public.json`. Imposter or
-   unregistered peers fail handshake immediately.
-3. **AEAD Framing:** Subsequent frames are encrypted and authenticated with
-   `ChaCha20-Poly1305` under directional session keys derived from the hybrid
-   shared secret.
-4. **DoS Rate Limiting:** Each peer stream enforces bounded frame/byte rate
-   limits before decoding consensus payloads.
+All frames use `ChaCha20-Poly1305` with:
+
+- **Associated data (`AAD`):** `transcript` (32 bytes).
+- **12-byte nonce:** `0x00000000 || le64(seq)`.
+- `seq = 0` is reserved for encrypted mutual authentication signatures.
+- Application stream frames (`PqAuthWriter` / `PqAuthReader`) start at `seq = 1`
+  and fail closed if the 64-bit sequence counter would overflow.
+
+### Message 2: ClientFinish (`PQ3C`)
+
+```text
+magic("PQ3C", 4 B) || client_index(le32, 4 B) || ml_kem_768_ct(1088 B) || client_x25519_pk(32 B) ||
+enc_sig_len(le32, 4 B) || AEAD_{key_c2s, seq=0}(client_bonsai_sig)
+```
+
+where `client_bonsai_sig` deterministically signs:
+
+```text
+BLAKE3("penumbra2-pq-p2p-v3-client-auth", transcript)
+```
+
+The server rejects the connection unless `enc_sig_len == BONSAI_SIG_BYTES + 16`,
+AEAD decryption succeeds, and `verify_bonsai` validates against
+`peer_bonsai_pks[client_index]`.
+
+### Message 3: ServerAuth
+
+```text
+enc_sig_len(le32, 4 B) || AEAD_{key_s2c, seq=0}(server_bonsai_sig)
+```
+
+where `server_bonsai_sig` deterministically signs:
+
+```text
+BLAKE3("penumbra2-pq-p2p-v3-server-auth", transcript)
+```
+
+The client rejects the connection unless `enc_sig_len == BONSAI_SIG_BYTES + 16`,
+AEAD decryption succeeds, and `verify_bonsai` validates against
+`peer_bonsai_pks[server_index]`.
+
+### Legacy Anonymous Transport (`PQ2T` / `PQ2C`)
+
+For unauthenticated bootstrap framing, the crate also provides the `PQ2T` /
+`PQ2C` variant using domain tags `penumbra2-pq-p2p-transcript-v1`,
+`penumbra2-pq-p2p-c2s-v1`, and `penumbra2-pq-p2p-s2c-v1`. Consensus validator
+meshes use mutually authenticated `PQ3`.
+
+## Per-Peer Rate Limiting
+
+Persistent `PQ3` streams enforce a 1-second sliding window `PeerRateLimiter`
+bounding both frame count and byte throughput per peer.

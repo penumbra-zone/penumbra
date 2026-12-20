@@ -1,46 +1,56 @@
-# Migration & Rolling Turnstile Circuit Breaker
+# Migration & Rolling Turnstile
 
-Value moves from the legacy `penumbra-1` shielded pool into `penumbra-2` via a
-**consensus-only burn migration channel**, eliminating any privileged bridge
-signer or public mint RPC.
+Penumbra v2 accepts value migrated from `penumbra-1` without requiring users to
+expose their `penumbra-1` shielded history, while isolating `penumbra-2` from
+any silent compromise of the legacy Groth16 pool.
 
-## Consensus-Only `PQ_MIGRATION_CHANNEL`
+## Dedicated Migration Channel
 
-1. A user submits an ordinary `penumbra-1` `Ics20Withdrawal` targeting the
-   reserved channel `channel-18446744073709551615` (`PQ_MIGRATION_CHANNEL`),
-   with their `penumbra2_...` destination address as `receiver`.
-2. That withdrawal **burns** the fungible asset inside the v1 state machine and
-   enqueues a deterministic mint record under `pq_pool/ibc_v1_mints/recv/...`
-   in Cnidarium.
-3. During block execution, consensus deterministically calls
-   `consensus_mint_ibc_note` using the fixed randomness seed:
-   ```text
-   rseed = BLAKE3-sponge("penumbra2-ibc-mint-rseed", "<channel>:<seq>:false:<amount>")
-   ```
-4. The recipient's wallet (Zafu Beta / `pcli pq`) rebuilds the exact note via
-   `pq_migration_note(receiver, denom, amount, seq, position)` and spends it
-   normally inside the Vision-4 shielded pool.
+Migrations travel over the reserved logical channel identifier:
 
-### Mainnet Policy Enforcement
+```text
+PQ_MIGRATION_CHANNEL = "channel-18446744073709551615"
+```
 
-On `mainnet_mode` (`TxApplyPolicy::mainnet()`), any user-submitted transaction
-on `/submit_tx` attempting to execute privileged mint flows directly
-(`PoolMigrateIn`, `FrostBridgeMint`, `IbcV1Mint`, `IbcV1TimeoutRefund`,
-`IbcV2EvmMint`) is unconditionally rejected with `UnauthorizedPrivilegedMint`.
+When a user executes an `Ics20Withdrawal` on `PQ_MIGRATION_CHANNEL` in
+`penumbra-1`, `penumbra-1` verifies the legacy spend and queues a migration
+record. The `penumbra-2` block driver mints the corresponding post-quantum note
+via `migration_note(seq, denom, amount, receiver)`, which delegates to
+`ibc_mint_note`:
 
-## 10% Rolling Turnstile Circuit Breaker
+```text
+rseed = BLAKE3("penumbra2-ibc-mint-rseed", "{channel}:{seq}:{is_refund}:{amount}")
+```
 
-To bound worst-case blast radius if an undiscovered bug ever affected either
-pool during transition:
+Because `rseed` is deterministically derived from public packet metadata, the
+recipient can reconstruct and verify the minted note commitment independently
+without an out-of-band memo.
 
-- `pq_pool.turnstile_window_bps = 1000` (10% of the asset cap per epoch).
-- If cumulative migrations for an asset within a single epoch exceed 10% of its
-  configured cap, migration automatically halts until governance intervenes.
-- Governance also controls the migration cutoff height via
-  `shieldedPoolParams.pqMigrationDeadlineHeight`.
+## Fail-Closed Mainnet Admission Policy
 
-## Unbonding & DEX Swap Claim Checks
+Public transactions submitted to `/submit_tx` are validated against
+`TxApplyPolicy`. Mainnet enforces `TxApplyPolicy::mainnet()`:
 
-Under `TxApplyPolicy::mainnet()`:
-- Immature `StakeUndelegateClaim` actions are rejected before execution.
-- Unrecorded `DexSwapClaim` actions are rejected.
+| Field | `mainnet()` | `devnet()` | Effect |
+|---|---:|---:|---|
+| `allow_privileged_mints` | `false` | `true` | Rejects public mint flows (`PoolMigrateIn`, `FrostBridgeMint`, `IbcV1Mint`, `IbcV1TimeoutRefund`, `IbcV2EvmMint`) |
+| `min_unbonding_epochs` | `2` | `0` | Enforces unbonding delay between `StakeUndelegate` and `StakeUndelegateClaim` |
+| `require_recorded_swap_output` | `true` | `false` | Requires `DexSwapClaim` to match an on-chain `BatchSwapOutputData` record |
+| `allow_public_migration` | `false` | `false` | Disallows unverified public `PoolMigrateIn` claims |
+
+A public transaction carrying any privileged mint flow is rejected at
+admission; value enters exclusively through consensus-verified hooks.
+
+## Cumulative Caps & Rolling Velocity Breaker
+
+To defend against silent inflation or exploitation of the legacy `penumbra-1`
+Groth16 circuit, the pool tracks two independent per-asset turnstile guards:
+
+1. **Cumulative cap (`turnstile_caps` / `turnstile_migrated`).** Total value
+   migrated for each asset may never exceed its audited `penumbra-1` supply cap.
+2. **Per-epoch velocity cap (`turnstile_window_bps`).** When non-zero, this
+   limits migrations within a single epoch to
+   `turnstile_window_bps / 10000` of `turnstile_caps[asset]` (for example,
+   `1000` bps = `10%` per epoch). Attempting to exceed the epoch window sets
+   `turnstile_breaker_tripped = true` and halts further migrations until
+   governance intervenes.

@@ -1,72 +1,68 @@
-# Simplex BFT & ZODA Erasure-Coded DA
+# Simplex BFT & ZODA DA
 
-Penumbra v2 replaces CometBFT with **Commonware-style Simplex BFT** paired
-with **ZODA erasure-coded data availability**, delivering **2-second
-deterministic finality** with post-quantum validator signatures.
+Consensus in Penumbra v2 is implemented by `penumbra-consensus-simplex`, a
+partially synchronous Simplex BFT protocol paired with ZODA erasure-coded data
+availability (DA) and stateless hash-based validator votes.
 
-Implementation:
-- `crates/pq/consensus-simplex/src/simplex.rs` (451 LOC)
-- `crates/pq/consensus-simplex/src/replicated.rs` (3,098 LOC)
-- `crates/pq/consensus-simplex/src/zoda.rs` (705 LOC)
+## Block Header
 
-## Consensus Flow per Slot
+A `SimplexBlockHeader` commits to the block position, application state, and DA
+payload:
 
-Each slot $v$ maps deterministically to a leader $L_v$ under a fair schedule
-and executes in three compact phases:
+```rust
+pub struct SimplexBlockHeader {
+    pub height: u64,
+    pub view: u64,
+    pub parent_hash: Hash32,
+    pub app_state_root: Hash32,
+    pub zoda_root: Hash32,
+    pub da_payload_bytes: u64,
+    pub tx_count: u32,
+}
+```
 
-1. **ZODA Erasure-Coded Dissemination (`zoda.rs`):** The block payload is
-   encoded with a systematic $(k, n)$ Reed–Solomon code producing $n$ shards
-   committed under `zoda_root`. Any $k$ valid shards reconstruct the full
-   block payload; validators verify their shard against `zoda_root` **before**
-   voting to notarize.
-2. **Notarize / Nullify:**
-   - If a validator receives a valid proposal header and valid ZODA shard
-     before `nullify_timeout_ms`, it casts a Bonsai-160 `NotarizeVote`.
-   - If the leader is offline or equivocates past `nullify_timeout_ms`,
-     validators broadcast a stateless `NullifyVote` (`144 B`), skipping the
-     dead slot cleanly once `> 2/3` stake weight nullifies.
-3. **Finalize:** Upon observing a stake-weighted notarization quorum,
-   validators cast `FinalizeVote` and commit the block directly to Cnidarium
-   (`app.commit`) with exact `app_state_root` equality.
+The block digest is:
 
-## Stake-Weighted Quorum & Dynamic Validator Updates
+$$\mathsf{digest}(H) = \mathsf{BLAKE3}(\text{"penumbra2-simplex-header-v1"},\; \mathsf{postcard}(H))$$
 
-Quorums in `replicated.rs` require strictly greater than $\frac{2}{3}$ of
-active **voting power** (not unweighted node count):
+## Vote Formats & Quorums
 
-$$\sum_{i \in Q} w_i > \frac{2}{3} \sum_{j=0}^{n-1} w_j$$
+Consensus uses 2-level per-view Merkle WOTS+C signatures tied to each
+validator's active `EpochRegistration`:
 
-After every block commit, `app.cometbft_validator_updates()` feeds staking
-power changes directly into both:
-- the live Simplex BFT quorum tracker (`p2p_handle.update_voting_powers(...)`),
-- the `07-tendermint` IBC bridge (`tm_bridge.apply_validator_updates(...)`).
+| Message | Size | Role |
+|---|---:|---|
+| `NotarizeVote` | `368 B` | Attests to a valid block digest and verified ZODA DA shard |
+| `FinalizeFastVote` | `144 B` | Fast-path finalization commitment (pure preimage + Merkle path) |
+| `NullifyVote` | `144 B` | Timeout vote to skip an unresponsive view |
+| `NullifyFinalizeFault` | `144 B` | Slashing evidence proving both `NullifyVote` and `FinalizeFastVote` in the same view |
 
-Live validator status and weights are exposed at `GET /consensus/validators`.
+Both notarization and fast finalization certificates require strictly greater
+than $\frac{2}{3}$ of total active stake voting uniquely for the same block
+digest within the active epoch registration window.
 
-## Crash Safety, `BlockSync` & Objective Slashing
+`NotarizeVote` verification is batched across SIMD lanes; `FinalizeFastVote`
+verification checks only hash preimages and Merkle inclusion paths.
 
-1. **`fsync`ed anti-equivocation high-water mark (`replicated_hwm.postcard`):**
-   Every validator persists its highest voted/signed view atomically before
-   broadcasting, preventing accidental self-equivocation after `SIGKILL`.
-2. **Verified `BlockSync`:** A restarted or lagging validator fetches missed
-   finalized blocks + certificates from peers, verifies quorum signatures and
-   `app_state_root`, and replays them cleanly to rejoin tip.
-3. **Objective equivocation fault proofs (`GET /consensus/faults`):**
-   Transferable Bonsai-160 votes yield standalone cryptographic evidence of
-   `DoubleNotarize` or `NullifyAndFinalize` in the same view, enabling
-   objective slashing.
+## Data Availability Ordering Invariant
 
-## Why Not Pure Signature-Free BFT (`Simple-IT`)?
+Every validator verifies its assigned ZODA DA shard against `header.zoda_root`
+**before** casting a `NotarizeVote`. Because a notarization certificate
+requires $> \frac{2}{3}$ stake, no block can finalize unless its encoded DA
+payload is available across honest validators.
 
-Recent literature such as *Simple-IT* (`arXiv:2606.14404v2`) achieves low
-latency over post-quantum authenticated MAC channels without per-message
-public-key signatures. Penumbra v2 intentionally **retains transferable
-Bonsai-160 signatures** in v2 because pure MAC-based consensus loses:
+## Equivocation Evidence & High-Water Mark
 
-- **Objective slashing proofs** transferable to third parties (`DoubleNotarize`
-  / `NullifyAndFinalize`),
-- **Transferable `BlockSync` certificates** for lagging/restarting validators,
-- **Standalone light-client verification** without trusting online peers.
+A validator that signs both a `NullifyVote` and a `FinalizeFastVote` for the
+same view produces a compact `NullifyFinalizeFault` (`144 B`) verifiable by any
+node without interactive challenge.
 
-Signature-free optimistic fast paths remain a candidate hybrid optimization
-for future protocol iterations (`v2.1+`) over the existing `PQ3` channels.
+Before emitting any vote, each validator persists its monotonic signing
+high-water mark with `fsync`.
+
+## State Commitment
+
+Application state updates are serialized canonically (using deterministic
+`BTreeSet` ordering) and committed to the Cnidarium Jellyfish Merkle Tree (JMT)
+in a single atomic `WriteBatch`, producing the `app_state_root` recorded in the
+header.
