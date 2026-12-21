@@ -1,0 +1,23 @@
+[package]
+name = "penumbra-pq-bridge-contract"
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared no_std bridge vault state machine and bytes-in/bytes-out ABI wrapper over penumbra-pq-bridge-verifier for Arbitrum Stylus (WASM) and Polkadot Asset Hub (PolkaVM)"
+
+[dependencies]
+penumbra-pq-bridge-verifier = { workspace = true, default-features = false }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+
+[features]
+default = ["std"]
+std = ["penumbra-pq-bridge-verifier/std", "serde/std"]
+
+[dev-dependencies]
+ligerito-wots = { workspace = true }
+penumbra-consensus-simplex = { workspace = true }
+penumbra-pq-bridge-verifier = { workspace = true, features = ["std"] }

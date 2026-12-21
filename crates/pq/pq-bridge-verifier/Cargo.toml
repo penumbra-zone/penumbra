@@ -1,0 +1,19 @@
+[package]
+name = "penumbra-pq-bridge-verifier"
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared no_std ligerito-wots PQ finality + QMDB BLAKE3 MMR verifier for Arbitrum Stylus (WASM) and Polkadot Asset Hub (PolkaVM)"
+
+[dependencies]
+ligerito-wots = { version = "0.10.0", default-features = false }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+
+[features]
+default = ["std"]
+std = ["ligerito-wots/std", "serde/std"]
+hardware-accel = ["ligerito-wots/hardware-accel"]

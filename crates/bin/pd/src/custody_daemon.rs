@@ -481,9 +481,14 @@ async fn handle_signer_partial_sign(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     if req.withdrawal_id.trim().is_empty()
+        || req.withdrawal_id != req.withdrawal_id.trim()
+        || req.withdrawal_id.contains('\0')
         || req.sighash_hex.trim().len() < 16
+        || req.sighash_hex.contains('\0')
+        || req.asset.contains('\0')
         || req.amount == 0
         || req.destination_hash.trim().is_empty()
+        || req.destination_hash.contains('\0')
     {
         return Err((
             StatusCode::BAD_REQUEST,

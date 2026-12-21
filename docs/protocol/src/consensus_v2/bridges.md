@@ -13,7 +13,10 @@ circuit breaker.
 | **`penumbra-1` Migration Turnstile** | `UM`, legacy IBC denoms | Burn via v1 `Ics20Withdrawal` on consensus-only channel `18446744073709551615` → queued mint into `PqShieldedPool` | One-way migration (no v1 re-mint) | Legacy `penumbra-1` Groth16 / curve security up to migration point | `turnstile_caps`, per-epoch velocity breaker (`turnstile_window_bps`), `legacy_v1_frozen` kill switch, anti-squatting rejection |
 | **Cosmos IBC v1 (`07-tendermint` + Native PQ ICS-20)** | `USDC` (`transfer/channel-2/uusdc`), Cosmos assets | Relayed via Hermes against `07-tendermint` light client → `IbcV1Mint` / `IbcV1TimeoutRefund` | `IbcV1Withdrawal` committed into Cnidarium JMT (`ICS-23`) + `CanonicalVote` Ed25519 KMS headers | Counterparty classical Ed25519 / Tendermint finality | Replay sets (`ibcv1_received_packets`, `ibcv1_refunded_packets`), KMS anti-double-sign watermark, `Header(H+1).app_hash == JMT(H)` |
 | **67-of-100 Threshold L1 Custody** | `Zcash → opZEC`, `Bitcoin Taproot → pBTC` | Fail-closed L1 deposit watcher quorum (`watcher.rs`) → `FrostBridgeMint` | `FrostBridgeBurn` → keyless `custody-coordinator` + pinned `t`-of-`n` signer ledger | Honest `t`-of-`n` (`67/100`) operator quorum + L1 finality | Pinned `CustodyOperatorManifest`, epoch domain separation, `HTTP 409` anti-equivocation withdrawal ledger |
-| **EVM & BNB Chain (`IBC v2` + `xx-bnbchain`)** | EVM/BSC ERC-20 & native assets | In-repo `xx-bnbchain` light client (`penumbra-ibc-client-bnb`) EVM account + storage proofs → `IbcV2EvmMint` | `IbcV2EvmBurn` → QMDB BLAKE3 MMR inclusion proofs (`ibcv2/packets/{evm_chain_id}/{sequence}`) | Source chain finality / consensus rules (e.g. Parlia fork rules) | Byte-safe `ibc-data/` commitment keys, `ibcv2_received_packets` replay set, frozen-client fail-closed checks |
+| **BNB Chain (`IBC v2` + `xx-bnbchain`)** | `BNB`, `USDT`, `USDC` | In-repo `penumbra-ibc-client-bnb` (`crates/util/ibc-client-bnb`) Parlia fast-finality + MPT proofs → `IbcV2EvmMint` | `IbcV2EvmBurn` → QMDB BLAKE3 MMR + BEP-736 Hooke PQ precompiles (`0x71` ML-DSA-65, `0x72` SLH-DSA-SHA2-128s) | Parlia consensus / BEP-736 precompiles | Byte-safe `ibc-data/` commitment keys, `ibcv2_received_packets` replay set, frozen-client fail-closed checks |
+| **Ethereum L1 (`IBC v2` + Beacon Sync Committee)** | `ETH`, `USDC`, `USDT` | In-repo `penumbra-ibc-client-eth` (`crates/util/ibc-client-eth`) Deneb/Electra 512-member BLS12-381 + SSZ + RLP/MPT proofs | `IbcV2EvmBurn` → QMDB BLAKE3 MMR + PQ finality verification | Ethereum Beacon finalized checkpoint (`≥ 342/512` sync committee) | Trusting period, sync-committee rotation proofs, misbehaviour freeze, replay protection |
+| **Arbitrum One (2-Hop L1-Settled + Stylus)** | `ETH`, `USDC` | 2-hop verification in `penumbra-ibc-client-eth`: `L1 finalized state_root → RollupCore confirmed L2 hash → L2 header → Vault MPT` | `#![no_std]` `penumbra-pq-bridge-verifier` + `penumbra-pq-bridge-contract` (`wasm32-unknown-unknown` for Arbitrum Stylus) | Ethereum L1 finality + Arbitrum RollupCore confirmation | Frozen-L1 guard, replay protection (`processed_packets`), `chain_id` pinning, Bonsai-160 epoch rotation |
+| **Polkadot Asset Hub (`PolkaVM` / `pallet-revive`)** | `DOT`, `USDC`, `USDT` | In-repo `penumbra-ibc-client-polkadot` (`crates/util/ibc-client-polkadot`): BEEFY (`> 2/3` secp256k1, low-S) + Keccak256 MMR + `para_id = 1000` head + Substrate Blake2-256 Radix-16 trie (`V0`/`V1`) | Shared `#![no_std]` `penumbra-pq-bridge-verifier` + `penumbra-pq-bridge-contract` compiled for PolkaVM | Polkadot BEEFY finality / Penumbra `> 2/3` stake-weighted PQ finality | Low-S check, duplicate authority rejection, misbehaviour freeze, replay & `chain_id` pinning |
 
 ## 1. `penumbra-1 → penumbra-2` Shielded Migration & Rolling Turnstile
 
@@ -86,24 +89,44 @@ For UTXO/shielded L1 chains without native light-client support on Penumbra:
 See [67-of-100 Threshold Custody](./threshold_custody.md) for manifest pinning
 and reshare mechanics.
 
-## 4. EVM & BNB Chain Light-Client Bridge (`IBC v2` + `xx-bnbchain` + QMDB MMR)
+## 4. Launch 4-Bridge Architecture (`BSC`, `Ethereum`, `Arbitrum`, `Polkadot Asset Hub`)
 
-For EVM counterparties, Penumbra v2 compiles in direct light-client
-verification without relying on an external multisig:
+Penumbra v2 launches with direct light-client and `#![no_std]` PQ verifier
+support across four target ecosystems — zero external multisigs on EVM/L2
+routes:
 
-- **`xx-bnbchain` light client (`penumbra-ibc-client-bnb`):** Vendored in-repo
-  at `crates/util/ibc-client-bnb` and dispatched by protobuf type
-  URL (`/brinance.lightclients.bnb.v1.*`), verifying BSC/Parlia headers,
-  fork rules, and EVM account + storage membership proofs directly inside `pd`.
-- **Byte-safe IBC v2 commitment keys:** Cnidarium stores non-UTF-8 IBC v2 keys
-  (`clientId ‖ 0x01/0x02/0x03 ‖ u64_be(sequence)`) via `put_raw_bytes` /
-  `get_raw_bytes` so membership and non-membership ICS-23 proofs match
-  counterparty host encodings byte for byte.
-- **Pool flows & outbound MMR proofs:** Inbound deposits execute `IbcV2EvmMint`
-  with `(evm_chain_id, packet_seq)` replay protection. Outbound `IbcV2EvmBurn`
-  packets are appended to the QMDB BLAKE3 Merkle Mountain Range under
-  `ibcv2/packets/{evm_chain_id}/{sequence}` for compact inclusion verification
-  on the target EVM chain.
+- **BNB Chain (`penumbra-ibc-client-bnb`):** Vendored in-repo at
+  `crates/util/ibc-client-bnb` and dispatched by protobuf type URL
+  (`/brinance.lightclients.bnb.v1.*`), verifying BSC/Parlia headers, fork rules,
+  and EVM account + storage membership proofs directly inside `pd`.
+- **Ethereum L1 (`penumbra-ibc-client-eth`):** In-repo at
+  `crates/util/ibc-client-eth`, verifying Deneb/Electra Beacon `LightClientUpdate`
+  proofs (`>= 342/512` BLS12-381 sync committee fast-aggregate signatures,
+  exact SSZ Merkle branches, period rotation, and equivocation freeze) plus
+  strict RLP/MPT `eth_getProof` membership and non-membership proofs.
+- **Arbitrum One (2-hop L1-settled + Stylus WASM):** Inbound verification lives
+  in `penumbra-ibc-client-eth::arbitrum` (`Ethereum L1 finalized state_root →
+  RollupCore confirmed L2 block hash → strict L2 RLP header → Vault MPT`).
+  Outbound verification uses the shared `#![no_std]`
+  `penumbra-pq-bridge-verifier` crate (`crates/pq/pq-bridge-verifier`),
+  compiling cleanly to `wasm32-unknown-unknown` for **Arbitrum Stylus**.
+- **Polkadot Asset Hub (`penumbra-ibc-client-polkadot` + `PolkaVM`):**
+  Inbound verification lives in-repo at `crates/util/ibc-client-polkadot`,
+  verifying Polkadot BEEFY commitments (`> 2/3` low-S secp256k1 + Merkle
+  authority proofs), right-to-left Keccak256 MMR leaves, Asset Hub
+  (`para_id = 1000`) parachain head inclusion, and Substrate Blake2-256 Radix-16
+  state trie proofs (`LayoutV0` inline and `LayoutV1` hashed values). Outbound
+  verification reuses the exact same `#![no_std]` `penumbra-pq-bridge-verifier`
+  and `penumbra-pq-bridge-contract` crates (zero `std`, zero `getrandom`),
+  providing replay protection, `chain_id` pinning, pause guards, and Bonsai-160
+  quorum epoch rotation for both **Arbitrum Stylus (WASM)** and
+  **Polkadot Asset Hub (`PolkaVM` / `pallet-revive`)**.
+- **Byte-safe IBC v2 commitment keys & outbound MMR proofs:** Cnidarium stores
+  non-UTF-8 IBC v2 keys (`clientId ‖ 0x01/0x02/0x03 ‖ u64_be(sequence)`) via
+  `put_raw_bytes` / `get_raw_bytes`. Outbound `IbcV2EvmBurn` packets are
+  appended to the QMDB BLAKE3 Merkle Mountain Range under
+  `ibcv2/packets/{evm_chain_id}/{sequence}` with active-location bitmaps that
+  kill stale/deleted key forgery.
 
 ### BNB Chain Post-Quantum Upgrade Path (`BEP-713` / `BEP-736` Hooke Hard Fork)
 
@@ -144,7 +167,11 @@ How this maps to Penumbra v2 contract storage and cross-chain finality:
    public `POST /submit_tx` payload can execute `PoolMigrateIn`,
    `FrostBridgeMint`, `IbcV1Mint`, or `IbcV2EvmMint` without consensus
    authorization.
-3. **External deployment gates:** Production multi-operator DKG/reshare
+3. **Formal verification (`fv/`):** All **41/41** core theorems in the Lean 4
+   verification suite (`fv/PenumbraV2/`) compile with zero `sorry`s and zero
+   custom axioms (`TxCircuit`, `TxBinding`, `AdmissionPolicy`, `KmsCustody`,
+   `SimplexBft`, `PoolTurnstile`, `Gadgets`, `Field`, and `CrossCheck`).
+4. **External deployment gates:** Production multi-operator DKG/reshare
    ceremonies, private WireGuard/mTLS links between `pd` / KMS / custody
    daemons, and independent third-party audit sign-off remain mandatory before
    raising bridge caps for mainnet funds.

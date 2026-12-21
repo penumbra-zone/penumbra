@@ -47,6 +47,8 @@ members = [
   "crates/misc/measure",
   "crates/pq/consensus-simplex",
   "crates/pq/pq-bench",
+  "crates/pq/pq-bridge-contract",
+  "crates/pq/pq-bridge-verifier",
   "crates/pq/pq-pool",
   "crates/pq/pq-wasm",
   "crates/proto",
@@ -60,6 +62,8 @@ members = [
   "crates/util/tower-trace",
   "crates/util/cometindex",
   "crates/util/ibc-client-bnb",
+  "crates/util/ibc-client-eth",
+  "crates/util/ibc-client-polkadot",
   "crates/view",
   "crates/wallet",
   "tools/summonerd",
@@ -154,6 +158,8 @@ ibc-proto                        = { default-features = false, version = "0.51.1
 ibc-types                        = { default-features = false, version = "0.15.1" }
 # In-repo BNB Chain (Parlia) IBC light client verifier (`xx-bnbchain` client type).
 penumbra-ibc-client-bnb          = { version = "2.1.1", path = "crates/util/ibc-client-bnb" }
+penumbra-ibc-client-eth          = { version = "2.1.1", path = "crates/util/ibc-client-eth" }
+penumbra-ibc-client-polkadot     = { version = "2.1.1", path = "crates/util/ibc-client-polkadot" }
 ibig                             = { version = "0.3" }
 ics23                            = { version = "0.12.0" }
 im                               = { version = "^15.1.0" }
@@ -174,6 +180,8 @@ parking_lot                      = { version = "0.12.1" }
 pbjson                           = { version = "0.7.0" }
 pbjson-types                     = { version = "0.7.0" }
 penumbra-consensus-simplex       = { version = "2.1.1", path = "crates/pq/consensus-simplex" }
+penumbra-pq-bridge-contract       = { version = "2.1.1", path = "crates/pq/pq-bridge-contract", default-features = false }
+penumbra-pq-bridge-verifier       = { version = "2.1.1", path = "crates/pq/pq-bridge-verifier", default-features = false }
 penumbra-pq-pool                 = { version = "2.1.1", path = "crates/pq/pq-pool", default-features = false }
 penumbra-sdk-app                     = { default-features = false, version = "2.1.1", path = "crates/core/app" }
 penumbra-sdk-asset                   = { default-features = false, version = "2.1.1", path = "crates/core/asset" }

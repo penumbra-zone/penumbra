@@ -5386,6 +5386,7 @@ dependencies = [
  "ligerito",
  "ligerito-binary-fields",
  "ligerito-wots",
+ "penumbra-pq-bridge-verifier",
  "penumbra-pq-pool",
  "postcard",
  "rand 0.8.8",
@@ -5411,6 +5412,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "penumbra-ibc-client-eth"
+version = "2.1.1"
+dependencies = [
+ "blst",
+ "serde",
+ "sha2 0.10.8",
+ "tiny-keccak",
+]
+
+[[package]]
+name = "penumbra-ibc-client-polkadot"
+version = "2.1.1"
+dependencies = [
+ "blake2b_simd 1.0.2",
+ "k256",
+ "serde",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "penumbra-pq-bench"
 version = "2.1.1"
 dependencies = [
@@ -5418,6 +5439,26 @@ dependencies = [
  "penumbra-consensus-simplex",
  "penumbra-pq-pool",
  "postcard",
+]
+
+[[package]]
+name = "penumbra-pq-bridge-contract"
+version = "2.1.1"
+dependencies = [
+ "ligerito-wots",
+ "penumbra-consensus-simplex",
+ "penumbra-pq-bridge-verifier",
+ "postcard",
+ "serde",
+]
+
+[[package]]
+name = "penumbra-pq-bridge-verifier"
+version = "2.1.1"
+dependencies = [
+ "ligerito-wots",
+ "postcard",
+ "serde",
 ]
 
 [[package]]

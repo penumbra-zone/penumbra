@@ -1,0 +1,15 @@
+[package]
+name = "penumbra-ibc-client-polkadot"
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Polkadot BEEFY + MMR + Asset Hub parachain Blake2-256 state trie IBC light client verifier for Penumbra"
+
+[dependencies]
+blake2b_simd = { workspace = true }
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "std"] }
+tiny-keccak = { version = "=2.0.2", features = ["keccak"] }
+serde = { workspace = true, features = ["derive"] }

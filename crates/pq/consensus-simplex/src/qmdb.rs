@@ -192,16 +192,25 @@ pub fn verify_qmdb_inclusion(
     value: &[u8],
     proof: &QmdbInclusionProof,
 ) -> bool {
-    if proof.location >= proof.leaf_count || proof.siblings.len() != proof.peak_height as usize {
+    if proof.location >= proof.leaf_count
+        || proof.peak_height >= 63
+        || proof.siblings.len() != proof.peak_height as usize
+        || proof.peaks_asc.len() > 63
+    {
         return false;
     }
     // 1. Verify active-bitmap membership: bit `location` MUST be 1 (kills stale/deleted key forgery!)
+    if proof.bitmap_word_count == 0 || proof.bitmap_word_count > (1u64 << 58) {
+        return false;
+    }
     let word_idx = proof.location / 64;
     let bit_idx = (proof.location % 64) as u32;
     if word_idx >= proof.bitmap_word_count || ((proof.bitmap_word >> bit_idx) & 1) == 0 {
         return false;
     }
-    let padded_words = (proof.bitmap_word_count as usize).next_power_of_two();
+    let Some(padded_words) = proof.bitmap_word_count.checked_next_power_of_two() else {
+        return false;
+    };
     let expected_bm_depth = padded_words.trailing_zeros() as usize;
     if proof.bitmap_siblings.len() != expected_bm_depth {
         return false;
