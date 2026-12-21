@@ -65,6 +65,110 @@ pub fn eth_address_from_vk(vk: &VerifyingKey) -> [u8; 20] {
     addr
 }
 
+/// Derive the 20-byte BEEFY/Ethereum address from a 33-byte compressed secp256k1 public key.
+pub fn eth_address_from_compressed(pk33: &[u8; 33]) -> Result<[u8; 20], Error> {
+    let vk = VerifyingKey::from_sec1_bytes(pk33).map_err(|_| Error::InvalidSignature)?;
+    Ok(eth_address_from_vk(&vk))
+}
+
+/// Decode a live Polkadot `VersionedFinalityProof::V1` (`b"BEEF"` justification) into
+/// `(BeefyCommitment, Vec<(authority_index, signature65)>)`.
+///
+/// Exact Polkadot mainnet wire format (`sp_consensus_beefy::VersionedFinalityProof::V1`):
+/// `tag(0x01) || Commitment || signatures_from: (validator_positions: Vec<u8>, total_validators: u32 LE, sigs: Vec<[u8; 65]>)`
+/// where bit `i` of `validator_positions` (**MSB-first**, `7 - (i % 8)`, matching `beefy-crypto` / `snowbridge`)
+/// marks whether authority `i` signed.
+pub fn decode_beefy_justification_v1(
+    raw: &[u8],
+) -> Result<(BeefyCommitment, Vec<(u32, [u8; 65])>), Error> {
+    if raw.first() != Some(&0x01) {
+        return Err(Error::InvalidScale("expected VersionedFinalityProof::V1 tag 0x01"));
+    }
+    let mut pos = 1usize;
+
+    let (payload_len, n) = scale::decode_compact_u32(&raw[pos..])?;
+    pos += n;
+    let mut payload = Vec::with_capacity(payload_len as usize);
+    for _ in 0..payload_len {
+        if pos + 2 > raw.len() {
+            return Err(Error::InvalidScale("truncated BEEFY payload id"));
+        }
+        let id = [raw[pos], raw[pos + 1]];
+        pos += 2;
+        let (data, n) = scale::decode_bytes(&raw[pos..])?;
+        pos += n;
+        payload.push((id, data.to_vec()));
+    }
+
+    if pos + 12 > raw.len() {
+        return Err(Error::InvalidScale("truncated BEEFY commitment header"));
+    }
+    let block_number = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+    pos += 4;
+    let validator_set_id = u64::from_le_bytes([
+        raw[pos],
+        raw[pos + 1],
+        raw[pos + 2],
+        raw[pos + 3],
+        raw[pos + 4],
+        raw[pos + 5],
+        raw[pos + 6],
+        raw[pos + 7],
+    ]);
+    pos += 8;
+
+    // Decode `validator_positions` (SCALE byte vec — LSB-first bitfield) + `total_validators: u32 LE`.
+    // Note: Polkadot's `BitBox` / `BitVec` encodes a compact byte length covering all authority bits.
+    let (bit_bytes, n) = scale::decode_bytes(&raw[pos..])?;
+    pos += n;
+    if pos + 4 > raw.len() {
+        return Err(Error::InvalidScale("truncated BEEFY total_validators"));
+    }
+    let total_validators = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+    pos += 4;
+
+    let (sig_count, n) = scale::decode_compact_u32(&raw[pos..])?;
+    pos += n;
+
+    // Collect set authority indices from the MSB-first bitfield up to `total_validators`.
+    let mut signer_indices = Vec::with_capacity(sig_count as usize);
+    for idx in 0..total_validators {
+        let byte_i = (idx / 8) as usize;
+        let bit_i = 7 - ((idx % 8) as u8);
+        if let Some(&b) = bit_bytes.get(byte_i) {
+            if ((b >> bit_i) & 1) == 1 {
+                signer_indices.push(idx);
+            }
+        }
+    }
+    if signer_indices.len() != sig_count as usize {
+        return Err(Error::InvalidScale("BEEFY bitfield popcount != signature count"));
+    }
+
+    let sig_bytes_total = (sig_count as usize)
+        .checked_mul(65)
+        .ok_or(Error::InvalidScale("BEEFY signature list overflow"))?;
+    if pos + sig_bytes_total != raw.len() {
+        return Err(Error::InvalidScale("BEEFY signature bytes length mismatch"));
+    }
+    let mut sigs = Vec::with_capacity(sig_count as usize);
+    for idx in signer_indices {
+        let mut sig = [0u8; 65];
+        sig.copy_from_slice(&raw[pos..pos + 65]);
+        pos += 65;
+        sigs.push((idx, sig));
+    }
+
+    Ok((
+        BeefyCommitment {
+            payload,
+            block_number,
+            validator_set_id,
+        },
+        sigs,
+    ))
+}
+
 /// Polkadot BEEFY validator authority set commitment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeefyAuthoritySet {

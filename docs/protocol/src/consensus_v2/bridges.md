@@ -112,15 +112,19 @@ routes:
   compiling cleanly to `wasm32-unknown-unknown` for **Arbitrum Stylus**.
 - **Polkadot Asset Hub (`penumbra-ibc-client-polkadot` + `PolkaVM`):**
   Inbound verification lives in-repo at `crates/util/ibc-client-polkadot`,
-  verifying Polkadot BEEFY commitments (`> 2/3` low-S secp256k1 + Merkle
-  authority proofs), right-to-left Keccak256 MMR leaves, Asset Hub
-  (`para_id = 1000`) parachain head inclusion, and Substrate Blake2-256 Radix-16
-  state trie proofs (`LayoutV0` inline and `LayoutV1` hashed values). Outbound
-  verification reuses the exact same `#![no_std]` `penumbra-pq-bridge-verifier`
-  and `penumbra-pq-bridge-contract` crates (zero `std`, zero `getrandom`),
-  providing replay protection, `chain_id` pinning, pause guards, and Bonsai-160
-  quorum epoch rotation for both **Arbitrum Stylus (WASM)** and
-  **Polkadot Asset Hub (`PolkaVM` / `pallet-revive`)**.
+  verifying Polkadot BEEFY commitments (`VersionedFinalityProof::V1`, MSB0
+  `validator_positions` bitfield, `> 2/3` low-S secp256k1 + Merkle authority
+  proofs), right-to-left Keccak256 MMR leaves, Asset Hub (`para_id = 1000`)
+  parachain head inclusion, and Substrate Blake2-256 Radix-16 state trie proofs
+  (`LayoutV0` inline and `LayoutV1` hashed values). Verified against live
+  **Polkadot mainnet block `#34,400,660`** (`214/320` real secp256k1 validator
+  signatures, `set_id = 6215`, `70 ms`) and **Asset Hub mainnet block
+  `#24,674,349`** (`5` present incl. `76 B` V1 hashed `System.Digest` + `1`
+  absent across `14` trie nodes). Outbound verification reuses `#![no_std]`
+  `penumbra-pq-bridge-verifier` + `penumbra-pq-bridge-contract` and links via
+  `crates/pq/pq-bridge-polkavm` (`polkatool 0.31.0 --strip`) into a **`66 KiB`**
+  `pallet-revive` `.polkavm` blob (`deploy`, `call`, `settle_packet`,
+  `rotate_epoch`).
 - **Byte-safe IBC v2 commitment keys & outbound MMR proofs:** Cnidarium stores
   non-UTF-8 IBC v2 keys (`clientId ‖ 0x01/0x02/0x03 ‖ u64_be(sequence)`) via
   `put_raw_bytes` / `get_raw_bytes`. Outbound `IbcV2EvmBurn` packets are

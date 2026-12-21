@@ -5,7 +5,7 @@ resolver = "2"
 # brinance: pmonitor is excluded because its dependency `process-compose-openapi-client`
 # (1.40.1, pinned in Cargo.lock) is not resolvable from crates.io, so the workspace does not
 # build at 47334d934 without it. pmonitor is a monitoring tool, not part of pd/pcli.
-exclude = ["tools/proto-compiler", "crates/bin/pmonitor", "crates/pq/p2-arena"]
+exclude = ["tools/proto-compiler", "crates/bin/pmonitor", "crates/pq/p2-arena", "crates/pq/pq-bridge-polkavm"]
 
 # Also remember to add to deployments/scripts/rust-docs
 members = [

@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "penumbra-pq-bridge-polkavm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "PolkaVM (pallet-revive) binary entrypoint wrapping penumbra-pq-bridge-contract for Polkadot Asset Hub"
+
+[dependencies]
+penumbra-pq-bridge-contract = { path = "../pq-bridge-contract", default-features = false }
+penumbra-pq-bridge-verifier = { path = "../pq-bridge-verifier", default-features = false }
+polkavm-derive = "0.33.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
