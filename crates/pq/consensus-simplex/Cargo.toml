@@ -1,9 +1,15 @@
 [package]
 name = "penumbra-consensus-simplex"
 version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "In-process Commonware-style Simplex BFT + ligerito-wots PQ consensus + binary-field ZODA DA engine replacing CometBFT/tower-abci"
+
+[features]
+poker-escrow = ["dep:poker-pvm"]
 
 [dependencies]
 aws-lc-rs = "1.12"
@@ -16,8 +22,8 @@ hex = { workspace = true }
 ligerito = { workspace = true }
 ligerito-binary-fields = { workspace = true }
 ligerito-wots = { workspace = true }
-penumbra-pq-pool = { path = "../pq-pool" }
-poker-pvm = { path = "/steam/rotko/zk.poker/crates/poker-pvm" }
+penumbra-pq-pool = { workspace = true, features = ["parallel"] }
+poker-pvm = { workspace = true, optional = true }
 postcard = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }

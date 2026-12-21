@@ -36,9 +36,12 @@ use penumbra_consensus_simplex::{
     LendingMarginEngine, LqtSnapshot, MarginSnapshot, MarketOrder, PerpSnapshot,
     PqLiquidityTournamentEngine, RegisterGuildParams, ShieldedPerpEngine, SubcourtInfo,
     SyndicateGuild, VendorProfile, swap_asset_to_quote, R1_FEE_BPS, R1_JURORS, R2_FEE_BPS,
-    R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS, PokerHandSpec, ZkVmPokerProof,
+    R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS,
+};
+#[cfg(feature = "poker-escrow")]
+use penumbra_consensus_simplex::{
     commit_poker_initial_state, poker_pvm_program_id, prove_poker_pvm_escrow,
-    verify_poker_pvm_escrow,
+    verify_poker_pvm_escrow, PokerHandSpec, ZkVmPokerProof,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
@@ -4226,6 +4229,7 @@ async fn handle_market_guild_register(
     Ok(Json(guild))
 }
 
+#[cfg(feature = "poker-escrow")]
 #[derive(Debug, serde::Deserialize)]
 struct ProvePokerEscrowRequest {
     escrow_id_hex: String,
@@ -4258,14 +4262,19 @@ async fn handle_pq_escrows(
             })
         })
         .collect();
+    #[cfg(feature = "poker-escrow")]
+    let poker_pvm_program_id_hex = Some(hex::encode(poker_pvm_program_id()));
+    #[cfg(not(feature = "poker-escrow"))]
+    let poker_pvm_program_id_hex: Option<String> = None;
     Ok(Json(serde_json::json!({
-        "poker_pvm_program_id": hex::encode(poker_pvm_program_id()),
+        "poker_pvm_program_id": poker_pvm_program_id_hex,
         "active_escrows": active,
         "settled_escrow_count": g.pool.settled_escrows.len(),
         "verified_zkvm_verdicts": g.pool.verified_zkvm_verdicts.len(),
     })))
 }
 
+#[cfg(feature = "poker-escrow")]
 async fn handle_zkvm_prove_poker(
     Json(req): Json<ProvePokerEscrowRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -4296,6 +4305,7 @@ async fn handle_zkvm_prove_poker(
     })))
 }
 
+#[cfg(feature = "poker-escrow")]
 async fn handle_zkvm_verify_poker(
     State(st): State<PqHttpState>,
     Json(proof): Json<ZkVmPokerProof>,
@@ -9235,7 +9245,6 @@ pub async fn run_simplex_node(
         .route("/pq/escrows", get(handle_pq_escrows))
         .route("/pq/solvency", get(handle_pq_solvency))
         .route("/pq/notes", get(handle_pq_notes))
-        .route("/pq/escrow/zkvm/verify-poker", post(handle_zkvm_verify_poker))
         .route("/chain/tape", get(handle_chain_tape))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/stake/delegations", get(handle_stake_delegations))
@@ -9246,6 +9255,11 @@ pub async fn run_simplex_node(
         .route("/ibc/v1/relay", post(handle_ibc_v1_relay))
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob));
+
+    #[cfg(feature = "poker-escrow")]
+    {
+        pq_router = pq_router.route("/pq/escrow/zkvm/verify-poker", post(handle_zkvm_verify_poker));
+    }
 
     // Gate 3 Production Lockdown: devnet/admin mutation routes are ONLY mounted off mainnet!
     if !mainnet_mode {
@@ -9289,7 +9303,6 @@ pub async fn run_simplex_node(
             .route("/chat/send", post(handle_chat_send))
             .route("/market/guild/register", post(handle_market_guild_register))
             .route("/market/governance/config", post(handle_market_gov_config))
-            .route("/pq/escrow/zkvm/prove-poker", post(handle_zkvm_prove_poker))
             .route("/market/juror/register", post(handle_market_juror_register))
             .route("/market/create", post(handle_market_create))
             .route("/market/buy", post(handle_market_buy))
@@ -9309,6 +9322,12 @@ pub async fn run_simplex_node(
             .route("/market/review", post(handle_market_review))
             .route("/ibc/v1/freeze_legacy", post(handle_ibc_v1_freeze_legacy))
             .route("/ibc/v1/reset_breaker", post(handle_ibc_v1_reset_breaker));
+
+        #[cfg(feature = "poker-escrow")]
+        {
+            pq_router =
+                pq_router.route("/pq/escrow/zkvm/prove-poker", post(handle_zkvm_prove_poker));
+        }
     }
 
     let pq_router = pq_router

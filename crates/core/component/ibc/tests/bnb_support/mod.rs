@@ -7,8 +7,8 @@
 //! by the code under test.
 #![allow(dead_code)]
 
-use client_bnb::header::BscHeader;
-use client_bnb::types::{ClientState, ConsensusState, FinalizedSegment, Header, MembershipProof};
+use penumbra_ibc_client_bnb::header::BscHeader;
+use penumbra_ibc_client_bnb::types::{ClientState, ConsensusState, FinalizedSegment, Header, MembershipProof};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -80,7 +80,7 @@ impl Chapel {
     pub fn load() -> Self {
         let mut by_num = BTreeMap::new();
         let mut add = |h: &Value| {
-            by_num.insert(client_bnb::rpc_json::number(h).unwrap(), h.clone());
+            by_num.insert(penumbra_ibc_client_bnb::rpc_json::number(h).unwrap(), h.clone());
         };
         for f in ["epoch_143480000.json", "epoch_143481000.json"] {
             let v = load(f);
@@ -103,7 +103,7 @@ impl Chapel {
             .by_num
             .get(&n)
             .unwrap_or_else(|| panic!("header {n} not recorded"));
-        client_bnb::rpc_json::header_rlp_checked(h).unwrap()
+        penumbra_ibc_client_bnb::rpc_json::header_rlp_checked(h).unwrap()
     }
 
     pub fn header(&self, n: u64) -> BscHeader {
@@ -124,7 +124,7 @@ impl Chapel {
     }
 
     pub fn set_hash(&self, e: u64) -> Vec<u8> {
-        client_bnb::keccak256(&self.set_bytes(e)).to_vec()
+        penumbra_ibc_client_bnb::keccak256(&self.set_bytes(e)).to_vec()
     }
 
     /// Headers needed after `head` (incl. head): up to the first one carrying
@@ -154,10 +154,10 @@ impl Chapel {
             chain_id: CHAIN_ID,
             ibc_handler_address: ibc_handler_address.to_vec(),
             latest_height: TRUSTED,
-            trusting_period_secs: client_bnb::verify::proposed_trusting_period_secs(CHAIN_ID),
+            trusting_period_secs: penumbra_ibc_client_bnb::verify::proposed_trusting_period_secs(CHAIN_ID),
             max_clock_drift_secs: 15,
             frozen: false,
-            fork_rules_version: client_bnb::fork::FORK_RULES_VERSION,
+            fork_rules_version: penumbra_ibc_client_bnb::fork::FORK_RULES_VERSION,
         }
     }
 
@@ -277,7 +277,7 @@ fn hp_leaf(key: &[u8; 32]) -> Vec<u8> {
 }
 
 fn leaf(path_key: &[u8; 32], value_rlp: Vec<u8>) -> Vec<u8> {
-    use client_bnb::rlp::{encode_bytes, encode_list};
+    use penumbra_ibc_client_bnb::rlp::{encode_bytes, encode_list};
     encode_list(&[encode_bytes(&hp_leaf(path_key)), encode_bytes(&value_rlp)])
 }
 
@@ -289,8 +289,8 @@ pub fn synthetic_state(
     slot_in_trie: &[u8; 32],
     stored: &[u8; 32],
 ) -> ([u8; 32], MembershipProof) {
-    use client_bnb::keccak256;
-    use client_bnb::rlp::{encode_bytes, encode_list, encode_u64, encode_uint_bytes};
+    use penumbra_ibc_client_bnb::keccak256;
+    use penumbra_ibc_client_bnb::rlp::{encode_bytes, encode_list, encode_u64, encode_uint_bytes};
     let word = {
         let first = stored.iter().position(|b| *b != 0).unwrap_or(32);
         encode_uint_bytes(&stored[first..])

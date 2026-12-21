@@ -63,9 +63,12 @@ transparent, post-quantum constructions.
 
 Before enabling real-value mainnet activation, four external gates remain:
 
-1. **Registry releases:** Publish sibling workspace crates (`ligerito`,
-   `frostito`, `poker-pvm`, `client-bnb-rs`) to crates.io and switch `Cargo.toml`
-   path dependencies to versioned registry pins so standalone builds work.
+1. **Registry releases:** **Completed for standalone `pd` builds** —
+   `ligerito` / `ligerito-binary-fields` / `ligerito-wots` (`0.10.0`) and
+   `frostito` (`0.9.0`) are published on crates.io, `penumbra-ibc-client-bnb`
+   is vendored in-repo at `crates/util/ibc-client-bnb`, and `poker-pvm` is
+   gated behind `--features poker-escrow`. Only `cnidarium` / `ledger-lib` git
+   pins remain before full `penumbra-sdk-*` crates.io publication.
 2. **Multi-operator PQ3 P2P testnet:** Operate a geographically distributed,
    multi-operator PQ3 P2P testnet with continuous IBC relayers, realistic fault
    injection, and live continuous-height upgrade drills.
@@ -169,8 +172,12 @@ flowchart LR
 - **`08-wasm` PQ IBC light client:** Deploy a CosmWasm light client on Cosmos
   counterparties verifying Simplex WOTS+C finality certificates and aggregated
   block proofs, removing the classical Ed25519 assumption on IBC v1 paths.
-- **Production IBC v2 / EVM relays:** Operationalize live `xx-bnbchain` and
-  EVM relays backed by QMDB BLAKE3 MMR inclusion proofs.
+- **Production IBC v2 / EVM relays & BSC Hooke PQ precompiles:** Operationalize
+  live `xx-bnbchain` and EVM relays backed by QMDB BLAKE3 MMR inclusion proofs,
+  and leverage BSC **BEP-736** (Hooke hard fork) precompiles `0x71`
+  (`ML-DSA-65`, `9k gas`) and `0x72` (`SLH-DSA-SHA2-128s`, `30k gas`) with
+  compact `bytes32` key-hash / pubkey storage slots for native PQ
+  `Penumbra v2 → BSC` finality verification.
 - **Zcash PQ custody rotation:** Rotate the pinned `CustodyOperatorManifest`
   (`custody_epoch` bump) to native post-quantum Zcash custody as upstream
   support matures.

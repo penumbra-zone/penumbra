@@ -5,7 +5,7 @@ resolver = "2"
 # brinance: pmonitor is excluded because its dependency `process-compose-openapi-client`
 # (1.40.1, pinned in Cargo.lock) is not resolvable from crates.io, so the workspace does not
 # build at 47334d934 without it. pmonitor is a monitoring tool, not part of pd/pcli.
-exclude = ["tools/proto-compiler", "crates/bin/pmonitor"]
+exclude = ["tools/proto-compiler", "crates/bin/pmonitor", "crates/pq/p2-arena"]
 
 # Also remember to add to deployments/scripts/rust-docs
 members = [
@@ -59,6 +59,7 @@ members = [
   "crates/util/tendermint-proxy",
   "crates/util/tower-trace",
   "crates/util/cometindex",
+  "crates/util/ibc-client-bnb",
   "crates/view",
   "crates/wallet",
   "tools/summonerd",
@@ -141,7 +142,8 @@ ed25519-consensus                = { version = "2.1" }
 ethnum                           = { version = "1.3" }
 frost-core                       = { version = "3", default-features = false, features = ["internals", "serialization"] }
 frost-secp256k1-tr               = { version = "3" }
-frostito                         = { path = "/steam/rotko/frostito", default-features = false, features = ["std", "pallas", "zf-secp256k1-tr"] }
+# Published crates.io releases (standalone builds work without sibling checkouts).
+frostito                         = { version = "0.9.0", default-features = false, features = ["std", "pallas", "zf-secp256k1-tr"] }
 futures                          = { version = "0.3.28" }
 hex                              = { version = "0.4.3" }
 http                             = { version = "1.2.0" }
@@ -150,10 +152,8 @@ http-body-util                   = { version = "0.1.2" }
 humantime                        = { version = "2.1" }
 ibc-proto                        = { default-features = false, version = "0.51.1" }
 ibc-types                        = { default-features = false, version = "0.15.1" }
-# brinance: BNB Chain (Parlia) light client verifier, the single source of verification logic
-# for the `xx-bnbchain` client type (brinance repo, Agent 2). Path dependency on purpose:
-# vendoring it into this workspace is the coordinator's call.
-client-bnb                       = { path = "/steam/rotko/brinance/client-bnb-rs" }
+# In-repo BNB Chain (Parlia) IBC light client verifier (`xx-bnbchain` client type).
+penumbra-ibc-client-bnb          = { version = "2.1.1", path = "crates/util/ibc-client-bnb" }
 ibig                             = { version = "0.3" }
 ics23                            = { version = "0.12.0" }
 im                               = { version = "^15.1.0" }
@@ -161,9 +161,9 @@ indicatif                        = { version = "0.16" }
 jmt                              = { version = "0.11", features = ["migration"] }
 ledger-lib = { git = "https://github.com/ledger-community/rust-ledger", rev = "510bb3ca30639af4bdb12a918b6bbbdb75fa5f52" }
 ledger-proto = { git = "https://github.com/ledger-community/rust-ledger", rev = "510bb3ca30639af4bdb12a918b6bbbdb75fa5f52" }
-ligerito                         = { path = "/steam/rotko/ligerito/ligerito", default-features = false, features = ["std", "prover", "hardware-accel", "postcard-serde"] }
-ligerito-binary-fields           = { path = "/steam/rotko/ligerito/ligerito-binary-fields" }
-ligerito-wots                    = { path = "/steam/rotko/ligerito/ligerito-wots" }
+ligerito                         = { version = "0.10.0", default-features = false, features = ["std", "prover", "hardware-accel", "postcard-serde"] }
+ligerito-binary-fields           = { version = "0.10.0" }
+ligerito-wots                    = { version = "0.10.0" }
 metrics                          = { version = "0.24.1" }
 metrics-exporter-prometheus      = { version = "0.16", features = ["http-listener"] }
 metrics-tracing-context          = { version = "0.17.0" }
@@ -173,8 +173,10 @@ once_cell                        = { version = "1.8" }
 parking_lot                      = { version = "0.12.1" }
 pbjson                           = { version = "0.7.0" }
 pbjson-types                     = { version = "0.7.0" }
-penumbra-consensus-simplex       = { path = "crates/pq/consensus-simplex" }
-penumbra-pq-pool                 = { path = "crates/pq/pq-pool" }
+penumbra-consensus-simplex       = { version = "2.1.1", path = "crates/pq/consensus-simplex" }
+penumbra-pq-pool                 = { version = "2.1.1", path = "crates/pq/pq-pool", default-features = false }
+# Optional: only compiled when enabling `--features poker-escrow`.
+poker-pvm                        = { git = "https://github.com/rotkonetworks/zk.poker", rev = "e7b8758299bb7415d877170735f86a41ef099020" }
 penumbra-sdk-app                     = { default-features = false, version = "2.1.1", path = "crates/core/app" }
 penumbra-sdk-asset                   = { default-features = false, version = "2.1.1", path = "crates/core/asset" }
 penumbra-sdk-community-pool          = { default-features = false, version = "2.1.1", path = "crates/core/component/community-pool" }

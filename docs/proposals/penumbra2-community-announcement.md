@@ -43,8 +43,9 @@ views.
 
 - The live testnet endpoint is currently running in single-host simulated
 7-validator mode while we assemble the **multi-operator public PQ3 P2P testnet
-genesis** and publish the updated `ligerito` crates / standalone Linux `pd`
-release binary.
+genesis** and cut the standalone Linux `pd` release binary (`ligerito 0.10.0`
+and `frostito 0.9.0` are published on crates.io, so `cargo build --release -p pd`
+works standalone from the branch).
 - Note: this is an **unaudited research/engineering testnet** (external
 third-party crypto & consensus audit + multi-operator ceremonies are required
 before any mainnet proposal).

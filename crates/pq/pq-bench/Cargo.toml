@@ -1,12 +1,16 @@
 [package]
 name = "penumbra-pq-bench"
 version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Reproducible benchmark for penumbra-2 (Ligerito HVZK tx + 272 B WOTS+C + ZODA k=3/n=7 DA + 7-validator PQ Simplex BFT)"
 
 [dependencies]
 ligerito-wots = { workspace = true }
-penumbra-consensus-simplex = { path = "../consensus-simplex" }
-penumbra-pq-pool = { path = "../pq-pool" }
+penumbra-consensus-simplex = { workspace = true }
+penumbra-pq-pool = { workspace = true, features = ["parallel"] }
 postcard = { workspace = true }

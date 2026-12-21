@@ -56,8 +56,8 @@ curl -fsS https://pq.penumbra2.rotko.net/status | jq '{height, epoch, slot_ms, m
 > 2. Pre-generating a Bonsai-160 validator key (`pd pq-keygen`) and external
 >    Ed25519 KMS key (`pd kms-keygen`) ahead of the public P2P genesis ceremony;
 > 3. Running a local 4-node replicated PQ3 P2P cluster via
->    `scripts/soak-shadow-mainnet.sh` (using a release binary, or from source
->    once the sibling `ligerito` crate releases are published to crates.io).
+>    `scripts/soak-shadow-mainnet.sh` (`cargo build --release -p pd` works
+>    standalone directly from crates.io).
 
 For real multi-process consensus (separate validator processes communicating
 over mutually Bonsai-authenticated `ML-KEM-768 + X25519` streams), launch each
@@ -117,18 +117,22 @@ are reported on `GET /status`.
 See [Simplex BFT & ZODA DA](./simplex_bft.md#block-caps-execution-pipeline--measured-performance)
 for exact measured per-phase timings.
 
-## 4. Building from Source & Current Sibling Pins
+## 4. Building from Source & Published Dependencies
 
-Penumbra v2 currently builds on pinned Rust **`1.91.0`** (`rust-toolchain.toml`)
-with sibling local workspace checkouts while crates.io releases are prepared:
+Penumbra v2 builds standalone on pinned Rust **`1.91.0`** (`rust-toolchain.toml`)
+with zero sibling repo checkouts required:
 
-| Dependency | Pinned Commit | Notes |
+```bash
+git clone -b penumbra2pqpool https://github.com/penumbrafi/penumbra.git
+cd penumbra
+cargo build --release -p pd
+```
+
+| Dependency | Version / Location | Notes |
 |---|---|---|
-| `ligerito` (`ligerito`, `ligerito-binary-fields`, `ligerito-wots`) | `62f0c4c` | `github.com/rotkonetworks/ligerito` (crates.io release pending) |
-| `frostito` | `5e3ce96` | `github.com/penumbrafi/frostito` |
-| `poker-pvm` | `f27a156` | `github.com/rotkonetworks/zk.poker` |
-| `client-bnb` | `7ecb62a` | `brinance/client-bnb-rs` |
+| `ligerito`, `ligerito-binary-fields`, `ligerito-wots` | **`0.10.0`** (crates.io) | `github.com/rotkonetworks/ligerito` (`v0.10.0`) |
+| `frostito` | **`0.9.0`** (crates.io) | `github.com/penumbrafi/frostito` (`v0.9.0`) |
+| `penumbra-ibc-client-bnb` | in-repo | `crates/util/ibc-client-bnb` (`xx-bnbchain` verifier) |
+| `poker-pvm` *(optional)* | `--features poker-escrow` | Off by default; git rev pin to `rotkonetworks/zk.poker` |
 
-Once the updated `ligerito` crates are published to crates.io, `Cargo.toml`
-path dependencies will be switched to versioned registry dependencies so a
-plain `cargo build --release -p pd` works standalone.
+Enable optional zkVM poker escrow routes with `cargo build --release -p pd --features poker-escrow`.

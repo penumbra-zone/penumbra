@@ -293,7 +293,7 @@ async fn bnb_create_update_two_steps_and_storage_proof() -> Result<()> {
     // the recorded storage proof under the verified, stored state root
     let root: [u8; 32] = at_p.state_root.clone().try_into().unwrap();
     let (slot, value, proof) = c.storage_entry(0);
-    let word = client_bnb::membership::verify_slot(&root, &c.wbnb(), &slot, &proof).unwrap();
+    let word = penumbra_ibc_client_bnb::membership::verify_slot(&root, &c.wbnb(), &slot, &proof).unwrap();
     let mut want = [0u8; 32];
     want[32 - value.len()..].copy_from_slice(&value);
     assert_eq!(word, want);
@@ -301,7 +301,7 @@ async fn bnb_create_update_two_steps_and_storage_proof() -> Result<()> {
     let (slot_absent, value_absent, proof_absent) = c.storage_entry(1);
     assert!(value_absent.iter().all(|b| *b == 0));
     let word =
-        client_bnb::membership::verify_slot(&root, &c.wbnb(), &slot_absent, &proof_absent).unwrap();
+        penumbra_ibc_client_bnb::membership::verify_slot(&root, &c.wbnb(), &slot_absent, &proof_absent).unwrap();
     assert_eq!(word, [0u8; 32]);
 
     // the same proof bytes survive the classic-IBC MerkleProof envelope
@@ -374,8 +374,8 @@ async fn bnb_update_rejects_wrong_chain_id() -> Result<()> {
 }
 
 /// Re-encode the attestation in a header's extraData.
-fn with_attestation(raw: &[u8], f: impl Fn(&mut client_bnb::header::VoteAttestation)) -> Vec<u8> {
-    let hd = client_bnb::header::BscHeader::decode(raw).unwrap();
+fn with_attestation(raw: &[u8], f: impl Fn(&mut penumbra_ibc_client_bnb::header::VoteAttestation)) -> Vec<u8> {
+    let hd = penumbra_ibc_client_bnb::header::BscHeader::decode(raw).unwrap();
     let mut a = hd.attestation(EPOCH).unwrap().unwrap();
     let start = 32
         + hd.validator_section(EPOCH)
@@ -387,10 +387,10 @@ fn with_attestation(raw: &[u8], f: impl Fn(&mut client_bnb::header::VoteAttestat
     let mut extra = hd.extra[..start].to_vec();
     extra.extend(a.encode());
     extra.extend_from_slice(&hd.extra[end..]);
-    let items = client_bnb::rlp::decode_list(raw).unwrap();
+    let items = penumbra_ibc_client_bnb::rlp::decode_list(raw).unwrap();
     let mut parts: Vec<Vec<u8>> = items.iter().map(|r| r.raw.to_vec()).collect();
-    parts[12] = client_bnb::rlp::encode_bytes(&extra);
-    client_bnb::rlp::encode_list(&parts)
+    parts[12] = penumbra_ibc_client_bnb::rlp::encode_bytes(&extra);
+    penumbra_ibc_client_bnb::rlp::encode_list(&parts)
 }
 
 #[tokio::test]
@@ -399,7 +399,7 @@ async fn bnb_update_rejects_under_quorum_attestation() -> Result<()> {
     let mut state = new_state(c.now_ms());
     let id = create(&mut state, &c, [0x11; 20]).await?;
     let mut msg = c.step1();
-    let set = client_bnb::validator_set::ValidatorSet::decode(&c.set_bytes(PREV_EPOCH)).unwrap();
+    let set = penumbra_ibc_client_bnb::validator_set::ValidatorSet::decode(&c.set_bytes(PREV_EPOCH)).unwrap();
     let (n, q) = (set.len(), set.quorum());
     let seg = msg.segments.last_mut().unwrap();
     let k = seg.headers.len() - 1; // the carrier of Source = E1, Target = E1+1
@@ -569,7 +569,7 @@ fn i4_packet_commitment(p: &Packet) -> Vec<u8> {
 }
 
 fn word_of(value: &[u8]) -> [u8; 32] {
-    client_bnb::keccak256(value)
+    penumbra_ibc_client_bnb::keccak256(value)
 }
 
 /// BNB -> Penumbra packet on channel-0.
@@ -604,7 +604,7 @@ async fn bnb_recv_packet_with_storage_proof() -> Result<()> {
 
     let p = inbound_packet(1, (now + 3_600_000) * 1_000_000);
     let path = "commitments/ports/transfer/channels/channel-0/sequences/1";
-    let slot = client_bnb::membership::commitment_slot(path.as_bytes());
+    let slot = penumbra_ibc_client_bnb::membership::commitment_slot(path.as_bytes());
     let (root, proof) = synthetic_state(&HANDLER, &slot, &word_of(&i4_packet_commitment(&p)));
     put_synthetic_root(&mut state, &id, root, c.ts_ms(TRUSTED) - 450).await;
 
@@ -654,7 +654,7 @@ async fn bnb_acknowledge_packet_with_storage_proof() -> Result<()> {
 
     let ack = br#"{"result":"AQ=="}"#.to_vec();
     let path = "acks/ports/transfer/channels/channel-0/sequences/1";
-    let slot = client_bnb::membership::commitment_slot(path.as_bytes());
+    let slot = penumbra_ibc_client_bnb::membership::commitment_slot(path.as_bytes());
     let (root, proof) = synthetic_state(&HANDLER, &slot, &word_of(&Sha256::digest(&ack)));
     put_synthetic_root(&mut state, &id, root, c.ts_ms(TRUSTED) - 450).await;
 
@@ -689,8 +689,8 @@ async fn bnb_timeout_packet_with_receipt_absence_proof() -> Result<()> {
     let p = outbound_committed(&mut state, (c.ts_ms(TRUSTED) - 60_000) * 1_000_000).await;
 
     let path = "receipts/ports/transfer/channels/channel-0/sequences/1";
-    let receipt_slot = client_bnb::membership::commitment_slot(path.as_bytes());
-    let other_slot = client_bnb::membership::commitment_slot(
+    let receipt_slot = penumbra_ibc_client_bnb::membership::commitment_slot(path.as_bytes());
+    let other_slot = penumbra_ibc_client_bnb::membership::commitment_slot(
         b"receipts/ports/transfer/channels/channel-0/sequences/2",
     );
     let msg = |proof: &bnb::BnbMembershipProof| {
@@ -732,7 +732,7 @@ async fn bnb_timeout_rejected_before_counterparty_time() -> Result<()> {
     let id = packet_setup(&mut state, &c).await?;
     // timeout after the client's latest BNB time: not timed out yet
     let p = outbound_committed(&mut state, (c.ts_ms(TRUSTED) + 60_000) * 1_000_000).await;
-    let other_slot = client_bnb::membership::commitment_slot(b"unrelated");
+    let other_slot = penumbra_ibc_client_bnb::membership::commitment_slot(b"unrelated");
     let (root, proof) = synthetic_state(&HANDLER, &other_slot, &word_of(&[1]));
     put_synthetic_root(&mut state, &id, root, c.ts_ms(TRUSTED) - 450).await;
     let err = exec(
@@ -762,7 +762,7 @@ async fn bnb_frozen_client_rejects_updates_and_proofs() -> Result<()> {
 
     // packet + proof that would verify (as in bnb_recv_packet_with_storage_proof)
     let p = inbound_packet(1, (now + 3_600_000) * 1_000_000);
-    let slot = client_bnb::membership::commitment_slot(
+    let slot = penumbra_ibc_client_bnb::membership::commitment_slot(
         b"commitments/ports/transfer/channels/channel-0/sequences/1",
     );
     let (root, proof) = synthetic_state(&HANDLER, &slot, &word_of(&i4_packet_commitment(&p)));
@@ -890,7 +890,7 @@ async fn bnb_connection_open_try_proves_connection_end() -> Result<()> {
         versions: vec![ConnectionVersion::default()],
         delay_period: std::time::Duration::from_secs(0),
     };
-    let slot = client_bnb::membership::commitment_slot(b"connections/connection-7");
+    let slot = penumbra_ibc_client_bnb::membership::commitment_slot(b"connections/connection-7");
     let (root, proof) = synthetic_state(&HANDLER, &slot, &word_of(&expected.clone().encode_vec()));
     put_synthetic_root(&mut state, &id, root, c.ts_ms(TRUSTED) - 450).await;
 
@@ -931,7 +931,7 @@ async fn bnb_timeout_judged_at_proof_height() -> Result<()> {
     let timeout_ms = proof_ts + 200;
     assert!(proof_ts < timeout_ms && timeout_ms < latest_ts);
     let p = outbound_committed(&mut state, timeout_ms * 1_000_000).await;
-    let other_slot = client_bnb::membership::commitment_slot(b"unrelated");
+    let other_slot = penumbra_ibc_client_bnb::membership::commitment_slot(b"unrelated");
     let (root, proof) = synthetic_state(&HANDLER, &other_slot, &word_of(&[1]));
     put_synthetic_root(&mut state, &id, root, proof_ts).await;
     let err = exec(

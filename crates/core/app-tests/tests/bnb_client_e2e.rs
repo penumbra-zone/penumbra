@@ -136,11 +136,11 @@ async fn bnb_client_e2e_chapel() -> anyhow::Result<()> {
     assert_eq!(cons.state_root, c.getproof_state_root());
     let root: [u8; 32] = cons.state_root.clone().try_into().unwrap();
     let (slot, value, proof) = c.storage_entry(0);
-    let word = client_bnb::membership::verify_slot(&root, &c.wbnb(), &slot, &proof).unwrap();
+    let word = penumbra_ibc_client_bnb::membership::verify_slot(&root, &c.wbnb(), &slot, &proof).unwrap();
     assert_eq!(&word[32 - value.len()..], value.as_slice());
     let (slot, _, proof) = c.storage_entry(1);
     assert_eq!(
-        client_bnb::membership::verify_slot(&root, &c.wbnb(), &slot, &proof).unwrap(),
+        penumbra_ibc_client_bnb::membership::verify_slot(&root, &c.wbnb(), &slot, &proof).unwrap(),
         [0u8; 32]
     );
 

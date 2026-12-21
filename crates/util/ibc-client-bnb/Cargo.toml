@@ -1,0 +1,27 @@
+[package]
+name = "penumbra-ibc-client-bnb"
+version = { workspace = true }
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+description = "BNB Chain (Parlia, fast finality) IBC light client verifier for Penumbra"
+exclude = ["tests/vectors/*", "n1_live_reads.json"]
+
+[dependencies]
+# Pinned exactly: these are on the verification path.
+blst = "=0.3.16"
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "std"] }
+tiny-keccak = { version = "=2.0.2", features = ["keccak"] }
+prost = "=0.13.5"
+serde_json = { version = "1", optional = true }
+
+[features]
+# RPC JSON -> raw RLP helpers for tests and relayer tooling (never on the verification path).
+rpc-json = ["dep:serde_json"]
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4.3"
+proptest = "=1.6.0"

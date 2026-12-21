@@ -110,8 +110,8 @@ url                              = { workspace = true }
 
 [dev-dependencies]
 axum-server                      = { workspace = true }
-# brinance: xx-bnbchain client e2e test (tests/bnb_client_e2e.rs)
-client-bnb                       = { workspace = true, features = ["rpc-json"] }
+# xx-bnbchain client e2e test (tests/bnb_client_e2e.rs)
+penumbra-ibc-client-bnb          = { workspace = true, features = ["rpc-json"] }
 camino                           = { workspace = true }
 decaf377-fmd                     = { workspace = true, default-features = true }
 ed25519-consensus                = { workspace = true }

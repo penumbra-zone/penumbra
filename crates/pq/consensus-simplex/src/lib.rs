@@ -19,6 +19,7 @@ pub mod replicated;
 pub mod simplex;
 pub mod tournament;
 pub mod watcher;
+#[cfg(feature = "poker-escrow")]
 pub mod zkvm_escrow;
 pub mod zoda;
 
@@ -105,6 +106,7 @@ pub use simplex::{
     ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,
     SimplexValidatorNode, ValidatorIdentity,
 };
+#[cfg(feature = "poker-escrow")]
 pub use zkvm_escrow::{
     commit_poker_initial_state, poker_pvm_program_id, prove_poker_pvm_escrow,
     verify_poker_pvm_escrow, PokerActionStep, PokerHandSpec, ZkVmEscrowError, ZkVmPokerProof,

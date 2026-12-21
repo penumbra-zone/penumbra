@@ -1,0 +1,57 @@
+// BNB Chain (Parlia + fast finality) light client messages, frozen I3 v1 (spec/interfaces.md).
+//
+// Source of truth: the prost structs in client-bnb-rs/src/types.rs. tests/proto_schema.rs
+// checks this file against them byte for byte with protoc.
+//
+// ICS-02 client type: "xx-bnbchain" (client ids "xx-bnbchain-{n}").
+// Type URLs: "/brinance.lightclients.bnb.v1.<Message>".
+// Heights are BSC block numbers, IBC revision number 0.
+syntax = "proto3";
+
+package brinance.lightclients.bnb.v1;
+
+message ClientState {
+  uint64 chain_id = 1;              // 56 mainnet, 97 Chapel
+  bytes ibc_handler_address = 2;    // 20 bytes: yui IBCHandler whose storage holds commitments (I4)
+  uint64 latest_height = 3;
+  uint64 trusting_period_secs = 4;  // 172800 Chapel, 403200 mainnet (proposal, needs sign-off)
+  uint64 max_clock_drift_secs = 5;  // 15 (proposal)
+  bool frozen = 6;
+  uint32 fork_rules_version = 7;    // must equal the verifier's compiled FORK_RULES_VERSION
+}
+
+message ConsensusState {
+  bytes state_root = 1;                    // header.stateRoot of block h (post-state of h)
+  uint64 timestamp_ms = 2;                 // BEP-520: Time*1000 + MixDigest
+  bytes active_validator_set_hash = 3;     // set in force at h (BSC snapshot(h))
+  bytes announced_validator_set_hash = 4;  // set announced by the latest epoch block <= h
+}
+
+// Raw RLP block headers: the head, then consecutive descendants up to the attestation
+// Source = head, Target = head+1 (normally 3 headers).
+message FinalizedSegment {
+  repeated bytes headers = 1;
+}
+
+message Header {
+  uint64 trusted_height = 1;
+  bytes trusted_announced_validators = 2;  // encoded set; keccak256 = announced_validator_set_hash
+  bytes trusted_active_validators = 3;     // empty when equal to the announced set
+  // One per epoch block in (trusted_height, target], then the target segment. Any epoch
+  // segment is a valid stopping point (partial catch-up).
+  repeated FinalizedSegment segments = 4;
+}
+
+// eth_getProof accountProof and storageProof[0].proof (RLP trie nodes).
+// In classic IBC messages it travels inside an ICS-23 MerkleProof envelope: one
+// CommitmentProof.exist with key = "/brinance.lightclients.bnb.v1.MembershipProof" and
+// value = this message (client-bnb-rs/src/envelope.rs).
+message MembershipProof {
+  repeated bytes account_proof = 1;
+  repeated bytes storage_proof = 2;
+}
+
+message Misbehaviour {
+  Header header_1 = 1;
+  Header header_2 = 2;
+}

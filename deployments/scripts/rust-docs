@@ -43,6 +43,9 @@ cargo $nightly_opt doc --no-deps \
   -p pclientd \
   -p pd \
   -p pmonitor \
+  -p penumbra-consensus-simplex \
+  -p penumbra-ibc-client-bnb \
+  -p penumbra-pq-pool \
   -p penumbra-sdk-app \
   -p penumbra-sdk-asset \
   -p penumbra-sdk-community-pool \

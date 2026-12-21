@@ -1401,17 +1401,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "client-bnb"
-version = "0.1.0"
-dependencies = [
- "blst",
- "k256",
- "prost 0.13.5",
- "serde_json",
- "tiny-keccak",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2813,7 +2802,9 @@ dependencies = [
 
 [[package]]
 name = "frostito"
-version = "0.8.0"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0dccc8999f49179a93c1c42620acc5fc0aec34fb2c6a7cdab6e0f3e2cbd5c5f"
 dependencies = [
  "blake2b_simd 1.0.2",
  "frost-core 3.0.0",
@@ -4266,7 +4257,9 @@ dependencies = [
 
 [[package]]
 name = "ligerito"
-version = "0.9.0"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e780515cb367d9b54794251819504bb3db9171fde6670bc8e49164e19d96cd33"
 dependencies = [
  "bytemuck",
  "hashbrown 0.14.5",
@@ -4286,7 +4279,9 @@ dependencies = [
 
 [[package]]
 name = "ligerito-binary-fields"
-version = "0.9.0"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "920a0fcf7b02c04521dab88733949181dd8ff67dd24054c2f0340d8af178ddf5"
 dependencies = [
  "bytemuck",
  "parity-scale-codec",
@@ -4298,7 +4293,9 @@ dependencies = [
 
 [[package]]
 name = "ligerito-merkle"
-version = "0.9.0"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c172d8195e9cea74c94bfcc88a00faffa9304cbf09f461573a71f05414ea122c"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -4311,7 +4308,9 @@ dependencies = [
 
 [[package]]
 name = "ligerito-reed-solomon"
-version = "0.9.0"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80fefc125d1fd77029fdefb484a515c5288ffafd6c06896f14e6cca93b8b8241"
 dependencies = [
  "ligerito-binary-fields",
  "rayon",
@@ -4319,7 +4318,9 @@ dependencies = [
 
 [[package]]
 name = "ligerito-wots"
-version = "0.9.0"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d58e9509fdc16f321765b479f7fbc33e656c3aba9f2bcd50a99fd4deddccb07"
 
 [[package]]
 name = "linux-raw-sys"
@@ -5398,6 +5399,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "penumbra-ibc-client-bnb"
+version = "2.1.1"
+dependencies = [
+ "blst",
+ "hex",
+ "k256",
+ "proptest",
+ "prost 0.13.5",
+ "serde_json",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "penumbra-pq-bench"
 version = "2.1.1"
 dependencies = [
@@ -5537,7 +5551,6 @@ dependencies = [
  "blake2b_simd 1.0.2",
  "camino",
  "cfg-if",
- "client-bnb",
  "cnidarium",
  "cnidarium-component",
  "decaf377",
@@ -5554,6 +5567,7 @@ dependencies = [
  "metrics",
  "once_cell",
  "parking_lot",
+ "penumbra-ibc-client-bnb",
  "penumbra-sdk-app",
  "penumbra-sdk-asset",
  "penumbra-sdk-auction",
@@ -6113,7 +6127,6 @@ dependencies = [
  "async-trait",
  "base64 0.21.7",
  "blake2b_simd 1.0.2",
- "client-bnb",
  "cnidarium",
  "ed25519-consensus",
  "futures",
@@ -6125,6 +6138,7 @@ dependencies = [
  "num-traits",
  "once_cell",
  "pbjson-types",
+ "penumbra-ibc-client-bnb",
  "penumbra-sdk-asset",
  "penumbra-sdk-num",
  "penumbra-sdk-proto",
@@ -6993,6 +7007,7 @@ dependencies = [
 [[package]]
 name = "poker-pvm"
 version = "0.1.0"
+source = "git+https://github.com/rotkonetworks/zk.poker?rev=e7b8758299bb7415d877170735f86a41ef099020#e7b8758299bb7415d877170735f86a41ef099020"
 
 [[package]]
 name = "polling"

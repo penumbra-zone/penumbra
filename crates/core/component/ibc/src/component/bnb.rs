@@ -1,6 +1,7 @@
 //! brinance: the BNB Chain (Parlia + fast finality) IBC client type `xx-bnbchain`.
 //!
-//! All verification is in the `client-bnb` crate (brinance `/client-bnb-rs`, frozen I3 v1);
+//! All verification lives in the in-repo `penumbra-ibc-client-bnb` crate
+//! (`crates/util/ibc-client-bnb`);
 //! this module only stores states, dispatches and adapts messages. Design and seams:
 //! `docs/brinance-bnb-client.md`.
 //!
@@ -30,7 +31,7 @@ use ibc_types::path::{ClientStatePath, ClientTypePath};
 use penumbra_sdk_proto::{StateReadProto as _, StateWriteProto as _};
 use prost::Message;
 
-pub use client_bnb::types::{
+pub use penumbra_ibc_client_bnb::types::{
     ClientState as BnbClientState, ConsensusState as BnbConsensusState, Header as BnbHeader,
     MembershipProof as BnbMembershipProof, Misbehaviour as BnbMisbehaviour,
     CLIENT_STATE_TYPE_URL as BNB_CLIENT_STATE_TYPE_URL, CLIENT_TYPE as BNB_CLIENT_TYPE,
@@ -167,12 +168,12 @@ pub fn time_ms(t: tendermint::Time) -> Result<u64> {
     u64::try_from(ns / 1_000_000).context("block time out of range")
 }
 
-fn bnb_err(e: client_bnb::Error) -> anyhow::Error {
+fn bnb_err(e: penumbra_ibc_client_bnb::Error) -> anyhow::Error {
     anyhow::anyhow!("BNB client: {e}")
 }
 
 /// Status of a BNB client at host time `now_ms` (strict expiry bound, the same one
-/// `client_bnb::verify::verify_header` applies to the trusted state).
+/// `penumbra_ibc_client_bnb::verify::verify_header` applies to the trusted state).
 pub fn status_at(cs: &BnbClientState, latest: &BnbConsensusState, now_ms: u64) -> ClientStatus {
     if cs.frozen {
         return ClientStatus::Frozen;
@@ -319,12 +320,12 @@ pub fn check_create_stateless(msg: &MsgCreateClient) -> Result<()> {
 
 /// Parameter checks of a new BNB client (host time checked separately).
 pub fn validate_new_client(cs: &BnbClientState, cons: &BnbConsensusState) -> Result<()> {
-    client_bnb::fork::table(cs.chain_id).map_err(bnb_err)?;
+    penumbra_ibc_client_bnb::fork::table(cs.chain_id).map_err(bnb_err)?;
     anyhow::ensure!(
-        cs.fork_rules_version == client_bnb::fork::FORK_RULES_VERSION,
+        cs.fork_rules_version == penumbra_ibc_client_bnb::fork::FORK_RULES_VERSION,
         "fork_rules_version {} != compiled {}",
         cs.fork_rules_version,
-        client_bnb::fork::FORK_RULES_VERSION
+        penumbra_ibc_client_bnb::fork::FORK_RULES_VERSION
     );
     anyhow::ensure!(
         cs.ibc_handler_address.len() == 20,
@@ -342,7 +343,7 @@ pub fn validate_new_client(cs: &BnbClientState, cons: &BnbConsensusState) -> Res
         "validator set hashes must be 32 bytes"
     );
     // the trusted state's era must be one the fork rules support (fails closed)
-    client_bnb::fork::rules_at(cs.chain_id, cons.timestamp_ms / 1000).map_err(bnb_err)?;
+    penumbra_ibc_client_bnb::fork::rules_at(cs.chain_id, cons.timestamp_ms / 1000).map_err(bnb_err)?;
     Ok(())
 }
 
@@ -387,7 +388,7 @@ pub async fn execute_create_client<S: StateWrite, HI: HostInterface>(
 }
 
 fn record_freeze<S: StateWrite>(state: &mut S, client_id: &ClientId, cs: &BnbClientState) {
-    state.put_bnb_client(client_id, &client_bnb::misbehaviour::freeze(cs));
+    state.put_bnb_client(client_id, &penumbra_ibc_client_bnb::misbehaviour::freeze(cs));
     state.record(
         ClientMisbehaviour {
             client_id: client_id.clone(),
@@ -420,7 +421,7 @@ pub async fn execute_update_client<S: StateWrite, HI: HostInterface>(
         .get_bnb_consensus_state(client_id, &bnb_height(header.trusted_height)?)
         .await
         .context("no consensus state at the header's trusted height")?;
-    let out = client_bnb::verify::verify_header(&cs, &trusted, &header, now_ms).map_err(bnb_err)?;
+    let out = penumbra_ibc_client_bnb::verify::verify_header(&cs, &trusted, &header, now_ms).map_err(bnb_err)?;
     let height = bnb_height(out.height)?;
 
     // A consensus state already stored at this height: same → no-op, different → freeze.
@@ -428,12 +429,12 @@ pub async fn execute_update_client<S: StateWrite, HI: HostInterface>(
         .get_bnb_consensus_state_opt(client_id, &height)
         .await?
     {
-        match client_bnb::misbehaviour::on_existing_height(&stored, &out.consensus_state) {
-            client_bnb::misbehaviour::ExistingHeight::Duplicate => {
+        match penumbra_ibc_client_bnb::misbehaviour::on_existing_height(&stored, &out.consensus_state) {
+            penumbra_ibc_client_bnb::misbehaviour::ExistingHeight::Duplicate => {
                 tracing::debug!(%client_id, %height, "duplicate BNB update");
                 return Ok(());
             }
-            client_bnb::misbehaviour::ExistingHeight::Conflict => {
+            penumbra_ibc_client_bnb::misbehaviour::ExistingHeight::Conflict => {
                 tracing::warn!(%client_id, %height, "conflicting BNB consensus state: freezing client");
                 record_freeze(&mut state, client_id, &cs);
                 return Ok(());
@@ -450,7 +451,7 @@ pub async fn execute_update_client<S: StateWrite, HI: HostInterface>(
         return Ok(());
     }
 
-    let new_cs = client_bnb::verify::apply_update(&cs, &out);
+    let new_cs = penumbra_ibc_client_bnb::verify::apply_update(&cs, &out);
     state.put_bnb_client(client_id, &new_cs);
     state
         .put_bnb_consensus_state::<HI>(client_id, out.height, &out.consensus_state)
@@ -489,7 +490,7 @@ pub async fn execute_misbehaviour<S: StateWrite, HI: HostInterface>(
         .get_bnb_consensus_state(client_id, &bnb_height(h2.trusted_height)?)
         .await?;
     let now_ms = time_ms(HI::get_block_timestamp(&state).await?)?;
-    let height = client_bnb::misbehaviour::verify_misbehaviour(&cs, &t1, &t2, &m, now_ms)
+    let height = penumbra_ibc_client_bnb::misbehaviour::verify_misbehaviour(&cs, &t1, &t2, &m, now_ms)
         .map_err(bnb_err)?;
     tracing::warn!(%client_id, height, "valid BNB misbehaviour: freezing client");
     record_freeze(&mut state, client_id, &cs);
@@ -509,7 +510,7 @@ pub fn membership_proof_from_merkle(proof: &MerkleProof) -> Result<BnbMembership
     );
     match &proof.proofs[0].proof {
         Some(Proof::Exist(e)) if e.leaf.is_none() && e.path.is_empty() => {
-            client_bnb::envelope::decode_exist(&e.key, &e.value).map_err(bnb_err)
+            penumbra_ibc_client_bnb::envelope::decode_exist(&e.key, &e.value).map_err(bnb_err)
         }
         _ => anyhow::bail!("BNB proof envelope must be a bare `exist` proof"),
     }
@@ -518,7 +519,7 @@ pub fn membership_proof_from_merkle(proof: &MerkleProof) -> Result<BnbMembership
 /// The relayer-side encoding, as an ibc-types `MerkleProof`.
 pub fn merkle_from_membership_proof(p: &BnbMembershipProof) -> Result<MerkleProof> {
     use ibc_types::DomainType as _;
-    MerkleProof::decode(client_bnb::envelope::encode_ibc_proof(p).as_slice())
+    MerkleProof::decode(penumbra_ibc_client_bnb::envelope::encode_ibc_proof(p).as_slice())
         .context("envelope does not decode as MerkleProof")
 }
 
@@ -596,10 +597,10 @@ pub async fn verify_proof_without_delay<S: StateRead + ?Sized>(
     let mp = membership_proof_from_merkle(proof)?;
     match expected {
         Expected::Member(value) => {
-            client_bnb::membership::verify_membership(&cs, &cons, &mp, path.as_bytes(), &value)
+            penumbra_ibc_client_bnb::membership::verify_membership(&cs, &cons, &mp, path.as_bytes(), &value)
         }
         Expected::Absent => {
-            client_bnb::membership::verify_non_membership(&cs, &cons, &mp, path.as_bytes())
+            penumbra_ibc_client_bnb::membership::verify_non_membership(&cs, &cons, &mp, path.as_bytes())
         }
     }
     .map_err(bnb_err)
