@@ -142,15 +142,15 @@ pub fn epoch_rotation_digest(
     Ok(blake3_hash(b"penumbra2-bridge-epoch-rotate-v1", &buf))
 }
 
-/// Compute the canonical replay-protection ID for a settled packet.
-pub fn packet_replay_id(chain_id: u64, sequence: u64, key: &[u8], value: &[u8]) -> Hash32 {
-    let mut buf = Vec::with_capacity(24 + key.len() + value.len());
-    buf.extend_from_slice(&chain_id.to_le_bytes());
-    buf.extend_from_slice(&sequence.to_le_bytes());
-    buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
-    buf.extend_from_slice(key);
-    buf.extend_from_slice(value);
-    blake3_hash(b"penumbra2-bridge-packet-id-v1", &buf)
+/// Compute the strict per-sequence replay-protection ID (`chain_id`, `sequence`).
+///
+/// Keying strictly on `(chain_id, sequence)` guarantees at most ONE settlement per
+/// sequence even if an upstream packet value were ever modified.
+pub fn packet_replay_id(chain_id: u64, sequence: u64) -> Hash32 {
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&chain_id.to_le_bytes());
+    buf[8..16].copy_from_slice(&sequence.to_le_bytes());
+    blake3_hash(b"penumbra2-bridge-seq-v1", &buf)
 }
 
 impl BridgeVaultState {
@@ -164,7 +164,7 @@ impl BridgeVaultState {
         if chain_id != self.chain_id {
             return Err(ContractError::ChainIdMismatch);
         }
-        let packet_id = packet_replay_id(chain_id, sequence, &key, &value);
+        let packet_id = packet_replay_id(chain_id, sequence);
         if !self.processed_packets.insert(packet_id) {
             return Err(ContractError::AlreadyProcessed);
         }

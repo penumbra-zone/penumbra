@@ -173,6 +173,21 @@ fn vault_settle_replay_chain_mismatch_pause_and_epoch_rotation() {
         Err(ContractError::AlreadyProcessed)
     );
 
+    // 2b. Different payload reusing the same (chain_id=42161, seq=0) MUST also fail with AlreadyProcessed.
+    let pkt_same_seq_diff_val = build_packet_bytes(
+        &mut app,
+        &mut nodes1,
+        &ids1,
+        5,
+        8,
+        b"ibcv2/packets/42161/0",
+        b"USDC:999999999:0xevil",
+    );
+    assert_eq!(
+        call_settle_packet_bytes(&state_after_1, &pkt_same_seq_diff_val),
+        Err(ContractError::AlreadyProcessed)
+    );
+
     // 3. Cross-chain replay (Polkadot Asset Hub chain_id 1000) MUST fail with ChainIdMismatch.
     let pkt_wrong_chain = build_packet_bytes(
         &mut app,

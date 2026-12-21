@@ -12,12 +12,18 @@ use crate::{keccak256, keccak256_concat, Hash};
 /// Standard Polkadot BEEFY payload ID for the Keccak256 MMR root (`b"mh"`).
 pub const MMR_ROOT_ID: [u8; 2] = *b"mh";
 
+/// Maximum supported BEEFY authority set size (guards against overflow and DoS).
+pub const MAX_AUTHORITY_SET_LEN: u32 = 1_048_576;
+
 /// Depth of a balanced binary Merkle tree with `len` leaves (`ceil(log2(len))`).
 pub fn merkle_tree_depth(len: u32) -> usize {
     if len <= 1 {
         0
     } else {
-        (len as usize).next_power_of_two().trailing_zeros() as usize
+        (len as u64)
+            .checked_next_power_of_two()
+            .map(|p| p.trailing_zeros() as usize)
+            .unwrap_or(64)
     }
 }
 
@@ -151,7 +157,7 @@ pub fn verify_beefy_commitment(
     signed: &SignedBeefyCommitment,
     set: &BeefyAuthoritySet,
 ) -> Result<(Hash, usize), Error> {
-    if set.len == 0 || signed.commitment.validator_set_id != set.id {
+    if set.len == 0 || set.len > MAX_AUTHORITY_SET_LEN || signed.commitment.validator_set_id != set.id {
         return Err(Error::InvalidAuthoritySet);
     }
     let mmr_root = signed.commitment.mmr_root()?;

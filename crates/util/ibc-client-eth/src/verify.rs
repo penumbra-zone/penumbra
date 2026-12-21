@@ -12,6 +12,8 @@ use crate::types::{EthClientState, EthConsensusState, LightClientUpdate, SyncCom
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedUpdate {
     pub consensus_state: EthConsensusState,
+    pub finalized_period: u64,
+    pub attested_period: u64,
     pub signature_period: u64,
     pub verified_votes: usize,
     pub next_sync_committee: Option<SyncCommittee>,
@@ -53,9 +55,16 @@ fn verify_update_inner(
         return Err(Error::SlotNotAdvancing);
     }
 
-    // Select active sync committee for `signature_slot`.
+    // Enforce sync committee period continuity (cannot skip periods).
     let current_period = sync_committee_period(cs.finalized_slot);
+    let finalized_period = sync_committee_period(update.finalized_header.slot);
+    let attested_period = sync_committee_period(update.attested_header.slot);
     let sig_period = sync_committee_period(update.signature_slot);
+    if finalized_period != current_period && finalized_period != current_period + 1 {
+        return Err(Error::InvalidPeriod);
+    }
+
+    // Select active sync committee for `signature_slot`.
     let committee = if sig_period == current_period {
         &cs.current_sync_committee
     } else if sig_period == current_period + 1 {
@@ -130,6 +139,8 @@ fn verify_update_inner(
 
     Ok(VerifiedUpdate {
         consensus_state,
+        finalized_period,
+        attested_period,
         signature_period: sig_period,
         verified_votes,
         next_sync_committee: update.next_sync_committee.clone(),
@@ -137,20 +148,24 @@ fn verify_update_inner(
 }
 
 /// Apply a [`VerifiedUpdate`] to produce the new `(EthClientState, EthConsensusState)`,
-/// rotating `current_sync_committee` when crossing into `current_period + 1`.
+/// rotating `current_sync_committee` iff `finalized_period == current_period + 1` and
+/// recording `next_sync_committee` iff `attested_period == finalized_period` so that
+/// `next_sync_committee` always corresponds strictly to `new_finalized_period + 1`.
 pub fn apply_update(
     cs: &EthClientState,
     verified: &VerifiedUpdate,
 ) -> (EthClientState, EthConsensusState) {
     let mut next_cs = cs.clone();
     let current_period = sync_committee_period(cs.finalized_slot);
-    if verified.signature_period == current_period + 1 {
+    if verified.finalized_period == current_period + 1 {
         if let Some(next_sc) = next_cs.next_sync_committee.take() {
             next_cs.current_sync_committee = next_sc;
         }
     }
-    if let Some(ref nsc) = verified.next_sync_committee {
-        next_cs.next_sync_committee = Some(nsc.clone());
+    if verified.attested_period == verified.finalized_period {
+        if let Some(ref nsc) = verified.next_sync_committee {
+            next_cs.next_sync_committee = Some(nsc.clone());
+        }
     }
     next_cs.finalized_slot = verified.consensus_state.slot;
     (next_cs, verified.consensus_state.clone())

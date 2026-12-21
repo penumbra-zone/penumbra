@@ -418,7 +418,70 @@ fn eth_electra_and_deneb_light_client_quorum_rotation_and_misbehaviour() {
     );
     assert!(verify_light_client_update(&deneb_cs, &trusted, &u_deneb, 1_750_000_200).is_ok());
 
-    // 9. Misbehaviour: two valid updates at same finalized slot with conflicting state_root freeze client.
+    // 9. Period-boundary regression: finalized_slot = 8191 (period 0), attested_slot = 8192 (period 1),
+    //    signature_slot = 8193 (period 1) carrying next_sync_committee = sc2.
+    //    Must NOT prematurely rotate current_sync_committee away from sc0 or overwrite next (sc1) with sc2!
+    let sc2 = make_committee(3);
+    let boundary_cs = EthClientState {
+        chain_id: 1,
+        genesis_validators_root: gen_root,
+        fork_spec: ForkSpec::Electra,
+        fork_version: fork_ver,
+        ibc_handler_address: [0xAB; 20],
+        trusting_period_secs: 14 * 24 * 3600,
+        finalized_slot: 8100,
+        current_sync_committee: sc0.sc.clone(),
+        next_sync_committee: Some(sc1.sc.clone()),
+        frozen: false,
+    };
+    let boundary_trusted = EthConsensusState {
+        slot: 8100,
+        block_number: 21_000_000,
+        timestamp: 1_750_000_000,
+        beacon_header_root: [0x10; 32],
+        state_root: [0x20; 32],
+    };
+    let u_boundary = build_signed_update(
+        ForkSpec::Electra,
+        fork_ver,
+        &gen_root,
+        &sc1,
+        342,
+        8191,
+        8192,
+        8193,
+        sample_exec_payload(21_000_100, 1_750_001_000, [0x71; 32]),
+        Some(&sc2.sc),
+    );
+    let v_boundary = verify_light_client_update(&boundary_cs, &boundary_trusted, &u_boundary, 1_750_001_100)
+        .expect("boundary update must verify with next committee");
+    let (after_boundary_cs, after_boundary_cons) = apply_update(&boundary_cs, &v_boundary);
+    assert_eq!(after_boundary_cs.current_sync_committee, sc0.sc, "must stay on period-0 committee");
+    assert_eq!(
+        after_boundary_cs.next_sync_committee.as_ref(),
+        Some(&sc1.sc),
+        "must preserve period-1 next committee"
+    );
+    // Subsequent update finalizing slot 8200 (period 1) rotates cleanly to sc1!
+    let u_cross = build_signed_update(
+        ForkSpec::Electra,
+        fork_ver,
+        &gen_root,
+        &sc1,
+        342,
+        8200,
+        8210,
+        8211,
+        sample_exec_payload(21_000_110, 1_750_001_200, [0x72; 32]),
+        Some(&sc2.sc),
+    );
+    let v_cross = verify_light_client_update(&after_boundary_cs, &after_boundary_cons, &u_cross, 1_750_001_300)
+        .expect("period-1 finalized update must verify");
+    let (after_cross_cs, _) = apply_update(&after_boundary_cs, &v_cross);
+    assert_eq!(after_cross_cs.current_sync_committee, sc1.sc);
+    assert_eq!(after_cross_cs.next_sync_committee.as_ref(), Some(&sc2.sc));
+
+    // 10. Misbehaviour: two valid updates at same finalized slot with conflicting state_root freeze client.
     let conflict_slot = p1_fin + 64;
     let u_a = build_signed_update(
         ForkSpec::Electra,

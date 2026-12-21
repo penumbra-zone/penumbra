@@ -83,6 +83,10 @@ fn verify_update_inner(
     let (mmr_root, verified_votes) =
         verify_beefy_commitment(&update.signed_commitment, active_set)?;
     verify_mmr_leaf(&mmr_root, &update.mmr_leaf, &update.mmr_proof)?;
+    let next_set = &update.mmr_leaf.beefy_next_authority_set;
+    if next_set.id != active_set.id.saturating_add(1) || next_set.len == 0 {
+        return Err(Error::InvalidAuthoritySet);
+    }
 
     Ok(VerifiedBeefyUpdate {
         consensus_state: PolkadotConsensusState {
@@ -107,7 +111,9 @@ pub fn apply_update(
             next_cs.current_authority_set = rotated;
         }
     }
-    if verified.next_authority_set.id > next_cs.current_authority_set.id {
+    if verified.next_authority_set.id == next_cs.current_authority_set.id.saturating_add(1)
+        && verified.next_authority_set.len > 0
+    {
         next_cs.next_authority_set = Some(verified.next_authority_set.clone());
     }
     next_cs.latest_relay_block = verified.consensus_state.relay_block;
