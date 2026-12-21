@@ -47,8 +47,7 @@ RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release -p pd -p pcli
 RUSTFLAGS="-C target-cpu=native" cargo build --release -p pd -p pcli
 ```
 
-Optional zkVM poker escrow routes are disabled by default and gated behind
-`--features poker-escrow`.
+No private repositories or sibling checkouts are required.
 
 ## Verify Build Reproducibility / Formal Proofs (Optional)
 

@@ -66,9 +66,11 @@ Before enabling real-value mainnet activation, four external gates remain:
 1. **Registry releases:** **Completed for standalone `pd` builds** —
    `ligerito` / `ligerito-binary-fields` / `ligerito-wots` (`0.10.0`) and
    `frostito` (`0.9.0`) are published on crates.io, `penumbra-ibc-client-bnb`
-   is vendored in-repo at `crates/util/ibc-client-bnb`, and `poker-pvm` is
-   gated behind `--features poker-escrow`. Only `cnidarium` / `ledger-lib` git
-   pins remain before full `penumbra-sdk-*` crates.io publication.
+   is vendored in-repo at `crates/util/ibc-client-bnb`, and non-core
+   poker escrow (`poker-pvm` / `poker_circuit.rs`) is deferred out of the
+   v2.0 L1 core scope so the audit surface stays focused. Only `cnidarium` /
+   `ledger-lib` git pins remain before full `penumbra-sdk-*` crates.io
+   publication.
 2. **Multi-operator PQ3 P2P testnet:** Operate a geographically distributed,
    multi-operator PQ3 P2P testnet with continuous IBC relayers, realistic fault
    injection, and live continuous-height upgrade drills.

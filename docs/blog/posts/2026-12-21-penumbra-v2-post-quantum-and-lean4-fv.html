@@ -39,12 +39,12 @@
       <h2>The Bug Lean 4 Caught: <code>1 + 1 + 1 = 1</code> in Binary Fields</h2>
       <p>Penumbra v2 replaces prime-field Groth16 circuits with Vision-4 R1CS circuits over the binary extension field <strong>GF(2<sup>128</sup>)</strong>. Binary fields make carryless hardware arithmetic blazing fast — but addition is <strong>XOR</strong>. Every intuition imported from prime fields has to be verified against characteristic 2.</p>
 
-      <p>While translating <code>tx_circuit.rs</code> and <code>poker_circuit.rs</code> into Lean 4 to prove value conservation, one pattern jumped straight off the page: enforcing booleanity (<code>b · (b + 1) = 0</code>) and <code>Σ b<sub>i</sub> = 1</code> only enforces <strong>odd parity</strong>, not one-hot! For any selector vector of length <code>k ≥ 3</code>, setting <code>[1, 1, 1, 0, ...]</code> satisfies <code>1 ⊕ 1 ⊕ 1 = 1</code>.</p>
+      <p>While translating <code>tx_circuit.rs</code> into Lean 4 to prove value conservation, one pattern jumped straight off the page: enforcing booleanity (<code>b · (b + 1) = 0</code>) and <code>Σ b<sub>i</sub> = 1</code> only enforces <strong>odd parity</strong>, not one-hot! For any selector vector of length <code>k ≥ 3</code>, setting <code>[1, 1, 1, 0, ...]</code> satisfies <code>1 ⊕ 1 ⊕ 1 = 1</code>.</p>
 
       <ul>
         <li><strong><code>tx_circuit.rs</code> (balance slots, CRITICAL):</strong> With <code>n_slots ≥ 3</code> pointing to the same asset ID, a single 100 UM input spend could select three slots simultaneously (<code>[1, 1, 1]</code>), crediting 100 UM into three inflow buckets and minting 300 UM in valid outputs.</li>
         <li><strong><code>tx_circuit.rs</code> (vote <code>allowed_assets</code>, HIGH):</strong> With 3+ allowed assets, <code>[1, 1, 1]</code> allowed voting with unauthorized asset <code>A ⊕ B ⊕ C</code>.</li>
-        <li><strong><code>poker_circuit.rs</code> (rank/suit selectors, CRITICAL):</strong> A single committed card could activate 3 ranks (<code>1 ⊕ 2 ⊕ 3 = 0</code>) or 3 suits (<code>0 ⊕ 1 ⊕ 2 = 3</code>) while preserving the Vision-4 deal commitment.</li>
+        <li><strong><code>poker_circuit.rs</code> (rank/suit selectors, CRITICAL — now deferred out of v2.0 L1 core):</strong> A single committed card could activate 3 ranks (<code>1 ⊕ 2 ⊕ 3 = 0</code>) or 3 suits (<code>0 ⊕ 1 ⊕ 2 = 3</code>) while preserving the Vision-4 deal commitment. We subsequently deferred the poker circuit out of v2.0 L1 to keep the audit surface strictly on core shielded pool, consensus, transport, and bridges.</li>
       </ul>
 
       <h3>The Fix: Prefix-Disjoint One-Hot (Zero Extra Witness Variables)</h3>

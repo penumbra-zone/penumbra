@@ -38,11 +38,6 @@ use penumbra_consensus_simplex::{
     SyndicateGuild, VendorProfile, swap_asset_to_quote, R1_FEE_BPS, R1_JURORS, R2_FEE_BPS,
     R2_JURORS, R3_FEE_BPS, R3_JURORS, SETTLEMENT_FEE_BPS,
 };
-#[cfg(feature = "poker-escrow")]
-use penumbra_consensus_simplex::{
-    commit_poker_initial_state, poker_pvm_program_id, prove_poker_pvm_escrow,
-    verify_poker_pvm_escrow, PokerHandSpec, ZkVmPokerProof,
-};
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, ExternalValueFlow, Hash32, PqNote, PqShieldedPool,
     PqSpendKey, PqTransaction, PqTransactionPlan, PqTxProver, SecurityProfile,
@@ -4229,13 +4224,6 @@ async fn handle_market_guild_register(
     Ok(Json(guild))
 }
 
-#[cfg(feature = "poker-escrow")]
-#[derive(Debug, serde::Deserialize)]
-struct ProvePokerEscrowRequest {
-    escrow_id_hex: String,
-    spec: PokerHandSpec,
-}
-
 async fn handle_pq_escrows(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -4262,86 +4250,10 @@ async fn handle_pq_escrows(
             })
         })
         .collect();
-    #[cfg(feature = "poker-escrow")]
-    let poker_pvm_program_id_hex = Some(hex::encode(poker_pvm_program_id()));
-    #[cfg(not(feature = "poker-escrow"))]
-    let poker_pvm_program_id_hex: Option<String> = None;
     Ok(Json(serde_json::json!({
-        "poker_pvm_program_id": poker_pvm_program_id_hex,
         "active_escrows": active,
         "settled_escrow_count": g.pool.settled_escrows.len(),
         "verified_zkvm_verdicts": g.pool.verified_zkvm_verdicts.len(),
-    })))
-}
-
-#[cfg(feature = "poker-escrow")]
-async fn handle_zkvm_prove_poker(
-    Json(req): Json<ProvePokerEscrowRequest>,
-) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let id_bytes = hex::decode(req.escrow_id_hex.trim())
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid escrow_id_hex: {e}")))?;
-    if id_bytes.len() != 32 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "escrow_id_hex must be 32 bytes (64 hex chars)".to_string(),
-        ));
-    }
-    let mut escrow_id = [0u8; 32];
-    escrow_id.copy_from_slice(&id_bytes);
-    let initial_state_hash = commit_poker_initial_state(&req.spec);
-    let proof = prove_poker_pvm_escrow(escrow_id, &req.spec)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(serde_json::json!({
-        "initial_state_hash": hex::encode(initial_state_hash),
-        "program_id": hex::encode(proof.program_id),
-        "winner_seat": proof.winner_seat,
-        "party_a_payout": proof.party_a_payout,
-        "party_b_payout": proof.party_b_payout,
-        "steps_executed": proof.steps_executed,
-        "prove_ms": proof.prove_ms,
-        "proof_bytes_len": proof.ligerito_proof_bytes.len(),
-        "verdict_proof_hash": hex::encode(proof.verdict_proof_hash),
-        "proof": proof,
-    })))
-}
-
-#[cfg(feature = "poker-escrow")]
-async fn handle_zkvm_verify_poker(
-    State(st): State<PqHttpState>,
-    Json(proof): Json<ZkVmPokerProof>,
-) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let t0 = std::time::Instant::now();
-    let verdict = verify_poker_pvm_escrow(&proof)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let mut g = st
-        .bridge
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-    let registered_for_active_escrow = if let Some(rec) = g.pool.active_escrows.get(&verdict.escrow_id) {
-        if rec.program_id != verdict.program_id || rec.initial_state_hash != verdict.initial_state_hash {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "zkVM proof program_id or initial_state_hash does not match on-chain EscrowOpen".to_string(),
-            ));
-        }
-        g.pool.register_verified_zkvm_verdict(verdict.clone());
-        true
-    } else {
-        false
-    };
-
-    Ok(Json(serde_json::json!({
-        "verified": true,
-        "verify_ms": verify_ms,
-        "registered_for_active_escrow": registered_for_active_escrow,
-        "escrow_id": hex::encode(verdict.escrow_id),
-        "program_id": hex::encode(verdict.program_id),
-        "execution_trace_hash": hex::encode(verdict.execution_trace_hash),
-        "verdict_proof_hash": hex::encode(verdict.verdict_proof_hash),
-        "party_a_payout": verdict.party_a_payout,
-        "party_b_payout": verdict.party_b_payout,
     })))
 }
 
@@ -9256,11 +9168,6 @@ pub async fn run_simplex_node(
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob));
 
-    #[cfg(feature = "poker-escrow")]
-    {
-        pq_router = pq_router.route("/pq/escrow/zkvm/verify-poker", post(handle_zkvm_verify_poker));
-    }
-
     // Gate 3 Production Lockdown: devnet/admin mutation routes are ONLY mounted off mainnet!
     if !mainnet_mode {
         pq_router = pq_router
@@ -9322,12 +9229,6 @@ pub async fn run_simplex_node(
             .route("/market/review", post(handle_market_review))
             .route("/ibc/v1/freeze_legacy", post(handle_ibc_v1_freeze_legacy))
             .route("/ibc/v1/reset_breaker", post(handle_ibc_v1_reset_breaker));
-
-        #[cfg(feature = "poker-escrow")]
-        {
-            pq_router =
-                pq_router.route("/pq/escrow/zkvm/prove-poker", post(handle_zkvm_prove_poker));
-        }
     }
 
     let pq_router = pq_router

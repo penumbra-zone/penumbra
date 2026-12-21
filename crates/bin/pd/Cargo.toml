@@ -17,7 +17,6 @@ dist = true
 default = ["download-proving-keys"]
 std = ["ibc-types/std"]
 download-proving-keys = ["penumbra-sdk-proof-params/download-proving-keys"]
-poker-escrow = ["penumbra-consensus-simplex/poker-escrow"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

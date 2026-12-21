@@ -175,8 +175,6 @@ pbjson                           = { version = "0.7.0" }
 pbjson-types                     = { version = "0.7.0" }
 penumbra-consensus-simplex       = { version = "2.1.1", path = "crates/pq/consensus-simplex" }
 penumbra-pq-pool                 = { version = "2.1.1", path = "crates/pq/pq-pool", default-features = false }
-# Optional: only compiled when enabling `--features poker-escrow`.
-poker-pvm                        = { git = "https://github.com/rotkonetworks/zk.poker", rev = "e7b8758299bb7415d877170735f86a41ef099020" }
 penumbra-sdk-app                     = { default-features = false, version = "2.1.1", path = "crates/core/app" }
 penumbra-sdk-asset                   = { default-features = false, version = "2.1.1", path = "crates/core/asset" }
 penumbra-sdk-community-pool          = { default-features = false, version = "2.1.1", path = "crates/core/component/community-pool" }

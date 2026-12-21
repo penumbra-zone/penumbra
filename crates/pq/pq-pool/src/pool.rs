@@ -22,8 +22,8 @@ use crate::tx::{
 pub const MAX_VALID_ANCHORS: usize = 256;
 
 /// `EscrowZkSettle` is enabled ONLY for verdicts backed by a verified Vision-4 R1CS
-/// execution proof (`VerifiedZkVmVerdict::sound_r1cs_verified == true`), such as
-/// `penumbra_pq_pool::poker_circuit::verify_showdown`. Legacy or unverified verdicts
+/// execution proof (`VerifiedZkVmVerdict::sound_r1cs_verified == true`) from a
+/// consensus-registered R1CS zkVM escrow verifier. Legacy or unverified verdicts
 /// (opening prover-chosen words with no circuit constraints) are unconditionally rejected.
 pub const ESCROW_ZK_SETTLE_ENABLED: bool = true;
 
@@ -167,8 +167,8 @@ pub struct VerifiedZkVmVerdict {
     pub verdict_proof_hash: Hash32,
     pub party_a_payout: u64,
     pub party_b_payout: u64,
-    /// Must be `true` iff the verdict was produced by verifying a sound R1CS execution proof
-    /// (e.g. `poker_circuit::verify_showdown`). Defaults to `false` for legacy payloads.
+    /// Must be `true` iff the verdict was produced by verifying a sound R1CS execution proof.
+    /// Defaults to `false` for legacy payloads.
     #[serde(default)]
     pub sound_r1cs_verified: bool,
 }

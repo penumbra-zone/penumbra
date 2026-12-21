@@ -133,6 +133,5 @@ cargo build --release -p pd
 | `ligerito`, `ligerito-binary-fields`, `ligerito-wots` | **`0.10.0`** (crates.io) | `github.com/rotkonetworks/ligerito` (`v0.10.0`) |
 | `frostito` | **`0.9.0`** (crates.io) | `github.com/penumbrafi/frostito` (`v0.9.0`) |
 | `penumbra-ibc-client-bnb` | in-repo | `crates/util/ibc-client-bnb` (`xx-bnbchain` verifier) |
-| `poker-pvm` *(optional)* | `--features poker-escrow` | Off by default; git rev pin to `rotkonetworks/zk.poker` |
 
-Enable optional zkVM poker escrow routes with `cargo build --release -p pd --features poker-escrow`.
+No private repositories or sibling checkouts are required.
