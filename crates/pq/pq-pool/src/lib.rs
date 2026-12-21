@@ -1189,7 +1189,7 @@ mod tests {
                 &PqTransactionPlan {
                     epoch: 0,
                     spends: vec![SpendPlan {
-                        note: voc_note,
+                        note: voc_note.clone(),
                         position: 8,
                     }],
                     outputs: vec![PqNote::new(usdc, 51_000_000, borrower.address(0), [12u8; 32])],
@@ -1210,6 +1210,209 @@ mod tests {
             pool.apply_tx_with_policy(&over_redeem_tx, crate::pool::TxApplyPolicy::test_fixtures()),
             Err(PqPoolError::BalanceMismatch)
         ));
+
+        // 1-share drain (burning 1 share to drain 50 USDC treasury) MUST fail with BalanceMismatch!
+        let one_share_drain = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: voc_note.clone(),
+                        position: 8,
+                    }],
+                    outputs: vec![
+                        PqNote::new(voc_share, 49_999_999_999, borrower.address(0), [13u8; 32]),
+                        PqNote::new(usdc, 50_000_000, borrower.address(0), [14u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::SyndicateRedeem {
+                        token_id_hash: voc_hash,
+                        share_asset_id: voc_share,
+                        share_amount: 1,
+                        quote_asset_id: usdc,
+                        quote_amount: 50_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&one_share_drain, crate::pool::TxApplyPolicy::test_fixtures()),
+            Err(PqPoolError::BalanceMismatch)
+        ));
+
+        // Sub-NAV SyndicateSubscribe (1 USDC for 50,000 shares on 50 USDC / 50,000 shares pool) MUST fail!
+        let sub_nav_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: PqNote::new(usdc, 25_000_000, borrower.address(0), [11u8; 32]),
+                        position: 9,
+                    }],
+                    outputs: vec![
+                        PqNote::new(voc_share, 50_000_000_000, borrower.address(0), [15u8; 32]),
+                        PqNote::new(usdc, 24_000_000, borrower.address(0), [16u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::SyndicateSubscribe {
+                        token_id_hash: voc_hash,
+                        quote_asset_id: usdc,
+                        quote_amount: 1_000_000,
+                        share_asset_id: voc_share,
+                        share_amount: 50_000_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&sub_nav_tx, crate::pool::TxApplyPolicy::test_fixtures()),
+            Err(PqPoolError::BalanceMismatch)
+        ));
+
+        // Junk-asset SyndicateSubscribe against existing treasury MUST fail!
+        let junk = asset_id_from_denom("junkcoin");
+        let junk_note = PqNote::new(junk, 100, borrower.address(0), [17u8; 32]);
+        let junk_pos = pool.insert_bridge_note_commitment(junk_note.commitment()).unwrap();
+        let junk_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: junk_note,
+                        position: junk_pos,
+                    }],
+                    outputs: vec![PqNote::new(voc_share, 1, borrower.address(0), [18u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::SyndicateSubscribe {
+                        token_id_hash: voc_hash,
+                        quote_asset_id: junk,
+                        quote_amount: 100,
+                        share_asset_id: voc_share,
+                        share_amount: 1,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&junk_tx, crate::pool::TxApplyPolicy::test_fixtures()),
+            Err(PqPoolError::BalanceMismatch)
+        ));
+
+        // Exact pro-rata SyndicateRedeem (half shares -> half treasury) MUST succeed!
+        let half_redeem_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: voc_note,
+                        position: 8,
+                    }],
+                    outputs: vec![
+                        PqNote::new(voc_share, 25_000_000_000, borrower.address(0), [19u8; 32]),
+                        PqNote::new(usdc, 25_000_000, borrower.address(0), [20u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::SyndicateRedeem {
+                        token_id_hash: voc_hash,
+                        share_asset_id: voc_share,
+                        share_amount: 25_000_000_000,
+                        quote_asset_id: usdc,
+                        quote_amount: 25_000_000,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap()
+            .0;
+        pool.apply_tx_with_policy(&half_redeem_tx, crate::pool::TxApplyPolicy::test_fixtures())
+            .unwrap();
+        assert_eq!(pool.syndicate_treasuries[&(voc_hash, usdc)], 25_000_000);
+        assert_eq!(pool.syndicate_shares_minted[&voc_hash], 25_000_000_000);
+
+        // Same-tx LoanOfferCancel + MarginPositionOpen on the same offer_id MUST fail!
+        let offer_id2 = blake3_hash(b"offer2", b"cancel-borrow-race");
+        let offer_nft2 = loan_offer_nft_asset_id(&offer_id2);
+        let pos_id2 = blake3_hash(b"pos2", b"cancel-borrow-race");
+        let pos_nft2 = margin_position_nft_asset_id(&pos_id2);
+        pool.active_loan_offers.insert(
+            offer_id2,
+            crate::pool::ShieldedLoanOfferRecord {
+                offer_id: offer_id2,
+                asset_id: usdc,
+                principal_locked: 100,
+                principal_borrowed: 0,
+                apr_bps: 500,
+                max_leverage_bps: 30_000,
+                loan_offer_nft_id: offer_nft2,
+            },
+        );
+        let offer_nft_note = PqNote::new(offer_nft2, 1, borrower.address(0), [24u8; 32]);
+        let nft_pos = pool.insert_bridge_note_commitment(offer_nft_note.commitment()).unwrap();
+        let race_note = PqNote::new(usdc, 50, borrower.address(0), [21u8; 32]);
+        let col_pos = pool.insert_bridge_note_commitment(race_note.commitment()).unwrap();
+        let race_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![
+                        SpendPlan {
+                            note: offer_nft_note,
+                            position: nft_pos,
+                        },
+                        SpendPlan {
+                            note: race_note,
+                            position: col_pos,
+                        },
+                    ],
+                    outputs: vec![
+                        PqNote::new(usdc, 100, lender.address(0), [22u8; 32]),
+                        PqNote::new(pos_nft2, 1, borrower.address(0), [25u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![
+                        ExternalValueFlow::LoanOfferCancel {
+                            offer_id: offer_id2,
+                            loan_offer_nft_id: offer_nft2,
+                            asset_id: usdc,
+                            refund_amount: 100,
+                        },
+                        ExternalValueFlow::MarginPositionOpen {
+                            position_id: pos_id2,
+                            offer_id: offer_id2,
+                            collateral_asset_id: usdc,
+                            collateral_amount: 50,
+                            borrow_asset_id: usdc,
+                            borrow_amount: 50,
+                            position_nft_id: pos_nft2,
+                        },
+                    ],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&race_tx, crate::pool::TxApplyPolicy::test_fixtures()),
+            Err(PqPoolError::ConstraintUnsatisfied(_))
+        ));
+
+        // Exact u128::MAX boundary checks for `mul_le_mul_u128`.
+        assert!(crate::pool::mul_le_mul_u128(u128::MAX, u128::MAX, u128::MAX, u128::MAX));
+        assert!(!crate::pool::mul_le_mul_u128(u128::MAX, u128::MAX, u128::MAX, u128::MAX - 1));
+        assert!(crate::pool::mul_le_mul_u128(u128::MAX - 1, u128::MAX, u128::MAX, u128::MAX));
+        assert!(crate::pool::mul_le_mul_u128(1, 50, 50, 1));
+        assert!(!crate::pool::mul_le_mul_u128(50, 1000, 1, 50));
     }
 
     #[test]

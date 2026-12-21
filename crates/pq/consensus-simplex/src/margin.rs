@@ -329,6 +329,12 @@ impl LendingMarginEngine {
         } else {
             mkt.quote_symbol.clone()
         };
+        if !max_leverage_x.is_finite() || max_leverage_x < 1.0 {
+            return Err(MarginError::LeverageTooHigh {
+                requested: max_leverage_x,
+                max: mkt.max_leverage_x,
+            });
+        }
         let offer = LendingOffer {
             offer_id: self.next_offer_id,
             market_id: mkt.market_id.clone(),
@@ -410,7 +416,13 @@ impl LendingMarginEngine {
             }
         }
 
-        let lev = leverage_x.max(1.0);
+        if !leverage_x.is_finite() || leverage_x < 1.0 {
+            return Err(MarginError::LeverageTooHigh {
+                requested: leverage_x,
+                max: mkt.max_leverage_x,
+            });
+        }
+        let lev = leverage_x;
         if lev > mkt.max_leverage_x + 0.01 {
             return Err(MarginError::LeverageTooHigh {
                 requested: lev,
@@ -418,15 +430,23 @@ impl LendingMarginEngine {
             });
         }
 
-        // Notional in quote units = margin * leverage
-        let notional_micro = ((margin_micro as f64) * lev).round() as u64;
+        // Notional in quote units = margin * leverage (reject overflow/non-finite instead of truncating)
+        let notional_f = (margin_micro as f64) * lev;
+        if !notional_f.is_finite() || notional_f < (margin_micro as f64) || notional_f > (u64::MAX as f64) {
+            return Err(MarginError::ProofError("notional overflow".into()));
+        }
+        let notional_micro = notional_f.round() as u64;
         let borrow_quote_micro = notional_micro.saturating_sub(margin_micro);
 
         // Long / Loop-Stake borrows QUOTE (e.g. USDC or UM) to buy BASE (UM/pBTC/delUM_v).
         // Short borrows BASE (e.g. UM/pBTC) to sell for QUOTE (USDC).
         let (debt_asset, debt_needed_micro, collateral_asset, collateral_amount_micro) = if is_long {
-            let base_bought = ((notional_micro as u128) * MICRO
-                / (mkt.mark_price_micro.max(1) as u128)) as u64;
+            let base_bought_u128 = (notional_micro as u128)
+                .checked_mul(MICRO)
+                .ok_or_else(|| MarginError::ProofError("collateral overflow".into()))?
+                / (mkt.mark_price_micro.max(1) as u128);
+            let base_bought = u64::try_from(base_bought_u128)
+                .map_err(|_| MarginError::ProofError("collateral overflow".into()))?;
             (
                 mkt.quote_symbol.clone(),
                 borrow_quote_micro,
@@ -435,9 +455,15 @@ impl LendingMarginEngine {
             )
         } else {
             // Short: user posts `margin_micro` quote; borrows `notional` worth of base and sells for quote
-            let base_borrowed = ((notional_micro as u128) * MICRO
-                / (mkt.mark_price_micro.max(1) as u128)) as u64;
-            let total_quote_locked = margin_micro.saturating_add(notional_micro);
+            let base_borrowed_u128 = (notional_micro as u128)
+                .checked_mul(MICRO)
+                .ok_or_else(|| MarginError::ProofError("debt overflow".into()))?
+                / (mkt.mark_price_micro.max(1) as u128);
+            let base_borrowed = u64::try_from(base_borrowed_u128)
+                .map_err(|_| MarginError::ProofError("debt overflow".into()))?;
+            let total_quote_locked = margin_micro
+                .checked_add(notional_micro)
+                .ok_or_else(|| MarginError::ProofError("collateral overflow".into()))?;
             (
                 mkt.base_symbol.clone(),
                 base_borrowed.max(1),
@@ -478,7 +504,9 @@ impl LendingMarginEngine {
             });
         }
 
+        // Read-only match pass: do NOT mutate `self.offers` or `self.next_position_id` until proof succeeds.
         let mut remaining = debt_needed_micro;
+        let mut match_plan: Vec<(usize, u64)> = Vec::new();
         let mut matched_loans = Vec::new();
         let mut weighted_apr_sum: u128 = 0;
 
@@ -490,10 +518,9 @@ impl LendingMarginEngine {
             if take == 0 {
                 continue;
             }
-            self.offers[idx].available_micro -= take;
-            self.offers[idx].lent_micro = self.offers[idx].lent_micro.saturating_add(take);
             weighted_apr_sum = weighted_apr_sum
                 .saturating_add((take as u128).saturating_mul(self.offers[idx].min_apr_bps as u128));
+            match_plan.push((idx, take));
             matched_loans.push(MatchedLoanSlice {
                 offer_id: self.offers[idx].offer_id,
                 lender_label: self.offers[idx].lender_label.clone(),
@@ -525,9 +552,8 @@ impl LendingMarginEngine {
             p.max(1.0) as u64
         };
 
-        // Prove vault solvency with Ligerito HVZK
+        // Prove vault solvency with Ligerito HVZK BEFORE committing any state mutations.
         let pos_id = self.next_position_id;
-        self.next_position_id += 1;
 
         let mut preimage = Vec::with_capacity(96);
         preimage.extend_from_slice(b"penumbra-2:isolated-margin-vault-v1");
@@ -550,6 +576,12 @@ impl LendingMarginEngine {
             is_long,
         )?;
 
+        // Commit all mutations atomically after proof verification succeeds.
+        for (idx, take) in match_plan {
+            self.offers[idx].available_micro -= take;
+            self.offers[idx].lent_micro = self.offers[idx].lent_micro.saturating_add(take);
+        }
+        self.next_position_id += 1;
         self.total_proofs_verified += 1;
         self.total_prove_ms += prove_ms;
         self.total_verify_ms += verify_ms;
@@ -908,5 +940,31 @@ mod tests {
         assert!(loop_pos.is_loop_stake);
         // Even under Penumbra's 10% max double-sign slash (1.05 -> 0.945), liq_price (~0.882) is STILL below 0.945!
         assert!(loop_pos.liq_price_micro < 945_000);
+    }
+
+    #[test]
+    fn test_post_offer_and_open_margin_reject_non_finite_or_sub1_leverage_atomically() {
+        let mut eng = LendingMarginEngine::new();
+        assert!(eng
+            .post_offer("UM-USDC", "bad".into(), "USDC".into(), 100_000_000, 400, f64::NAN, 0, 1)
+            .is_err());
+        assert!(eng
+            .post_offer("UM-USDC", "bad".into(), "USDC".into(), 100_000_000, 400, f64::INFINITY, 0, 1)
+            .is_err());
+        assert!(eng
+            .post_offer("UM-USDC", "bad".into(), "USDC".into(), 100_000_000, 400, 0.5, 0, 1)
+            .is_err());
+        assert!(eng.offers.is_empty());
+
+        eng.post_offer("UM-USDC", "ok".into(), "USDC".into(), 500_000_000, 500, 4.0, 0, 1)
+            .unwrap();
+        for bad_lev in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5, -2.0] {
+            assert!(eng
+                .open_margin("UM-USDC", true, 100_000_000, bad_lev, 1000, "t".into(), 2)
+                .is_err());
+        }
+        assert_eq!(eng.offers[0].available_micro, 500_000_000);
+        assert_eq!(eng.offers[0].lent_micro, 0);
+        assert!(eng.positions.is_empty());
     }
 }

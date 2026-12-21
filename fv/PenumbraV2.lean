@@ -7,6 +7,9 @@ import PenumbraV2.KmsCustody
 import PenumbraV2.PolkadotBridge
 import PenumbraV2.EthArbBridge
 import PenumbraV2.PqBridgeContract
+import PenumbraV2.PoolDeFi
+import PenumbraV2.QuantumRecovery
+import PenumbraV2.MarginSolvency
 import PenumbraV2.SimplexBft
 import PenumbraV2.PoolTurnstile
 import PenumbraV2.CrossCheck

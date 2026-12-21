@@ -386,6 +386,28 @@ impl TxApplyPolicy {
     }
 }
 
+/// Exact overflow-free 256-bit unsigned product `(hi, lo)` of `a * b`.
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    const MASK64: u128 = u64::MAX as u128;
+    let al = a & MASK64;
+    let ah = a >> 64;
+    let bl = b & MASK64;
+    let bh = b >> 64;
+    let p0 = al * bl;
+    let p1 = al * bh;
+    let p2 = ah * bl;
+    let p3 = ah * bh;
+    let mid = (p0 >> 64) + (p1 & MASK64) + (p2 & MASK64);
+    let lo = (p0 & MASK64) | (mid << 64);
+    let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// Exact overflow-free check `a * b <= c * d` over `u128`.
+pub(crate) fn mul_le_mul_u128(a: u128, b: u128, c: u128, d: u128) -> bool {
+    mul_u128_wide(a, b) <= mul_u128_wide(c, d)
+}
+
 /// Returns `true` iff `tx` contains any privileged mint flow that must ONLY be created by
 /// consensus-verified hooks on mainnet (never by arbitrary untrusted `/submit_tx` callers).
 /// The note `pd`'s block driver mints for a queued penumbra-1 → penumbra-2 transfer (IBC mint or
@@ -1110,8 +1132,12 @@ impl PqShieldedPool {
         let mut seen_opened_margin: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_closed_margin: BTreeSet<Hash32> = BTreeSet::new();
         let mut batch_offer_borrows: BTreeMap<Hash32, u64> = BTreeMap::new();
+        let mut batch_syn_sub_quote: BTreeMap<(Hash32, AssetId), u128> = BTreeMap::new();
+        let mut batch_syn_sub_shares: BTreeMap<Hash32, u128> = BTreeMap::new();
+        let mut seen_syn_sub_tokens: BTreeSet<Hash32> = BTreeSet::new();
         let mut batch_syn_redeem_quote: BTreeMap<(Hash32, AssetId), u128> = BTreeMap::new();
         let mut batch_syn_redeem_shares: BTreeMap<Hash32, u128> = BTreeMap::new();
+        let mut seen_syn_redeem_tokens: BTreeSet<Hash32> = BTreeSet::new();
         let mut batch_migrated: BTreeMap<AssetId, u128> = BTreeMap::new();
 
         for flow in &tx.body.external_flows {
@@ -1467,7 +1493,38 @@ impl PqShieldedPool {
                         return Err(PqPoolError::BalanceMismatch);
                     }
                 }
-                ExternalValueFlow::SyndicateSubscribe { .. } => {}
+                ExternalValueFlow::SyndicateSubscribe {
+                    token_id_hash,
+                    quote_asset_id,
+                    quote_amount,
+                    share_amount,
+                    ..
+                } => {
+                    seen_syn_sub_tokens.insert(*token_id_hash);
+                    let key = (*token_id_hash, *quote_asset_id);
+                    let cur_q = self.syndicate_treasuries.get(&key).copied().unwrap_or(0);
+                    let cur_s = self
+                        .syndicate_shares_minted
+                        .get(token_id_hash)
+                        .copied()
+                        .unwrap_or(0);
+                    let sub_q = batch_syn_sub_quote.entry(key).or_default();
+                    let next_q = sub_q
+                        .checked_add(*quote_amount as u128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                    let sub_s = batch_syn_sub_shares.entry(*token_id_hash).or_default();
+                    let next_s = sub_s
+                        .checked_add(*share_amount as u128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
+                    if cur_s > 0 {
+                        // Prevent multi-asset junk collateral dilution and sub-NAV share dilution.
+                        if cur_q == 0 || !mul_le_mul_u128(next_s, cur_q, next_q, cur_s) {
+                            return Err(PqPoolError::BalanceMismatch);
+                        }
+                    }
+                    *sub_q = next_q;
+                    *sub_s = next_s;
+                }
                 ExternalValueFlow::SyndicateRedeem {
                     token_id_hash,
                     share_amount,
@@ -1475,29 +1532,52 @@ impl PqShieldedPool {
                     quote_amount,
                     ..
                 } => {
+                    seen_syn_redeem_tokens.insert(*token_id_hash);
                     let key = (*token_id_hash, *quote_asset_id);
                     let cur_q = self.syndicate_treasuries.get(&key).copied().unwrap_or(0);
                     let req_q = batch_syn_redeem_quote.entry(key).or_default();
-                    let next_q = req_q.saturating_add(*quote_amount as u128);
+                    let next_q = req_q
+                        .checked_add(*quote_amount as u128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
                     if next_q > cur_q {
                         return Err(PqPoolError::BalanceMismatch);
                     }
-                    *req_q = next_q;
-
                     let cur_s = self
                         .syndicate_shares_minted
                         .get(token_id_hash)
                         .copied()
                         .unwrap_or(0);
                     let req_s = batch_syn_redeem_shares.entry(*token_id_hash).or_default();
-                    let next_s = req_s.saturating_add(*share_amount as u128);
+                    let next_s = req_s
+                        .checked_add(*share_amount as u128)
+                        .ok_or(PqPoolError::BalanceMismatch)?;
                     if next_s > cur_s {
                         return Err(PqPoolError::BalanceMismatch);
                     }
+                    // Strict pro-rata NAV bound: `next_q / cur_q <= next_s / cur_s`.
+                    if cur_s == 0 || cur_q == 0 || !mul_le_mul_u128(next_q, cur_s, next_s, cur_q) {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                    *req_q = next_q;
                     *req_s = next_s;
                 }
                 _ => {}
             }
+        }
+        // Prevent same-tx loan cancellation + borrowing on the same offer_id.
+        for offer_id in &seen_cancelled_loans {
+            if batch_offer_borrows.contains_key(offer_id) {
+                return Err(PqPoolError::ConstraintUnsatisfied(
+                    "cannot cancel and borrow from the same loan offer in one transaction".into(),
+                ));
+            }
+        }
+        // Prevent same-tx subscribe + redeem arbitrage on the same syndicate token.
+        if seen_syn_sub_tokens
+            .iter()
+            .any(|t| seen_syn_redeem_tokens.contains(t))
+        {
+            return Err(PqPoolError::BalanceMismatch);
         }
         // compute flows: checked in order against a scratch copy, so one tx can e.g. register a
         // provider and its first SKU; committed below together with the rest of the tx
@@ -1927,16 +2007,21 @@ impl PqShieldedPool {
     ) -> Result<u64, PqPoolError> {
         let key = (channel_id.to_string(), packet_seq);
         if is_refund {
-            if !self.ibcv1_refunded_packets.insert(key) {
+            if self.ibcv1_refunded_packets.contains(&key) {
                 return Err(PqPoolError::DuplicateIbcPacket);
             }
-        } else if !self.ibcv1_received_packets.insert(key) {
+        } else if self.ibcv1_received_packets.contains(&key) {
             return Err(PqPoolError::DuplicateIbcPacket);
         }
         let pos = self
             .state_tree
             .try_insert(note_commitment)
             .ok_or(PqPoolError::TreeFull)?;
+        if is_refund {
+            self.ibcv1_refunded_packets.insert(key);
+        } else {
+            self.ibcv1_received_packets.insert(key);
+        }
         self.record_anchor(self.state_tree.root());
         Ok(pos)
     }

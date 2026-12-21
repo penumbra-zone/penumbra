@@ -249,6 +249,16 @@ impl Gf32ShamirVault {
 
         let new_t = new_allocation.threshold;
         let new_n = new_allocation.total_shares;
+        if new_epoch <= self.epoch {
+            return Err(CustodyError::InvalidAllocation(
+                "reshare epoch must strictly advance".into(),
+            ));
+        }
+        if new_t == 0 || new_t > new_n {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "invalid GF(2^32) reshare threshold {new_t}/{new_n}"
+            )));
+        }
         let mut rng = OsRng;
 
         // Each dealer i deals 8 degree-(new_t - 1) polynomials with constant term λ_i(0) * share_i[w]
@@ -753,4 +763,42 @@ pub fn verify_quantum_recovery_hvzk(proof: &QuantumRecoveryProof) -> Result<f64,
         ));
     }
     Ok(t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::custody::StakeWeightedAllocation;
+
+    #[test]
+    fn reshare_dealerless_rejects_stale_epoch_and_invalid_threshold() {
+        let mk_alloc = |threshold: u32, total_shares: u32| StakeWeightedAllocation {
+            total_shares,
+            threshold,
+            validator_stakes: BTreeMap::new(),
+            validator_shares: BTreeMap::new(),
+            share_owner: BTreeMap::new(),
+        };
+        let alloc_ok = mk_alloc(2, 3);
+        let sk = [0x5Au8; 32];
+        let vault = Gf32ShamirVault::split_secret(5, &sk, &alloc_ok).expect("split");
+
+        // Stale or equal epoch MUST fail.
+        assert!(vault.reshare_dealerless(5, &alloc_ok, &[1, 2]).is_err());
+        assert!(vault.reshare_dealerless(4, &alloc_ok, &[1, 2]).is_err());
+
+        // Zero threshold MUST fail.
+        let alloc_zero = mk_alloc(0, 3);
+        assert!(vault.reshare_dealerless(6, &alloc_zero, &[1, 2]).is_err());
+
+        // Threshold > total_shares MUST fail.
+        let alloc_over = mk_alloc(4, 3);
+        assert!(vault.reshare_dealerless(6, &alloc_over, &[1, 2]).is_err());
+
+        // Valid strictly advancing reshare MUST preserve exact secret.
+        let alloc_next = mk_alloc(2, 4);
+        let next = vault.reshare_dealerless(6, &alloc_next, &[1, 3]).expect("reshare");
+        assert_eq!(next.epoch, 6);
+        assert_eq!(next.reconstruct_from_shares(&[2, 4]).expect("reconstruct"), sk);
+    }
 }
