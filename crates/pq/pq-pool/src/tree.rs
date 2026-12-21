@@ -123,6 +123,106 @@ impl PqStateTree {
         self.try_insert(cm).expect("PqStateTree capacity (2^24) exceeded")
     }
 
+    /// Append a leaf to `self.leaves` and `self.nodes[0]` without recomputing upper levels.
+    /// Call [`Self::recompute_range`] once after pushing a block's leaves to hash only unique
+    /// dirty parents (and parallelize across cores).
+    pub fn push_leaf_deferred(&mut self, cm: NoteCommitment) -> Option<u64> {
+        let pos = self.leaves.len() as u64;
+        if pos >= MAX_TREE_LEAVES {
+            return None;
+        }
+        self.leaves.push(cm);
+        self.nodes[0].insert(pos, cm);
+        Some(pos)
+    }
+
+    /// Recompute only the unique dirty internal nodes covering leaf indices `[start_pos, len - 1]`.
+    pub fn recompute_range(&mut self, start_pos: u64) {
+        let len = self.leaves.len() as u64;
+        if start_pos >= len {
+            return;
+        }
+        let end_pos = len - 1;
+        for lvl in 0..TREE_DEPTH {
+            let p_start = start_pos >> (lvl + 1);
+            let p_end = end_pos >> (lvl + 1);
+            let count = (p_end - p_start + 1) as usize;
+            let mut pairs: Vec<(u64, Hash32, Hash32)> = Vec::with_capacity(count);
+            for p in p_start..=p_end {
+                let left = self.nodes[lvl]
+                    .get(&(p * 2))
+                    .copied()
+                    .unwrap_or(self.zeros[lvl]);
+                let right = self.nodes[lvl]
+                    .get(&(p * 2 + 1))
+                    .copied()
+                    .unwrap_or(self.zeros[lvl]);
+                pairs.push((p, left, right));
+            }
+            let hashed: Vec<(u64, Hash32)> = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if pairs.len() >= 16 {
+                        let n_workers = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .min(pairs.len() / 4)
+                            .max(1);
+                        if n_workers > 1 {
+                            let chunk_size = (pairs.len() + n_workers - 1) / n_workers;
+                            let mut out = Vec::with_capacity(pairs.len());
+                            std::thread::scope(|s| {
+                                let handles: Vec<_> = pairs
+                                    .chunks(chunk_size)
+                                    .map(|chunk| {
+                                        s.spawn(move || {
+                                            chunk
+                                                .iter()
+                                                .map(|&(p, l, r)| (p, hash_pair(&l, &r)))
+                                                .collect::<Vec<_>>()
+                                        })
+                                    })
+                                    .collect();
+                                for h in handles {
+                                    out.extend(h.join().expect("PqStateTree hash worker panicked"));
+                                }
+                            });
+                            out
+                        } else {
+                            pairs.iter().map(|&(p, l, r)| (p, hash_pair(&l, &r))).collect()
+                        }
+                    } else {
+                        pairs.iter().map(|&(p, l, r)| (p, hash_pair(&l, &r))).collect()
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    pairs.iter().map(|&(p, l, r)| (p, hash_pair(&l, &r))).collect()
+                }
+            };
+            for (p, h) in hashed {
+                self.nodes[lvl + 1].insert(p, h);
+            }
+        }
+    }
+
+    /// Insert a batch of leaf commitments, hashing each dirty internal node only once.
+    /// Returns the position of the first inserted leaf, or `None` if capacity would be exceeded.
+    pub fn try_insert_batch(&mut self, cms: &[NoteCommitment]) -> Option<u64> {
+        if (self.leaves.len() as u64)
+            .checked_add(cms.len() as u64)
+            .map_or(true, |n| n > MAX_TREE_LEAVES)
+        {
+            return None;
+        }
+        let first_pos = self.leaves.len() as u64;
+        for &cm in cms {
+            self.push_leaf_deferred(cm)?;
+        }
+        self.recompute_range(first_pos);
+        Some(first_pos)
+    }
+
     pub fn witness(&self, pos: u64) -> Option<MerklePath> {
         if pos >= self.leaves.len() as u64 {
             return None;

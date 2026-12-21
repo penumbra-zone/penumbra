@@ -918,14 +918,7 @@ impl PqShieldedPool {
         self.apply_tx_with_policy(tx, TxApplyPolicy::devnet())
     }
 
-    /// Verify and apply a `penumbra-2` transaction atomically under explicit `TxApplyPolicy`
-    /// (`TxApplyPolicy::mainnet()` rejects all public privileged mints, enforces unbonding maturity,
-    /// and checks recorded DEX batch swap outputs).
-    pub fn apply_tx_with_policy(
-        &mut self,
-        tx: &PqTransaction,
-        policy: TxApplyPolicy,
-    ) -> Result<TxVerifyMetrics, PqPoolError> {
+    fn check_tx_policy(&self, tx: &PqTransaction, policy: TxApplyPolicy) -> Result<(), PqPoolError> {
         if !policy.allow_privileged_mints && tx_contains_privileged_mint(tx) {
             return Err(PqPoolError::UnauthorizedPrivilegedMint);
         }
@@ -996,6 +989,97 @@ impl PqShieldedPool {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Verify and apply a `penumbra-2` transaction atomically under explicit `TxApplyPolicy`
+    /// (`TxApplyPolicy::mainnet()` rejects all public privileged mints, enforces unbonding maturity,
+    /// and checks recorded DEX batch swap outputs).
+    pub fn apply_tx_with_policy(
+        &mut self,
+        tx: &PqTransaction,
+        policy: TxApplyPolicy,
+    ) -> Result<TxVerifyMetrics, PqPoolError> {
+        self.check_tx_policy(tx, policy)?;
+        let metrics = verify_tx_independent_with_min_profile(
+            tx,
+            &self.valid_anchors,
+            self.min_security_profile,
+            |nf| self.nullifiers.contains_active(nf) || self.spent_canonical_nullifiers.contains(nf),
+        )?;
+        self.apply_tx_commit(tx, policy, metrics, false)
+    }
+
+    /// Commit a transaction whose cryptographic proof (`verify_tx_independent_with_min_profile`)
+    /// was already verified in parallel against a snapshot of `(valid_anchors, min_security_profile)`.
+    ///
+    /// Re-checks `min_security_profile`, `valid_anchors`, and within-tx + cross-tx nullifier
+    /// uniqueness sequentially before mutating any pool state.
+    pub fn apply_tx_preverified(
+        &mut self,
+        tx: &PqTransaction,
+        policy: TxApplyPolicy,
+        metrics: TxVerifyMetrics,
+    ) -> Result<TxVerifyMetrics, PqPoolError> {
+        if tx.body.profile < self.min_security_profile {
+            return Err(PqPoolError::SecurityProfileTooLow);
+        }
+        if !self.valid_anchors.contains(&tx.body.anchor_root) {
+            return Err(PqPoolError::UnknownAnchor);
+        }
+        let mut seen_nfs: BTreeSet<Hash32> = BTreeSet::new();
+        for nf in &tx.body.nullifiers {
+            if !seen_nfs.insert(*nf)
+                || self.nullifiers.contains_active(nf)
+                || self.spent_canonical_nullifiers.contains(nf)
+            {
+                return Err(PqPoolError::NullifierAlreadySpent);
+            }
+        }
+        self.apply_tx_commit(tx, policy, metrics, false)
+    }
+
+    /// Commit a preverified transaction while deferring `state_tree` internal-node hashing and
+    /// `record_anchor` until [`Self::flush_deferred_state_tree`] is called once per block.
+    pub fn apply_tx_preverified_deferred(
+        &mut self,
+        tx: &PqTransaction,
+        policy: TxApplyPolicy,
+        metrics: TxVerifyMetrics,
+    ) -> Result<TxVerifyMetrics, PqPoolError> {
+        if tx.body.profile < self.min_security_profile {
+            return Err(PqPoolError::SecurityProfileTooLow);
+        }
+        if !self.valid_anchors.contains(&tx.body.anchor_root) {
+            return Err(PqPoolError::UnknownAnchor);
+        }
+        let mut seen_nfs: BTreeSet<Hash32> = BTreeSet::new();
+        for nf in &tx.body.nullifiers {
+            if !seen_nfs.insert(*nf)
+                || self.nullifiers.contains_active(nf)
+                || self.spent_canonical_nullifiers.contains(nf)
+            {
+                return Err(PqPoolError::NullifierAlreadySpent);
+            }
+        }
+        self.apply_tx_commit(tx, policy, metrics, true)
+    }
+
+    /// Recompute deferred `state_tree` internal nodes starting from `start_pos` and record
+    /// the resulting end-of-block anchor root once (avoiding intra-block anchor eviction).
+    pub fn flush_deferred_state_tree(&mut self, start_pos: u64) {
+        self.state_tree.recompute_range(start_pos);
+        self.record_anchor(self.state_tree.root());
+    }
+
+    fn apply_tx_commit(
+        &mut self,
+        tx: &PqTransaction,
+        policy: TxApplyPolicy,
+        metrics: TxVerifyMetrics,
+        defer_tree: bool,
+    ) -> Result<TxVerifyMetrics, PqPoolError> {
+        self.check_tx_policy(tx, policy)?;
         // Guard state commitment tree capacity before mutating anything.
         if self
             .state_tree
@@ -1005,13 +1089,6 @@ impl PqShieldedPool {
         {
             return Err(PqPoolError::TreeFull);
         }
-
-        let metrics = verify_tx_independent_with_min_profile(
-            tx,
-            &self.valid_anchors,
-            self.min_security_profile,
-            |nf| self.nullifiers.contains_active(nf) || self.spent_canonical_nullifiers.contains(nf),
-        )?;
 
         // Atomic pre-commit validation across ALL flows (blocks cross-tx AND within-tx replay/cap bypass!)
         let mut seen_p1_nfs: BTreeSet<Hash32> = BTreeSet::new();
@@ -1449,7 +1526,11 @@ impl PqShieldedPool {
             self.spent_canonical_nullifiers.insert(nf);
         }
         for &cm in &tx.body.output_commitments {
-            let _ = self.state_tree.try_insert(cm);
+            if defer_tree {
+                let _ = self.state_tree.push_leaf_deferred(cm);
+            } else {
+                let _ = self.state_tree.try_insert(cm);
+            }
         }
         for flow in &tx.body.external_flows {
             match flow {
@@ -1816,7 +1897,9 @@ impl PqShieldedPool {
                 _ => {}
             }
         }
-        self.record_anchor(self.state_tree.root());
+        if !defer_tree {
+            self.record_anchor(self.state_tree.root());
+        }
         Ok(metrics)
     }
 

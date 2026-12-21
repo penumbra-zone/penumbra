@@ -1486,4 +1486,191 @@ mod tests {
         assert!(!pool.da_pins.active.contains_key(&blob_hash));
         assert_eq!(pool.da_pins.total_locked_deposit_uum, 0);
     }
+
+    #[test]
+    fn parallel_preverified_batch_blocks_double_spend_and_matches_serial() {
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0x41u8; 32]);
+        let bob = PqSpendKey::from_seed([0x42u8; 32]);
+        let prover = PqTxProver::new();
+
+        let mut base = PqShieldedPool::new();
+        let n1 = PqNote::new(um, 1_000, alice.address(0), [1u8; 32]);
+        let n2 = PqNote::new(um, 2_000, alice.address(1), [2u8; 32]);
+        let p1 = base.state_tree.insert(n1.commitment());
+        let p2 = base.state_tree.insert(n2.commitment());
+        base.valid_anchors.insert(base.state_tree.root());
+
+        let (tx1, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: n1.clone(), position: p1 }],
+                    outputs: vec![PqNote::new(um, 1_000, bob.address(0), [11u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![],
+                },
+                &base.state_tree,
+                &alice,
+            )
+            .unwrap();
+        let (tx2, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: n2, position: p2 }],
+                    outputs: vec![PqNote::new(um, 2_000, bob.address(1), [12u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![],
+                },
+                &base.state_tree,
+                &alice,
+            )
+            .unwrap();
+        let (tx1_dup, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: n1, position: p1 }],
+                    outputs: vec![PqNote::new(um, 1_000, bob.address(2), [13u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![],
+                },
+                &base.state_tree,
+                &alice,
+            )
+            .unwrap();
+
+        let mut serial_pool = base.clone();
+        serial_pool.apply_tx_with_policy(&tx1, TxApplyPolicy::mainnet()).unwrap();
+        serial_pool.apply_tx_with_policy(&tx2, TxApplyPolicy::mainnet()).unwrap();
+
+        let mut par_pool = base;
+        let anchors = par_pool.valid_anchors.clone();
+        let min_prof = par_pool.min_security_profile;
+        let m1 = verify_tx_independent_with_min_profile(&tx1, &anchors, min_prof, |_| false).unwrap();
+        let m2 = verify_tx_independent_with_min_profile(&tx2, &anchors, min_prof, |_| false).unwrap();
+        let mdup = verify_tx_independent_with_min_profile(&tx1_dup, &anchors, min_prof, |_| false).unwrap();
+
+        par_pool.apply_tx_preverified(&tx1, TxApplyPolicy::mainnet(), m1).unwrap();
+        par_pool.apply_tx_preverified(&tx2, TxApplyPolicy::mainnet(), m2).unwrap();
+        assert_eq!(par_pool.state_commitment(), serial_pool.state_commitment());
+
+        // Double-spend of n1 MUST be rejected sequentially even after independent verification passed.
+        assert!(matches!(
+            par_pool.apply_tx_preverified(&tx1_dup, TxApplyPolicy::mainnet(), mdup),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+    }
+
+    #[test]
+    fn pq_state_tree_batch_matches_serial_insert() {
+        let cms: Vec<Hash32> = (0u64..250)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[..8].copy_from_slice(&i.to_le_bytes());
+                h[31] = 0x5a;
+                h
+            })
+            .collect();
+
+        let mut tree_serial = PqStateTree::new();
+        for &cm in &cms {
+            tree_serial.try_insert(cm).unwrap();
+        }
+
+        let mut tree_batch = PqStateTree::new();
+        assert_eq!(tree_batch.try_insert_batch(&cms[..1]), Some(0));
+        assert_eq!(tree_batch.try_insert_batch(&cms[1..58]), Some(1));
+        assert_eq!(tree_batch.try_insert_batch(&cms[58..]), Some(58));
+
+        assert_eq!(tree_serial.len(), tree_batch.len());
+        assert_eq!(tree_serial.root(), tree_batch.root());
+        for pos in [0u64, 1, 57, 58, 127, 128, 249] {
+            assert_eq!(
+                tree_serial.witness(pos),
+                tree_batch.witness(pos),
+                "witness mismatch at pos {pos}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_preverified_batch_matches_serial_root_and_blocks_double_spend() {
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0x51u8; 32]);
+        let bob = PqSpendKey::from_seed([0x52u8; 32]);
+        let prover = PqTxProver::new();
+
+        let mut base = PqShieldedPool::new();
+        let n1 = PqNote::new(um, 1_000, alice.address(0), [21u8; 32]);
+        let n2 = PqNote::new(um, 2_000, alice.address(1), [22u8; 32]);
+        let p1 = base.state_tree.insert(n1.commitment());
+        let p2 = base.state_tree.insert(n2.commitment());
+        base.valid_anchors.insert(base.state_tree.root());
+
+        let (tx1, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: n1.clone(), position: p1 }],
+                    outputs: vec![PqNote::new(um, 1_000, bob.address(0), [31u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![],
+                },
+                &base.state_tree,
+                &alice,
+            )
+            .unwrap();
+        let (tx2, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: n2, position: p2 }],
+                    outputs: vec![PqNote::new(um, 2_000, bob.address(1), [32u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![],
+                },
+                &base.state_tree,
+                &alice,
+            )
+            .unwrap();
+        let (tx1_dup, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan { note: n1, position: p1 }],
+                    outputs: vec![PqNote::new(um, 1_000, bob.address(2), [33u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![],
+                },
+                &base.state_tree,
+                &alice,
+            )
+            .unwrap();
+
+        let mut serial_pool = base.clone();
+        serial_pool.apply_tx_with_policy(&tx1, TxApplyPolicy::mainnet()).unwrap();
+        serial_pool.apply_tx_with_policy(&tx2, TxApplyPolicy::mainnet()).unwrap();
+
+        let mut def_pool = base;
+        let anchors = def_pool.valid_anchors.clone();
+        let min_prof = def_pool.min_security_profile;
+        let m1 = verify_tx_independent_with_min_profile(&tx1, &anchors, min_prof, |_| false).unwrap();
+        let m2 = verify_tx_independent_with_min_profile(&tx2, &anchors, min_prof, |_| false).unwrap();
+        let mdup = verify_tx_independent_with_min_profile(&tx1_dup, &anchors, min_prof, |_| false).unwrap();
+
+        let start_pos = def_pool.state_tree.len();
+        def_pool.apply_tx_preverified_deferred(&tx1, TxApplyPolicy::mainnet(), m1).unwrap();
+        def_pool.apply_tx_preverified_deferred(&tx2, TxApplyPolicy::mainnet(), m2).unwrap();
+        assert!(matches!(
+            def_pool.apply_tx_preverified_deferred(&tx1_dup, TxApplyPolicy::mainnet(), mdup),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+        def_pool.flush_deferred_state_tree(start_pos);
+
+        assert_eq!(def_pool.state_tree.root(), serial_pool.state_tree.root());
+        assert_eq!(def_pool.state_commitment(), serial_pool.state_commitment());
+        assert!(def_pool.valid_anchors.contains(&def_pool.state_tree.root()));
+    }
 }

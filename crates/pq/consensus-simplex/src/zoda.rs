@@ -171,28 +171,78 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
     let sys_points: Vec<BinaryElem32> = (0..cfg.k).map(eval_point).collect();
     let mut raw_shards: Vec<Vec<u32>> = Vec::with_capacity(cfg.n);
 
-    for i in 0..cfg.n {
-        if i < cfg.k {
-            raw_shards.push(data_rows[i].iter().map(|e| e.poly().value()).collect());
-        } else {
-            let w = lagrange_weights(&sys_points, eval_point(i));
-            let mut out = vec![0u32; shard_words];
-            for col in 0..shard_words {
-                let mut acc = BinaryElem32::zero();
-                for j in 0..cfg.k {
-                    acc = acc.add(&w[j].mul(&data_rows[j][col]));
-                }
-                out[col] = acc.poly().value();
-            }
-            raw_shards.push(out);
-        }
+    // Systematic shards (0..k): direct copy
+    for row in &data_rows {
+        raw_shards.push(row.iter().map(|e| e.poly().value()).collect());
     }
 
-    let leaves: Vec<Hash32> = raw_shards
-        .iter()
-        .enumerate()
-        .map(|(i, words)| shard_leaf_hash(i, original_len, cfg.k, cfg.n, words))
-        .collect();
+    // Parity shards (k..n): parallelize across shards AND column chunks on large blocks
+    let n_parity = cfg.n - cfg.k;
+    if n_parity > 0 {
+        let weights: Vec<Vec<BinaryElem32>> = (cfg.k..cfg.n)
+            .map(|i| lagrange_weights(&sys_points, eval_point(i)))
+            .collect();
+        let mut parity_shards: Vec<Vec<u32>> = vec![vec![0u32; shard_words]; n_parity];
+        if shard_words >= 4096 {
+            let n_cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .max(1);
+            let chunks_per_shard = (n_cores / n_parity).max(1);
+            let chunk_cols = shard_words.div_ceil(chunks_per_shard);
+            let data_ref = &data_rows;
+            std::thread::scope(|s| {
+                for (p_idx, out) in parity_shards.iter_mut().enumerate() {
+                    let w = &weights[p_idx];
+                    for (c_idx, slice) in out.chunks_mut(chunk_cols).enumerate() {
+                        let col_start = c_idx * chunk_cols;
+                        s.spawn(move || {
+                            for (offset, dst) in slice.iter_mut().enumerate() {
+                                let col = col_start + offset;
+                                let mut acc = BinaryElem32::zero();
+                                for j in 0..cfg.k {
+                                    acc = acc.add(&w[j].mul(&data_ref[j][col]));
+                                }
+                                *dst = acc.poly().value();
+                            }
+                        });
+                    }
+                }
+            });
+        } else {
+            for (p_idx, out) in parity_shards.iter_mut().enumerate() {
+                let w = &weights[p_idx];
+                for (col, dst) in out.iter_mut().enumerate() {
+                    let mut acc = BinaryElem32::zero();
+                    for j in 0..cfg.k {
+                        acc = acc.add(&w[j].mul(&data_rows[j][col]));
+                    }
+                    *dst = acc.poly().value();
+                }
+            }
+        }
+        raw_shards.extend(parity_shards);
+    }
+
+    let leaves: Vec<Hash32> = if shard_words >= 4096 {
+        let mut out = vec![[0u8; 32]; cfg.n];
+        let shards_ref = &raw_shards;
+        std::thread::scope(|s| {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let words = &shards_ref[i];
+                s.spawn(move || {
+                    *dst = shard_leaf_hash(i, original_len, cfg.k, cfg.n, words);
+                });
+            }
+        });
+        out
+    } else {
+        raw_shards
+            .iter()
+            .enumerate()
+            .map(|(i, words)| shard_leaf_hash(i, original_len, cfg.k, cfg.n, words))
+            .collect()
+    };
     let (zoda_root, proofs) = build_shard_merkle(&leaves);
 
     let shards = raw_shards

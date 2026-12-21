@@ -25,7 +25,8 @@
 //! 4. **Ligerito commitment & recursive openings:** blinded by `ZkLayout`'s `q` blinding rows and
 //!    `8` blinding columns.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 use ligerito::{
     admit, max_proof_bytes_for_config, proof_to_bytes,
@@ -269,18 +270,37 @@ fn total_private_limbs(
     eval_limbs + 4 * (n_wit + BLIND_VARS + 3 * m)
 }
 
+type LayoutCacheKey = (usize, usize, usize, u32);
+type LayoutCacheVal = Option<(u32, ligerito::VerifierConfig, ZkLayout)>;
+const LAYOUT_CACHE_MAX: usize = 4096;
+
 fn select_layout(
     n_wit: usize,
     m: usize,
     queries: usize,
     grind_bits: u32,
 ) -> Option<(u32, ligerito::VerifierConfig, ZkLayout)> {
-    (MIN_LOG..=MAX_LOG).find_map(|log| {
+    static LAYOUT_CACHE: OnceLock<RwLock<HashMap<LayoutCacheKey, LayoutCacheVal>>> =
+        OnceLock::new();
+    let key = (n_wit, m, queries, grind_bits);
+    let cache = LAYOUT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let val = (MIN_LOG..=MAX_LOG).find_map(|log| {
         let vcfg = vcfg_for(log, queries);
         let layout = ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, grind_bits).ok()?;
         let needed = total_private_limbs(&vcfg, &layout, n_wit, m);
         (layout.private_capacity() >= needed).then_some((log, vcfg, layout))
-    })
+    });
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() < LAYOUT_CACHE_MAX {
+            guard.insert(key, val.clone());
+        }
+    }
+    val
 }
 
 fn init_transcript(

@@ -2,7 +2,7 @@
 //! + `penumbra-2` PQ shielded pool) driven directly by our 7-validator PQ Simplex BFT + ZODA DA
 //! + 5-of-7 `frostito` custody engine — **ZERO Go CometBFT required**.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -28,6 +28,7 @@ use penumbra_consensus_simplex::{
     FrostCustodySignature, GovernanceAction, LaunchedToken, OnChainRegistry,
     OnChainRegistrySnapshot, OwnershipTierProof, ReplicatedP2pConfig, SimplexBlockHeader,
     SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation, TieredSyndicateChat,
+    effective_max_block_pq_bytes, effective_max_block_pq_txs,
     TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee,
     ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, EPOCH_UPPER_DEPTH, RESERVED_TICKERS,
     SEAT_ALICE, SEAT_BOB, BuyListingReceipt, CreateListingParams, EncryptedListing,
@@ -1015,9 +1016,125 @@ fn persist_pq_pool_fsync(path: &std::path::Path, bytes: &[u8]) {
     }
 }
 
+const PREVERIFY_CACHE_CAP: usize = 4096;
+/// Default blocks per Tachyon epoch rollover (~1 hour @ 2 s slot).
+/// Override via `PENUMBRA_PQ_EPOCH_BLOCKS` (e.g., lower values for pruning drills, higher on mainnet).
+pub const DEFAULT_PQ_EPOCH_BLOCKS: u64 = 1800;
+const DEFAULT_FAUCET_RPM: usize = 30;
+const DEFAULT_SUBMIT_TX_RPS: usize = 256;
+
+pub(crate) fn effective_pq_epoch_blocks() -> u64 {
+    std::env::var("PENUMBRA_PQ_EPOCH_BLOCKS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PQ_EPOCH_BLOCKS)
+        .max(1)
+}
+
+fn env_usize_or(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+struct SlidingWindowLimiter {
+    hits: Mutex<VecDeque<Instant>>,
+    window: Duration,
+    max_requests: usize,
+}
+
+impl SlidingWindowLimiter {
+    fn new(max_requests: usize, window: Duration) -> Self {
+        Self {
+            hits: Mutex::new(VecDeque::with_capacity(max_requests.min(1024))),
+            window,
+            max_requests,
+        }
+    }
+
+    fn allow(&self) -> bool {
+        if self.max_requests == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let mut q = match self.hits.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= self.window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= self.max_requests {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
+
+struct PreverifiedEntry {
+    tx: PqTransaction,
+    metrics: penumbra_pq_pool::TxVerifyMetrics,
+    verified_min_profile: penumbra_pq_pool::SecurityProfile,
+}
+
+struct PreverifyCache {
+    entries: HashMap<Hash32, PreverifiedEntry>,
+    order: VecDeque<Hash32>,
+    cap: usize,
+}
+
+impl PreverifyCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(cap.min(1024)),
+            order: VecDeque::with_capacity(cap.min(1024)),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, key: Hash32, entry: PreverifiedEntry) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, entry);
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, entry);
+    }
+
+    fn take_if_valid(
+        &mut self,
+        key: &Hash32,
+        anchors: &std::collections::BTreeSet<Hash32>,
+        min_profile: penumbra_pq_pool::SecurityProfile,
+    ) -> Option<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics)> {
+        let entry = self.entries.remove(key)?;
+        if entry.verified_min_profile >= min_profile && anchors.contains(&entry.tx.body.anchor_root) {
+            Some((entry.tx, entry.metrics))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PqHttpState {
     bridge: Arc<Mutex<PqBridgeState>>,
+    preverify_cache: Arc<Mutex<PreverifyCache>>,
+    faucet_limiter: Arc<SlidingWindowLimiter>,
+    submit_tx_limiter: Arc<SlidingWindowLimiter>,
     zcash_vault: Option<Arc<Mutex<crate::zcash_scanner::ZcashVaultRuntime>>>,
     custody_rpc_url: Option<String>,
     custody_rpc_token: Option<String>,
@@ -1456,6 +1573,9 @@ async fn handle_pq_status(
         last_finalize_bytes: g.last_finalize_bytes,
         last_block_ms: g.last_block_ms,
         slot_ms: g.slot_ms,
+        max_block_pq_txs: effective_max_block_pq_txs(),
+        max_block_pq_bytes: effective_max_block_pq_bytes(),
+        pq_epoch_blocks: effective_pq_epoch_blocks(),
         last_block_time_ms: g.last_block_time_ms,
         last_block_tx_count: g.last_block_tx_count,
         nullified_slots: g.nullified_slots,
@@ -1501,6 +1621,21 @@ async fn handle_pq_submit_tx(
     State(st): State<PqHttpState>,
     Json(req): Json<PqSubmitTxRequest>,
 ) -> Json<PqSubmitTxResponse> {
+    if !st.submit_tx_limiter.allow() {
+        return Json(PqSubmitTxResponse {
+            ok: false,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            first_output_pos: 0,
+            output_count: 0,
+            block_ms: 0.0,
+            zoda_root: String::new(),
+            notarize_bytes: 0,
+            finalize_bytes: 0,
+            error: Some("submit_tx rate limit exceeded; retry shortly".to_string()),
+        });
+    }
     let tx_bytes = match hex::decode(req.tx_hex.trim()) {
         Ok(b) => b,
         Err(e) => {
@@ -1519,6 +1654,89 @@ async fn handle_pq_submit_tx(
             });
         }
     };
+    if tx_bytes.len() > 512 * 1024 {
+        return Json(PqSubmitTxResponse {
+            ok: false,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            first_output_pos: 0,
+            output_count: 0,
+            block_ms: 0.0,
+            zoda_root: String::new(),
+            notarize_bytes: 0,
+            finalize_bytes: 0,
+            error: Some("PQ transaction exceeds 512 KB byte cap".to_string()),
+        });
+    }
+    // CheckTx mempool pre-verification: spread Ligerito verification smoothly across the slot
+    // and reject invalid/forged proofs at the edge before entering the mempool.
+    let (snap_anchors, snap_min_profile) = match st.bridge.lock() {
+        Ok(g) => (g.pool.valid_anchors.clone(), g.pool.min_security_profile),
+        Err(_) => (
+            std::collections::BTreeSet::new(),
+            penumbra_pq_pool::SecurityProfile::Classical100,
+        ),
+    };
+    let preverify_key = blake3_hash(b"penumbra2-pq-preverify", &tx_bytes);
+    let tx_bytes_check = tx_bytes.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        let tx = postcard::from_bytes::<PqTransaction>(&tx_bytes_check)
+            .map_err(|e| format!("decode PqTransaction: {e:?}"))?;
+        let metrics = penumbra_pq_pool::verify_tx_independent_with_min_profile(
+            &tx,
+            &snap_anchors,
+            snap_min_profile,
+            |_| false,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok::<_, String>((tx, metrics))
+    })
+    .await;
+    match verify_res {
+        Ok(Ok((tx, metrics))) => {
+            if let Ok(mut cache) = st.preverify_cache.lock() {
+                cache.insert(
+                    preverify_key,
+                    PreverifiedEntry {
+                        tx,
+                        metrics,
+                        verified_min_profile: snap_min_profile,
+                    },
+                );
+            }
+        }
+        Ok(Err(e)) => {
+            return Json(PqSubmitTxResponse {
+                ok: false,
+                height: 0,
+                view: 0,
+                epoch: 0,
+                first_output_pos: 0,
+                output_count: 0,
+                block_ms: 0.0,
+                zoda_root: String::new(),
+                notarize_bytes: 0,
+                finalize_bytes: 0,
+                error: Some(e),
+            });
+        }
+        Err(e) => {
+            return Json(PqSubmitTxResponse {
+                ok: false,
+                height: 0,
+                view: 0,
+                epoch: 0,
+                first_output_pos: 0,
+                output_count: 0,
+                block_ms: 0.0,
+                zoda_root: String::new(),
+                notarize_bytes: 0,
+                finalize_bytes: 0,
+                error: Some(format!("preverify join error: {e}")),
+            });
+        }
+    }
     let (reply_tx, reply_rx) = oneshot::channel();
     if st
         .pq_submit
@@ -2678,6 +2896,12 @@ async fn handle_testnet_faucet(
     State(st): State<PqHttpState>,
     Json(req): Json<FaucetRequest>,
 ) -> std::result::Result<Json<FaucetResponse>, (StatusCode, String)> {
+    if !st.faucet_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "faucet rate limit exceeded; try again shortly".to_string(),
+        ));
+    }
     let addr_str = req.address.trim().to_string();
     let address: SdkAddress = addr_str.parse().map_err(|e| {
         (
@@ -5427,14 +5651,16 @@ async fn handle_ibc_v1_reset_breaker(
 
 async fn handle_ibc_v1_signed_header(
     State(st): State<PqHttpState>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> std::result::Result<Json<SimplexSignedHeaderDto>, StatusCode> {
+    let height = params.get("height").and_then(|s| s.parse::<u64>().ok());
     let g = st
         .bridge
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let dto = g
         .tm_bridge
-        .signed_header_dto(None)
+        .signed_header_dto(height)
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(dto))
 }
@@ -6299,10 +6525,19 @@ pub async fn run_simplex_node(
     // sidecar postcard files ONLY when upgrading an older data_dir that has no JMT snapshot yet.
     use cnidarium::StateRead as _;
     let jmt_snap = storage.latest_snapshot();
-    let jmt_pool_bytes = jmt_snap.get_raw("pq_pool/snapshot").await.ok().flatten();
+    let jmt_pool_bytes = match jmt_snap.nonverifiable_get_raw(b"pq_pool/snapshot").await.ok().flatten() {
+        Some(b) => Some(b),
+        None => jmt_snap.get_raw("pq_pool/snapshot").await.ok().flatten(),
+    };
     let jmt_root_bytes = jmt_snap.get_raw("pq_pool/state_root").await.ok().flatten();
-    let jmt_compute_bytes = jmt_snap.get_raw("pq_pool/compute_snapshot").await.ok().flatten();
-    let jmt_da_pins_bytes = jmt_snap.get_raw("pq_pool/da_pins_snapshot").await.ok().flatten();
+    let jmt_compute_bytes = match jmt_snap.nonverifiable_get_raw(b"pq_pool/compute_snapshot").await.ok().flatten() {
+        Some(b) => Some(b),
+        None => jmt_snap.get_raw("pq_pool/compute_snapshot").await.ok().flatten(),
+    };
+    let jmt_da_pins_bytes = match jmt_snap.nonverifiable_get_raw(b"pq_pool/da_pins_snapshot").await.ok().flatten() {
+        Some(b) => Some(b),
+        None => jmt_snap.get_raw("pq_pool/da_pins_snapshot").await.ok().flatten(),
+    };
     let mut pq_pool = if let Some(bytes) = jmt_pool_bytes {
         let restored = PqShieldedPool::from_postcard_compat(&bytes)
             .ok_or_else(|| anyhow!("corrupt Cnidarium pq_pool/snapshot"))?;
@@ -7360,6 +7595,28 @@ pub async fn run_simplex_node(
     }));
 
     // Spawn the Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
+    let preverify_cache = Arc::new(Mutex::new(PreverifyCache::new(PREVERIFY_CACHE_CAP)));
+    let preverify_cache_for_http = preverify_cache.clone();
+    let driver_preverify_cache = preverify_cache;
+    // Dedicated FIFO background writer for legacy sidecar postcard snapshots (removes fsync from block reply path).
+    let (sidecar_tx, mut sidecar_rx) =
+        mpsc::unbounded_channel::<(Option<Vec<u8>>, Option<Vec<u8>>)>();
+    let sidecar_compute_path = compute_state_path.clone();
+    let sidecar_pq_path = pq_state_path.clone();
+    std::thread::Builder::new()
+        .name("pq-sidecar-persist".into())
+        .spawn(move || {
+            while let Some((compute_bytes, pool_bytes)) = sidecar_rx.blocking_recv() {
+                // compute market first: a crash between writes leaves the market at least as new as the pool
+                if let Some(bytes) = compute_bytes {
+                    persist_pq_pool_fsync(&sidecar_compute_path, &bytes);
+                }
+                if let Some(bytes) = pool_bytes {
+                    persist_pq_pool_fsync(&sidecar_pq_path, &bytes);
+                }
+            }
+        })
+        .expect("spawn pq-sidecar-persist thread");
     let replicated_handle_for_http = replicated_driver.as_ref().map(|(h, _)| h.clone());
     let driver_storage = storage.clone();
     let driver_proxy = proxy_state.clone();
@@ -7375,6 +7632,7 @@ pub async fn run_simplex_node(
         let mut last_slot_time_ms: u64 = 0;
         let mut tick = tokio::time::interval(Duration::from_millis(slot_ms.max(200)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pq_overflow: VecDeque<PendingPqTx> = VecDeque::new();
         let mut p2p_v1_waiters: HashMap<Hash32, Vec<oneshot::Sender<Result<(), String>>>> =
             HashMap::new();
         let mut p2p_pq_waiters: HashMap<
@@ -7508,9 +7766,26 @@ pub async fn run_simplex_node(
                 while let Ok(item) = v1_tx_rx.try_recv() {
                     v1_batch.push(item);
                 }
+                let max_pq_txs = effective_max_block_pq_txs();
+                let max_pq_bytes = effective_max_block_pq_bytes();
                 let mut pq_batch = Vec::new();
-                while let Ok(item) = pq_tx_rx.try_recv() {
-                    pq_batch.push((item.tx_bytes, item.encrypted_memos, Some(item.reply)));
+                let mut pq_batch_bytes = 0usize;
+                while pq_batch.len() < max_pq_txs {
+                    let next_item = match pq_overflow.pop_front() {
+                        Some(item) => item,
+                        None => match pq_tx_rx.try_recv() {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        },
+                    };
+                    if !pq_batch.is_empty()
+                        && pq_batch_bytes.saturating_add(next_item.tx_bytes.len()) > max_pq_bytes
+                    {
+                        pq_overflow.push_front(next_item);
+                        break;
+                    }
+                    pq_batch_bytes = pq_batch_bytes.saturating_add(next_item.tx_bytes.len());
+                    pq_batch.push((next_item.tx_bytes, next_item.encrypted_memos, Some(next_item.reply)));
                 }
                 let mut faucet_batch = Vec::new();
                 while let Ok(item) = faucet_rx.try_recv() {
@@ -7642,37 +7917,144 @@ pub async fn run_simplex_node(
                     .map(|p| p.pq_public_bridge_mints_frozen)
                     .unwrap_or(false)
             };
-            // 2. Execute penumbra-2 PQ transactions (Ligerito HVZK + 272 B WOTS+C) & route PQ swaps into real DEX!
+            // 2. Execute penumbra-2 PQ transactions (CheckTx preverify cache + parallel verify for misses)
+            let n_pq_batch = pq_batch.len();
+            let t_verify_par = Instant::now();
+            let mut verify_cache_hits = 0usize;
+            let preverified: Vec<Result<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics), String>> =
+                if n_pq_batch == 0 {
+                    Vec::new()
+                } else {
+                    let (snap_anchors, snap_min_profile) = match driver_bridge.lock() {
+                        Ok(g) => (g.pool.valid_anchors.clone(), g.pool.min_security_profile),
+                        Err(_) => (std::collections::BTreeSet::new(), penumbra_pq_pool::SecurityProfile::Classical100),
+                    };
+                    let mut slots: Vec<Option<Result<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics), String>>> =
+                        (0..n_pq_batch).map(|_| None).collect();
+                    let mut misses: Vec<(usize, Vec<u8>)> = Vec::new();
+                    {
+                        let mut cache_guard = driver_preverify_cache.lock().ok();
+                        for (idx, (bytes, _, _)) in pq_batch.iter().enumerate() {
+                            let key = blake3_hash(b"penumbra2-pq-preverify", bytes);
+                            let hit = cache_guard
+                                .as_mut()
+                                .and_then(|c| c.take_if_valid(&key, &snap_anchors, snap_min_profile));
+                            if let Some(val) = hit {
+                                verify_cache_hits += 1;
+                                slots[idx] = Some(Ok(val));
+                            } else {
+                                misses.push((idx, bytes.clone()));
+                            }
+                        }
+                    }
+                    if !misses.is_empty() {
+                        let n_workers = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .min(misses.len())
+                            .max(1);
+                        let miss_results: Vec<(usize, Result<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics), String>)> =
+                            tokio::task::spawn_blocking(move || {
+                                let chunk_size = (misses.len() + n_workers - 1) / n_workers;
+                                let mut out = Vec::with_capacity(misses.len());
+                                std::thread::scope(|s| {
+                                    let mut handles = Vec::with_capacity(n_workers);
+                                    for chunk in misses.chunks(chunk_size) {
+                                        let anchors = &snap_anchors;
+                                        handles.push(s.spawn(move || {
+                                            chunk
+                                                .iter()
+                                                .map(|(idx, bytes)| {
+                                                    let res = if bytes.len() > 512 * 1024 {
+                                                        Err("PQ transaction exceeds 512 KB byte cap".to_string())
+                                                    } else {
+                                                        match postcard::from_bytes::<PqTransaction>(bytes) {
+                                                            Ok(tx) => penumbra_pq_pool::verify_tx_independent_with_min_profile(
+                                                                &tx,
+                                                                anchors,
+                                                                snap_min_profile,
+                                                                |_| false,
+                                                            )
+                                                            .map(|metrics| (tx, metrics))
+                                                            .map_err(|e| e.to_string()),
+                                                            Err(e) => Err(format!("decode PqTransaction: {e:?}")),
+                                                        }
+                                                    };
+                                                    (*idx, res)
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }));
+                                    }
+                                    for h in handles {
+                                        if let Ok(part) = h.join() {
+                                            out.extend(part);
+                                        }
+                                    }
+                                });
+                                out
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                (0..n_pq_batch)
+                                    .map(|i| (i, Err(format!("parallel verify join error: {e}"))))
+                                    .collect()
+                            });
+                        for (idx, res) in miss_results {
+                            if idx < slots.len() {
+                                slots[idx] = Some(res);
+                            }
+                        }
+                    }
+                    slots
+                        .into_iter()
+                        .map(|s| s.unwrap_or_else(|| Err("missing preverify slot".to_string())))
+                        .collect()
+                };
+            let verify_par_ms = if n_pq_batch > 0 {
+                t_verify_par.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+            let mut commit_ms = 0.0f64;
+            let mut dex_ms = 0.0f64;
+            let batch_tree_start = driver_bridge
+                .lock()
+                .map(|g| g.pool.state_tree.len())
+                .unwrap_or(0);
+            let mut batch_any_committed = false;
+            let mut encrypted_notes_dirty = false;
             let mut pq_results: Vec<(
                 Option<oneshot::Sender<PqSubmitTxResponse>>,
                 Result<(u64, usize), String>,
-            )> = Vec::with_capacity(pq_batch.len());
-            for (pq_tx_bytes, pq_encrypted_memos, pq_reply) in pq_batch {
+            )> = Vec::with_capacity(n_pq_batch);
+            for ((pq_tx_bytes, pq_encrypted_memos, pq_reply), pre_res) in
+                pq_batch.into_iter().zip(preverified.into_iter())
+            {
                 let mut dex_swaps_to_route = Vec::new();
                 let mut dex_positions_to_open = Vec::new();
                 let mut ibc_packets_to_commit: Vec<(String, u64, [u8; 32], String, u64, u64, u64, String, u64)> =
                     Vec::new();
-                let apply_res = if pq_tx_bytes.len() > 512 * 1024 {
-                    Err("PQ transaction exceeds 512 KB byte cap".to_string())
-                } else {
-                    match driver_bridge.lock() {
-                        Ok(mut g) => {
-                            let first_pos = g.pool.state_tree.len();
-                            let prev_ibc_len = g.pool.pending_ibcv1_packets.len();
-                            match postcard::from_bytes::<PqTransaction>(&pq_tx_bytes) {
-                                Ok(pq_tx) => {
-                                    let out_count = pq_tx.body.output_commitments.len();
-                                    let mut apply_policy = if mainnet_mode {
-                                        penumbra_pq_pool::TxApplyPolicy::mainnet()
-                                    } else {
-                                        penumbra_pq_pool::TxApplyPolicy::devnet()
-                                    };
-                                    if public_bridge_mints_frozen {
-                                        apply_policy.allow_privileged_mints = false;
-                                    }
-                                    g.pool.compute.height = next_height;
-                                    match g.pool.apply_tx_with_policy(&pq_tx, apply_policy) {
-                                        Ok(_) => {
+                let t_commit = Instant::now();
+                let apply_res = match pre_res {
+                    Err(e) => Err(e),
+                    Ok((pq_tx, verify_metrics)) => {
+                        match driver_bridge.lock() {
+                            Ok(mut g) => {
+                                let first_pos = g.pool.state_tree.len();
+                                let prev_ibc_len = g.pool.pending_ibcv1_packets.len();
+                                let out_count = pq_tx.body.output_commitments.len();
+                                let mut apply_policy = if mainnet_mode {
+                                    penumbra_pq_pool::TxApplyPolicy::mainnet()
+                                } else {
+                                    penumbra_pq_pool::TxApplyPolicy::devnet()
+                                };
+                                if public_bridge_mints_frozen {
+                                    apply_policy.allow_privileged_mints = false;
+                                }
+                                g.pool.compute.height = next_height;
+                                match g.pool.apply_tx_preverified_deferred(&pq_tx, apply_policy, verify_metrics) {
+                                    Ok(_) => {
+                                            batch_any_committed = true;
                                             if !pq_encrypted_memos.is_empty() {
                                                 for (idx, cm) in pq_tx
                                                     .body
@@ -7695,19 +8077,8 @@ pub async fn run_simplex_node(
                                                                         .to_string(),
                                                                 },
                                                             );
+                                                            encrypted_notes_dirty = true;
                                                         }
-                                                    }
-                                                }
-                                                if let Ok(json) =
-                                                    serde_json::to_vec(&g.encrypted_notes)
-                                                {
-                                                    let tmp =
-                                                        encrypted_notes_path.with_extension("tmp");
-                                                    if std::fs::write(&tmp, &json).is_ok() {
-                                                        let _ = std::fs::rename(
-                                                            &tmp,
-                                                            &encrypted_notes_path,
-                                                        );
                                                     }
                                                 }
                                             }
@@ -7997,12 +8368,12 @@ pub async fn run_simplex_node(
                                         Err(e) => Err(e.to_string()),
                                     }
                                 }
-                                Err(e) => Err(format!("decode PqTransaction: {e:?}")),
+                                Err(_) => Err("pq bridge lock poisoned".to_string()),
                             }
                         }
-                        Err(_) => Err("pq bridge lock poisoned".to_string()),
-                    }
-                };
+                    };
+                commit_ms += t_commit.elapsed().as_secs_f64() * 1000.0;
+                let t_dex = Instant::now();
                 // Open any single-proof PQ market-making LP positions directly on penumbra_sdk_dex!
                 for (a1, a2, r1, r2, p, q, fee_bps) in dex_positions_to_open {
                     let pair = DirectedTradingPair::new(a1, a2);
@@ -8033,6 +8404,7 @@ pub async fn run_simplex_node(
                         tracing::warn!(?e, "PQ swap DEX routing warning");
                     }
                 }
+                dex_ms += t_dex.elapsed().as_secs_f64() * 1000.0;
                 // Commit any PQ IBC v1 outbound packet commitments straight into Cnidarium JMT
                 // and emit real `send_packet` ABCI events so Hermes picks them up natively!
                 for (ch, seq, commit_hash, ics20_json, rev, th, ts, denom_str, amt) in
@@ -8061,6 +8433,38 @@ pub async fn run_simplex_node(
                     }
                 }
                 pq_results.push((pq_reply, apply_res));
+            }
+            let t_tree_flush = Instant::now();
+            if batch_any_committed || encrypted_notes_dirty {
+                if let Ok(mut g) = driver_bridge.lock() {
+                    if batch_any_committed {
+                        g.pool.flush_deferred_state_tree(batch_tree_start);
+                    }
+                    if encrypted_notes_dirty {
+                        if let Ok(json) = serde_json::to_vec(&g.encrypted_notes) {
+                            let tmp = encrypted_notes_path.with_extension("tmp");
+                            if std::fs::write(&tmp, &json).is_ok() {
+                                let _ = std::fs::rename(&tmp, &encrypted_notes_path);
+                            }
+                        }
+                    }
+                }
+            }
+            let tree_flush_ms = if batch_any_committed {
+                t_tree_flush.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+            if n_pq_batch > 0 {
+                tracing::info!(
+                    height = next_height,
+                    txs = n_pq_batch,
+                    verify_par_ms,
+                    commit_ms,
+                    tree_flush_ms,
+                    dex_ms,
+                    "PQ batch block breakdown"
+                );
             }
 
             // 2b. Execute any queued Hermes PQ-direct `IbcRelay` batches against real Penumbra IBC!
@@ -8166,21 +8570,25 @@ pub async fn run_simplex_node(
             //    + Roll Tachyon epoch BEFORE committing so `pq_pool/state_root`, `pq_pool/epoch`,
             //      `pq_pool/snapshot`, and `pq_pool/compute_snapshot` land in the EXACT SAME
             //      Cnidarium RocksDB WriteBatch as `Header.app_hash`!
+            let t_end_block = Instant::now();
             let end_events = app
                 .end_block(&request::EndBlock {
                     height: next_height as i64,
                 })
                 .await;
+            let end_block_ms = t_end_block.elapsed().as_secs_f64() * 1000.0;
             block_ibc_events.extend(end_events);
             // Capture dynamic on-chain Penumbra staking validator updates BEFORE app.commit()
             // resets the inter-block StateDelta!
             let staking_val_updates = app.cometbft_validator_updates();
+            let t_snapshot = Instant::now();
             let mut pq_state_snapshot: Option<Vec<u8>> = None;
             let mut compute_snapshot: Option<Vec<u8>> = None;
             let mut da_pins_snapshot: Option<Vec<u8>> = None;
             if let Ok(mut bg) = driver_bridge.lock() {
                 let mut pq_mutated = !pq_results.is_empty() || drained_ibc_mints > 0;
-                if next_height % 16 == 0 {
+                let pq_epoch_blocks = effective_pq_epoch_blocks();
+                if next_height % pq_epoch_blocks == 0 {
                     bg.pool.advance_epoch();
                     pq_mutated = true;
                 }
@@ -8203,7 +8611,10 @@ pub async fn run_simplex_node(
                     tracing::warn!(?e, "failed to commit pq_pool state into Cnidarium JMT");
                 }
             }
+            let snapshot_ms = t_snapshot.elapsed().as_secs_f64() * 1000.0;
+            let t_jmt_commit = Instant::now();
             let jmt_root = app.commit(driver_storage.clone()).await;
+            let jmt_commit_ms = t_jmt_commit.elapsed().as_secs_f64() * 1000.0;
             last_app_hash = jmt_root.0;
             current_height = next_height;
 
@@ -8239,6 +8650,7 @@ pub async fn run_simplex_node(
 
             // 4. Finality certificate: in replicated multi-process P2P mode, consensus + ZODA DA
             //    was ALREADY finalized by >= 2f+1 remote validators; ACK the new JMT root back!
+            let t_zoda_bft = Instant::now();
             let (
                 final_zoda_root,
                 notarize_bytes,
@@ -8324,7 +8736,25 @@ pub async fn run_simplex_node(
                     let fb = cert.finalize_wire_bytes();
                     (zroot, nb, fb, 0u64, Vec::new(), Some(encoded_da))
                 };
+            let zoda_bft_ms = t_zoda_bft.elapsed().as_secs_f64() * 1000.0;
             let block_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if n_pq_batch > 0 {
+                tracing::info!(
+                    height = current_height,
+                    txs = n_pq_batch,
+                    verify_cache_hits,
+                    verify_par_ms,
+                    commit_ms,
+                    tree_flush_ms,
+                    dex_ms,
+                    end_block_ms,
+                    snapshot_ms,
+                    jmt_commit_ms,
+                    zoda_bft_ms,
+                    block_ms,
+                    "PQ block full timing"
+                );
+            }
 
             // Update TendermintProxy state for gRPC/Veil/Zafu
             if let Ok(mut pg) = driver_proxy.write() {
@@ -8429,15 +8859,6 @@ pub async fn run_simplex_node(
                     tracing::error!(?e, height = current_height, "07-tendermint header prepare failed");
                 }
             }
-            // compute market first: a crash between the two writes leaves the market at least as
-            // new as the pool, never behind it
-            if let Some(bytes) = compute_snapshot {
-                persist_pq_pool_fsync(&compute_state_path, &bytes);
-            }
-            if let Some(bytes) = pq_state_snapshot {
-                persist_pq_pool_fsync(&pq_state_path, &bytes);
-            }
-
             for (reply, res) in faucet_results {
                 let _ = reply.send(res);
             }
@@ -8476,6 +8897,9 @@ pub async fn run_simplex_node(
                     },
                 };
                 let _ = reply.send(resp);
+            }
+            if compute_snapshot.is_some() || pq_state_snapshot.is_some() {
+                let _ = sidecar_tx.send((compute_snapshot, pq_state_snapshot));
             }
 
             if !included_tx_blobs.is_empty() || current_height <= 3 || current_height % 10 == 0 {
@@ -8759,8 +9183,19 @@ pub async fn run_simplex_node(
     let custody_rpc_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let faucet_limiter = Arc::new(SlidingWindowLimiter::new(
+        env_usize_or("PENUMBRA_FAUCET_RPM", DEFAULT_FAUCET_RPM),
+        Duration::from_secs(60),
+    ));
+    let submit_tx_limiter = Arc::new(SlidingWindowLimiter::new(
+        env_usize_or("PENUMBRA_SUBMIT_RPS", DEFAULT_SUBMIT_TX_RPS),
+        Duration::from_secs(1),
+    ));
     let pq_http_state = PqHttpState {
         bridge: pq_bridge,
+        preverify_cache: preverify_cache_for_http,
+        faucet_limiter,
+        submit_tx_limiter,
         zcash_vault,
         custody_rpc_url,
         custody_rpc_token,

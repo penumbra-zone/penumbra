@@ -49,6 +49,29 @@ use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaShard};
 
 const MAX_REPLICATED_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEMPOOL_TXS_PER_KIND: usize = 1024;
+/// Hard protocol cap on PQ transactions per proposed block so congestion spills cleanly
+/// into subsequent blocks instead of triggering view-nullification death spirals.
+/// Conservative default for low-resource (4–8 vCPU) validators; override via `PENUMBRA_MAX_BLOCK_PQ_TXS`.
+pub const MAX_BLOCK_PQ_TXS: usize = 64;
+/// Hard protocol cap on total PQ transaction bytes per proposed block.
+/// Conservative default (8 MB) for low-resource validators; override via `PENUMBRA_MAX_BLOCK_PQ_BYTES`.
+pub const MAX_BLOCK_PQ_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn effective_max_block_pq_txs() -> usize {
+    std::env::var("PENUMBRA_MAX_BLOCK_PQ_TXS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(MAX_BLOCK_PQ_TXS)
+        .clamp(1, 1024)
+}
+
+pub fn effective_max_block_pq_bytes() -> usize {
+    std::env::var("PENUMBRA_MAX_BLOCK_PQ_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(MAX_BLOCK_PQ_BYTES)
+        .clamp(512 * 1024, MAX_REPLICATED_FRAME_BYTES)
+}
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 const MAX_SYNC_BATCH_BLOCKS: usize = 32;
 const MAX_INMEM_ARCHIVE_BLOCKS: usize = 512;
@@ -1027,6 +1050,12 @@ pub async fn spawn_replicated_simplex_driver(
         &cmd_tx,
     );
 
+    let now_init = now_unix_ms();
+    let sync_grace_until_ms = if restarted_from_disk {
+        now_init.saturating_add(slot_ms.max(1000))
+    } else {
+        0
+    };
     let mut actor = ReplicatedSimplexActor {
         my_index: cfg.validator_index,
         my_seed,
@@ -1057,6 +1086,7 @@ pub async fn spawn_replicated_simplex_driver(
         hwm,
         height,
         view,
+        view_entered_at_ms: now_init.max(sync_grace_until_ms),
         last_header_digest,
         last_app_hash: cfg.initial_app_hash,
         last_slot_time_ms,
@@ -1083,11 +1113,7 @@ pub async fn spawn_replicated_simplex_driver(
         block_archive,
         sync_queue: VecDeque::new(),
         highest_peer_view: view,
-        sync_grace_until_ms: if restarted_from_disk {
-            now_unix_ms().saturating_add(slot_ms.max(1000))
-        } else {
-            0
-        },
+        sync_grace_until_ms,
         last_sync_request_ms: 0,
         last_epoch_broadcast_ms: 0,
         pending_commit: None,
@@ -1174,6 +1200,7 @@ struct ReplicatedSimplexActor {
     hwm: PersistedReplicatedHwm,
     height: u64,
     view: u64,
+    view_entered_at_ms: u64,
     last_header_digest: Hash32,
     last_app_hash: Hash32,
     last_slot_time_ms: u64,
@@ -1350,6 +1377,7 @@ impl ReplicatedSimplexActor {
                 if let Ok(new_app_hash) = res {
                     self.height = pending.height;
                     self.view = pending.view + 1;
+                    self.view_entered_at_ms = now_unix_ms();
                     self.last_header_digest = pending.header_digest;
                     self.last_app_hash = new_app_hash;
                     self.last_slot_time_ms = pending.slot_time_ms;
@@ -1882,6 +1910,7 @@ impl ReplicatedSimplexActor {
                 self.nullified_counter
                     .store(self.nullified_slots, Ordering::Relaxed);
                 self.view += 1;
+                self.view_entered_at_ms = now_unix_ms();
                 advanced_view = true;
                 self.maybe_rollover_epoch();
             } else {
@@ -2053,6 +2082,7 @@ impl ReplicatedSimplexActor {
         // are inside our initial 1-slot sync grace window), fast-sync via BlockSync instead of
         // casting spurious NullifyVotes for historical views!
         if self.highest_peer_view > self.view || now < self.sync_grace_until_ms {
+            self.view_entered_at_ms = now;
             self.request_sync_from_peers();
             return;
         }
@@ -2070,9 +2100,14 @@ impl ReplicatedSimplexActor {
         // 2. Offline / stalled leader detection -> broadcast stateless PQ NullifyVote(view)!
         //    In Simplex BFT, casting Nullify(v) after Notarize(v) (as long as we have NOT cast
         //    Finalize(v)) is 100% legal and REQUIRED to avoid 2-vs-2 split-view deadlocks!
+        //    Anchor the deadline to `slot_open.max(view_entered_at_ms)` so validators restarting
+        //    after an upgrade halt still grant each view its full `nullify_timeout_ms` window.
+        let nullify_deadline = slot_open
+            .max(self.view_entered_at_ms)
+            .saturating_add(self.nullify_timeout_ms);
         if !self.finalized_views.contains_key(&self.view)
             && !self.nullified_views.contains_key(&self.view)
-            && now >= slot_open.saturating_add(self.nullify_timeout_ms)
+            && now >= nullify_deadline
         {
             self.cast_nullify(self.view);
         }
@@ -2086,7 +2121,23 @@ impl ReplicatedSimplexActor {
         let next_h = self.height + 1;
         let slot_time_ms = slot_open.max(self.last_slot_time_ms.saturating_add(1));
         let v1_txs: Vec<Vec<u8>> = self.v1_mempool.iter().map(|(_, b)| b.clone()).collect();
-        let pq_txs: Vec<Vec<u8>> = self.pq_mempool.iter().map(|(_, b)| b.clone()).collect();
+        let max_pq_txs = effective_max_block_pq_txs();
+        let max_pq_bytes = effective_max_block_pq_bytes();
+        let mut pq_txs: Vec<Vec<u8>> = Vec::with_capacity(self.pq_mempool.len().min(max_pq_txs));
+        let mut pq_bytes = 0usize;
+        for (_, b) in &self.pq_mempool {
+            if pq_txs.len() >= max_pq_txs {
+                break;
+            }
+            if !pq_txs.is_empty() && pq_bytes.saturating_add(b.len()) > max_pq_bytes {
+                break;
+            }
+            if b.len() > max_pq_bytes {
+                continue;
+            }
+            pq_bytes = pq_bytes.saturating_add(b.len());
+            pq_txs.push(b.clone());
+        }
 
         let Ok(da_payload) = postcard::to_allocvec(&(&v1_txs, &pq_txs)) else {
             return;
@@ -2455,6 +2506,7 @@ impl ReplicatedSimplexActor {
                 .store(self.nullified_slots, Ordering::Relaxed);
             self.hwm.nullified_slots = self.nullified_slots;
             self.view = view + 1;
+            self.view_entered_at_ms = now_unix_ms();
             self.maybe_rollover_epoch();
             self.hwm.epoch_index = self.epoch_index;
             self.persist_hwm_fsync();

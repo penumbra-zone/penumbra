@@ -85,8 +85,15 @@ pub async fn migrate(
     let pre_app_version = read_app_version(&initial_state).await;
 
     // Verify existing JMT-committed penumbra-2 PQ pool snapshot integrity (if present).
+    let jmt_pool_bytes = match initial_state
+        .nonverifiable_get_raw(b"pq_pool/snapshot")
+        .await?
+    {
+        Some(bytes) => Some(bytes),
+        None => initial_state.get_raw("pq_pool/snapshot").await?,
+    };
     let (pq_pool_notes, pq_pool_root) =
-        if let Some(bytes) = initial_state.get_raw("pq_pool/snapshot").await? {
+        if let Some(bytes) = jmt_pool_bytes {
             let restored = PqShieldedPool::from_postcard_compat(&bytes)
                 .ok_or_else(|| anyhow!("corrupt Cnidarium pq_pool/snapshot — aborting upgrade"))?;
             let actual_root = restored.state_commitment();
@@ -202,7 +209,7 @@ mod tests {
 
         let mut delta = StateDelta::new(storage.latest_snapshot());
         delta.put_block_height(0);
-        delta.put_raw("pq_pool/snapshot".to_string(), pool_bytes);
+        delta.nonverifiable_put_raw(b"pq_pool/snapshot".to_vec(), pool_bytes);
         delta.put_raw("pq_pool/state_root".to_string(), pool_root.to_vec());
         delta.signal_halt();
         storage.commit(delta).await.expect("commit halted state");

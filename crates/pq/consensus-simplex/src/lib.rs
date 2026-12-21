@@ -73,6 +73,7 @@ pub use replicated::{
     validator_bonsai_keypair_from_seed, validator_bonsai_pk_from_seed, verify_consensus_fault,
     verify_epoch_announce, ArchivedReplicatedBlock, ConsensusFaultEvidence, EpochAnnouncePayload,
     ReplicatedConsensusHandle, ReplicatedFinalizedBlock, ReplicatedP2pConfig, ReplicatedWireMsg,
+    effective_max_block_pq_bytes, effective_max_block_pq_txs, MAX_BLOCK_PQ_BYTES, MAX_BLOCK_PQ_TXS,
 };
 pub use perps::{
     PerpError, PerpMarket, PerpPositionHandle, PerpProofSummary, PerpSnapshot, ShieldedPerpEngine,

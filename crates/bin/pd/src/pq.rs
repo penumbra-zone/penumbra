@@ -115,6 +115,12 @@ pub struct PqStatusResponse {
     pub last_finalize_bytes: usize,
     pub last_block_ms: f64,
     pub slot_ms: u64,
+    #[serde(default)]
+    pub max_block_pq_txs: usize,
+    #[serde(default)]
+    pub max_block_pq_bytes: usize,
+    #[serde(default)]
+    pub pq_epoch_blocks: u64,
     pub last_block_time_ms: u64,
     pub last_block_tx_count: usize,
     pub nullified_slots: u64,
@@ -260,6 +266,9 @@ impl DevnetState {
             last_finalize_bytes: self.last_finalize_bytes,
             last_block_ms: self.last_block_ms,
             slot_ms: 0,
+            max_block_pq_txs: penumbra_consensus_simplex::effective_max_block_pq_txs(),
+            max_block_pq_bytes: penumbra_consensus_simplex::effective_max_block_pq_bytes(),
+            pq_epoch_blocks: crate::simplex_node::effective_pq_epoch_blocks(),
             last_block_time_ms: 0,
             last_block_tx_count: 1,
             nullified_slots: 0,
@@ -547,6 +556,9 @@ async fn handle_p2p_status(
         last_finalize_bytes: snap.last_finalize_bytes,
         last_block_ms: snap.last_block_ms,
         slot_ms: snap.slot_ms,
+        max_block_pq_txs: penumbra_consensus_simplex::effective_max_block_pq_txs(),
+        max_block_pq_bytes: penumbra_consensus_simplex::effective_max_block_pq_bytes(),
+        pq_epoch_blocks: crate::simplex_node::effective_pq_epoch_blocks(),
         last_block_time_ms: snap.last_block_time_ms,
         last_block_tx_count: snap.last_block_tx_count,
         nullified_slots: snap.nullified_slots,

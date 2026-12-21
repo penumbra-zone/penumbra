@@ -889,13 +889,13 @@ impl App {
         );
         state_tx.put_raw("pq_pool/epoch".to_string(), epoch.to_le_bytes().to_vec());
         if let Some(bytes) = snapshot_bytes {
-            state_tx.put_raw("pq_pool/snapshot".to_string(), bytes);
+            state_tx.nonverifiable_put_raw(b"pq_pool/snapshot".to_vec(), bytes);
         }
         if let Some(bytes) = compute_snapshot_bytes {
-            state_tx.put_raw("pq_pool/compute_snapshot".to_string(), bytes);
+            state_tx.nonverifiable_put_raw(b"pq_pool/compute_snapshot".to_vec(), bytes);
         }
         if let Some(bytes) = da_pins_snapshot_bytes {
-            state_tx.put_raw("pq_pool/da_pins_snapshot".to_string(), bytes);
+            state_tx.nonverifiable_put_raw(b"pq_pool/da_pins_snapshot".to_vec(), bytes);
         }
         state_tx.apply();
         Ok(())
