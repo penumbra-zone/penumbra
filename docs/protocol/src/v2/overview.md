@@ -50,6 +50,29 @@ that bound explicitly.
 mainnet consensus profile. `AdmissionPolicy::Experimental` (`>= 80.0` bits) is
 never used for consensus admission.
 
+## Throughput, Block Caps & Hardware Sizing
+
+Because Ligerito proof generation (`~150–300 ms` per tx) runs client-side,
+global throughput is bounded by shared validator **verification CPU**
+(`~50 ms` CPU-time per proof) and **ZODA DA bandwidth** (`~99.5 KB/tx` raw).
+
+To keep the validator set accessible on modest hardware while remaining simple
+to scale up:
+
+- **Conservative defaults (`64 tx / 8 MiB` per 2 s slot = `32 TPS`):** Comfortably
+  served by **4–8 vCPU / 100 Mbps** validators (already ~3–5× higher throughput
+  and 2.5× faster finality than `penumbra-1`).
+- **One-line cap scaling:** `PENUMBRA_MAX_BLOCK_PQ_TXS` and
+  `PENUMBRA_MAX_BLOCK_PQ_BYTES` override the defaults at runtime (surfaced on
+  `/status`). On `bkk07` (32 EPYC vCPUs), raising the cap to `256 tx / 32 MiB`
+  sustained **`105.69 TPS`** (`2,145 ok / 0 err`, **`19.7%` of the 2 s slot**).
+- **Clean congestion spillover:** Excess transactions stay queued for the next
+  block rather than triggering Simplex `NullifyVote` loops, while `CheckTx`
+  mempool pre-verification spreads proof checking smoothly across the slot.
+
+See [Simplex BFT & ZODA DA](../consensus_v2/simplex_bft.md#block-caps-execution-pipeline--measured-performance)
+for the full pipeline architecture, benchmark tables, and state-growth roadmap.
+
 ## Cryptographic Boundary
 
 - **Native assets (`UM`) and shielded escrows** rely only on $\mathbb{F}_{2^{128}}$
@@ -58,7 +81,9 @@ never used for consensus admission.
 - **Migrated and bridged assets** inherit the cryptographic security of their
   source chain up to the point of finalized transfer into `penumbra-2`. For
   `penumbra-1` migration, the rolling turnstile limits how much value can enter
-  within a single epoch while `penumbra-1` remains active.
+  within a single epoch while `penumbra-1` remains active. See
+  [Bridges & Cross-Chain](../consensus_v2/bridges.md) for all four bridge
+  architectures and trust boundaries.
 
 ## Chapter Map
 
@@ -67,3 +92,4 @@ never used for consensus admission.
 - [R1CS Circuits & Shielded Escrow](./circuits.md) — invariants, justifications, witnesses, public inputs, and constraints for transactions, governance votes, and escrows.
 - [Keys, Notes, Memos & Nullifiers](./keys_notes_nullifiers.md) — domain tags, address encoding, fee-tiered encrypted memos, commitment trees, and nullifier semantics.
 - [Migration & Rolling Turnstile](./migration_turnstile.md) — `penumbra-1` migration notes, `TxApplyPolicy::mainnet()`, and velocity circuit breakers.
+- [Protocol Roadmap (v2.0 → v2.1+)](./roadmap.md) — v2.0 launch gates, v2.1 NOMT + QMDB dual storage engine, commitment-tree scaling, Tachyon bounded nullifiers, and block proof aggregation.

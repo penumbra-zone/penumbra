@@ -12,6 +12,7 @@ availability. The original `penumbra-1` specification is retained below as a
 reference for historical compatibility and in-place state migration.
 
 - **Testnet interface:** [`https://testnet.penumbra.fi`](https://testnet.penumbra.fi)
+- **Roadmap:** [Protocol Roadmap (`v2.0` → `v2.1+`)](./v2/roadmap.md)
 - **API documentation:** [`penumbra_pq_pool`](/rustdoc/penumbra_pq_pool/index.html) · [`penumbra_consensus_simplex`](/rustdoc/penumbra_consensus_simplex/index.html) · [`pd`](/rustdoc/pd/index.html)
 
 Use the search icon (or press `s`) to search across both specifications.
