@@ -8,9 +8,10 @@ license = "MIT OR Apache-2.0"
 description = "PolkaVM (pallet-revive) binary entrypoint wrapping penumbra-pq-bridge-contract for Polkadot Asset Hub"
 
 [dependencies]
+pallet-revive-uapi = { version = "0.16.0", default-features = false }
 penumbra-pq-bridge-contract = { path = "../pq-bridge-contract", default-features = false }
 penumbra-pq-bridge-verifier = { path = "../pq-bridge-verifier", default-features = false }
-polkavm-derive = "0.33.0"
+polkavm-derive = "0.38.0"
 
 [profile.release]
 opt-level = "z"

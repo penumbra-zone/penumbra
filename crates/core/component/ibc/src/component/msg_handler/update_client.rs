@@ -20,16 +20,19 @@ use crate::component::{
     client::{
         ConsensusStateWriteExt as _, Ics2ClientExt as _, StateReadExt as _, StateWriteExt as _,
     },
-    ics02_validation,
+    eth, ics02_validation,
     light_client::{ClientKindRead as _, LightClientKind},
-    HostInterface, MsgHandler,
+    polkadot, HostInterface, MsgHandler,
 };
 
 #[async_trait]
 impl MsgHandler for MsgUpdateClient {
     async fn check_stateless<AH>(&self) -> Result<()> {
-        // brinance: BNB Chain headers are verified statefully (bnb::execute_update_client).
-        if bnb::is_bnb_header(&self.client_message) {
+        // Non-Tendermint headers are verified statefully in their client module.
+        if bnb::is_bnb_header(&self.client_message)
+            || eth::is_eth_header(&self.client_message)
+            || polkadot::is_polkadot_header(&self.client_message)
+        {
             return Ok(());
         }
         header_is_tendermint(self)?;
@@ -40,6 +43,12 @@ impl MsgHandler for MsgUpdateClient {
     async fn try_execute<S: StateWrite, AH, HI: HostInterface>(&self, mut state: S) -> Result<()> {
         if bnb::is_bnb_header(&self.client_message) {
             return bnb::execute_update_client::<S, HI>(state, self).await;
+        }
+        if eth::is_eth_header(&self.client_message) {
+            return eth::execute_update_client::<S, HI>(state, self).await;
+        }
+        if polkadot::is_polkadot_header(&self.client_message) {
+            return polkadot::execute_update_client::<S, HI>(state, self).await;
         }
         // Optimization: no-op if the update is already committed.  We no-op
         // to Ok(()) rather than erroring to avoid having two "racing" relay
@@ -53,6 +62,11 @@ impl MsgHandler for MsgUpdateClient {
 
         let kind = state.client_kind(&self.client_id).await?;
         match kind {
+            LightClientKind::Bnb => bnb::execute_update_client::<S, HI>(state, self).await?,
+            LightClientKind::Eth => eth::execute_update_client::<S, HI>(state, self).await?,
+            LightClientKind::Polkadot => {
+                polkadot::execute_update_client::<S, HI>(state, self).await?
+            }
             LightClientKind::Tendermint => {
                 let untrusted_header =
                     ics02_validation::get_tendermint_header(self.client_message.clone())?;

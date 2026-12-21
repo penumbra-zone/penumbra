@@ -19,7 +19,10 @@ use ibc_types::lightclients::tendermint::{
 };
 use penumbra_sdk_proto::{StateReadProto, StateWriteProto};
 
-use crate::component::bnb::{BnbStateReadExt as _, ClientKindRead as _};
+use crate::component::bnb::BnbStateReadExt as _;
+use crate::component::eth::EthStateReadExt as _;
+use crate::component::light_client::{ClientKindRead as _, LightClientKind};
+use crate::component::polkadot::PolkadotStateReadExt as _;
 use crate::component::client_counter::{ClientCounter, VerifiedHeights};
 use crate::prefix::MerklePrefixExt;
 use crate::IBC_COMMITMENT_PREFIX;
@@ -293,9 +296,17 @@ pub trait StateReadExt: StateRead {
             return ClientStatus::Unknown;
         }
 
-        // brinance: BNB Chain clients have their own status rule.
-        if let Ok(crate::component::bnb::LightClientKind::Bnb) = self.client_kind(client_id).await {
-            return self.bnb_client_status(client_id, current_block_time).await;
+        match self.client_kind(client_id).await {
+            Ok(LightClientKind::Bnb) => {
+                return self.bnb_client_status(client_id, current_block_time).await;
+            }
+            Ok(LightClientKind::Eth) => {
+                return self.eth_client_status(client_id, current_block_time).await;
+            }
+            Ok(LightClientKind::Polkadot) => {
+                return self.polkadot_client_status(client_id).await;
+            }
+            Ok(LightClientKind::Tendermint) | Err(_) => {}
         }
 
         // let _client_type = client_type.expect("client type is Ok");

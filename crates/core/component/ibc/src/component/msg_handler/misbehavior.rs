@@ -13,17 +13,19 @@ use tendermint_light_client_verifier::{
 
 use super::update_client::verify_header_validator_set;
 use super::MsgHandler;
-use crate::component::bnb;
 use crate::component::client::StateWriteExt as _;
-use crate::component::HostInterface;
 use crate::component::light_client::{ClientKindRead as _, LightClientKind};
+use crate::component::{bnb, eth, polkadot, HostInterface};
 use crate::component::{ics02_validation, ClientStateReadExt as _};
 
 #[async_trait]
 impl MsgHandler for MsgSubmitMisbehaviour {
     async fn check_stateless<H>(&self) -> Result<()> {
-        // brinance: BNB Chain misbehaviour is verified statefully (bnb::execute_misbehaviour).
-        if bnb::is_bnb_misbehaviour(&self.misbehaviour) {
+        // Non-Tendermint misbehaviour is verified statefully in its client module.
+        if bnb::is_bnb_misbehaviour(&self.misbehaviour)
+            || eth::is_eth_misbehaviour(&self.misbehaviour)
+            || polkadot::is_polkadot_misbehaviour(&self.misbehaviour)
+        {
             return Ok(());
         }
         misbehavior_is_tendermint(self)?;
@@ -46,9 +48,20 @@ impl MsgHandler for MsgSubmitMisbehaviour {
         if bnb::is_bnb_misbehaviour(&self.misbehaviour) {
             return bnb::execute_misbehaviour::<S, HI>(state, self).await;
         }
+        if eth::is_eth_misbehaviour(&self.misbehaviour) {
+            return eth::execute_misbehaviour::<S, HI>(state, self).await;
+        }
+        if polkadot::is_polkadot_misbehaviour(&self.misbehaviour) {
+            return polkadot::execute_misbehaviour::<S, HI>(state, self).await;
+        }
 
         let kind = state.client_kind(&self.client_id).await?;
         match kind {
+            LightClientKind::Bnb => return bnb::execute_misbehaviour::<S, HI>(state, self).await,
+            LightClientKind::Eth => return eth::execute_misbehaviour::<S, HI>(state, self).await,
+            LightClientKind::Polkadot => {
+                return polkadot::execute_misbehaviour::<S, HI>(state, self).await;
+            }
             LightClientKind::Tendermint => {
                 let untrusted_misbehavior =
                     ics02_validation::get_tendermint_misbehavior(self.misbehaviour.clone())?;

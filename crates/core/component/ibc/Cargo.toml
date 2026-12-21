@@ -11,6 +11,8 @@ edition = {workspace = true}
 component = [
     "cnidarium",
     "dep:penumbra-ibc-client-bnb",
+    "dep:penumbra-ibc-client-eth",
+    "dep:penumbra-ibc-client-polkadot",
     "penumbra-sdk-proto/cnidarium",
     "penumbra-sdk-sct/component",
 ]
@@ -27,6 +29,8 @@ base64 = {workspace = true}
 blake2b_simd = {workspace = true}
 cnidarium = {workspace = true, optional = true, default-features = true}
 penumbra-ibc-client-bnb = {workspace = true, optional = true}
+penumbra-ibc-client-eth = {workspace = true, optional = true}
+penumbra-ibc-client-polkadot = {workspace = true, optional = true}
 futures = {workspace = true}
 hex = {workspace = true}
 ibc-proto = {workspace = true, default-features = false}
@@ -54,8 +58,11 @@ tower = {workspace = true}
 tracing = {workspace = true}
 
 [dev-dependencies]
+blst = "=0.3.16"
 ed25519-consensus = {workspace = true}
+k256 = {version = "=0.13.4", default-features = false, features = ["ecdsa", "std"]}
 tempfile = {workspace = true}
 tendermint-proto = {workspace = true}
+tiny-keccak = {version = "=2.0.2", features = ["keccak"]}
 tokio = {workspace = true, features = ["full"]}
 penumbra-ibc-client-bnb = {workspace = true, features = ["rpc-json"]}

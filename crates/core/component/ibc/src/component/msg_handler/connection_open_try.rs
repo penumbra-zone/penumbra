@@ -1,5 +1,5 @@
-use crate::component::bnb::{self, ClientKindRead as _};
-use crate::component::{proof_verification, HostInterface};
+use crate::component::{bnb, eth, polkadot, proof_verification, HostInterface};
+use crate::component::light_client::{ClientKindRead as _, LightClientKind};
 use crate::version::pick_connection_version;
 use crate::IBC_COMMITMENT_PREFIX;
 use anyhow::{Context, Result};
@@ -59,7 +59,7 @@ impl MsgHandler for MsgConnectionOpenTry {
         // SP1 client, not a Tendermint client state. It is not validated or proven (trust
         // assumption, mirrors I6 on BNB; docs/brinance-bnb-client.md).
         let kind = state.client_kind(&self.client_id_on_b).await?;
-        if kind != bnb::LightClientKind::Bnb {
+        if kind == LightClientKind::Tendermint {
             penumbra_sdk_client_state_is_well_formed::<&S, HI>(&mut state, self).await?;
         }
 
@@ -90,8 +90,7 @@ impl MsgHandler for MsgConnectionOpenTry {
             delay_period: self.delay_period,
         };
 
-        if kind == bnb::LightClientKind::Bnb {
-            // brinance: only the connection end is proven (I4 slot of `connections/{id}`).
+        if kind != LightClientKind::Tendermint {
             let local = ConnectionEnd {
                 state: ConnectionState::Init,
                 client_id: self.client_id_on_b.clone(),
@@ -99,18 +98,47 @@ impl MsgHandler for MsgConnectionOpenTry {
                 versions: vec![],
                 delay_period: self.delay_period,
             };
-            bnb::verify_connection_end(
-                &state,
-                &local,
-                &self.proofs_height_on_a,
-                &self.proof_conn_end_on_a,
-                self.counterparty
-                    .connection_id
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("counterparty connection id is not set"))?,
-                &expected_conn,
-            )
-            .await
+            let counterparty_conn_id = self
+                .counterparty
+                .connection_id
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("counterparty connection id is not set"))?;
+            match kind {
+                LightClientKind::Bnb => {
+                    bnb::verify_connection_end(
+                        &state,
+                        &local,
+                        &self.proofs_height_on_a,
+                        &self.proof_conn_end_on_a,
+                        counterparty_conn_id,
+                        &expected_conn,
+                    )
+                    .await
+                }
+                LightClientKind::Eth => {
+                    eth::verify_connection_end(
+                        &state,
+                        &local,
+                        &self.proofs_height_on_a,
+                        &self.proof_conn_end_on_a,
+                        counterparty_conn_id,
+                        &expected_conn,
+                    )
+                    .await
+                }
+                LightClientKind::Polkadot => {
+                    polkadot::verify_connection_end(
+                        &state,
+                        &local,
+                        &self.proofs_height_on_a,
+                        &self.proof_conn_end_on_a,
+                        counterparty_conn_id,
+                        &expected_conn,
+                    )
+                    .await
+                }
+                LightClientKind::Tendermint => unreachable!(),
+            }
             .context("failed to verify connection state")?;
         } else {
             // get the stored client state for the counterparty

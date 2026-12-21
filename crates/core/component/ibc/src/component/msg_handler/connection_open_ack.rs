@@ -8,7 +8,8 @@ use ibc_types::core::{
 use ibc_types::lightclients::tendermint::client_state::ClientState as TendermintClientState;
 use ibc_types::path::{ClientConsensusStatePath, ClientStatePath, ConnectionPath};
 
-use crate::component::bnb::{self, ClientKindRead as _};
+use crate::component::light_client::{ClientKindRead as _, LightClientKind};
+use crate::component::{bnb, eth, polkadot};
 use crate::{
     component::{
         client::StateReadExt as _,
@@ -49,9 +50,9 @@ impl MsgHandler for MsgConnectionOpenAck {
         // brinance: not for a BNB Chain client (see connection_open_try.rs).
         let kind = match state.get_connection(&self.conn_id_on_a).await? {
             Some(c) => state.client_kind(&c.client_id).await?,
-            None => bnb::LightClientKind::Tendermint, // verify_previous_connection fails below
+            None => LightClientKind::Tendermint, // verify_previous_connection fails below
         };
-        if kind != bnb::LightClientKind::Bnb {
+        if kind == LightClientKind::Tendermint {
             penumbra_sdk_client_state_is_well_formed::<&S, HI>(&state, self).await?;
         }
 
@@ -75,17 +76,43 @@ impl MsgHandler for MsgConnectionOpenAck {
             delay_period: connection.delay_period,
         };
 
-        if kind == bnb::LightClientKind::Bnb {
-            // brinance: only the connection end is proven (I4 slot of `connections/{id}`).
-            bnb::verify_connection_end(
-                &state,
-                &connection,
-                &self.proofs_height_on_b,
-                &self.proof_conn_end_on_b,
-                &self.conn_id_on_b,
-                &expected_conn,
-            )
-            .await
+        if kind != LightClientKind::Tendermint {
+            match kind {
+                LightClientKind::Bnb => {
+                    bnb::verify_connection_end(
+                        &state,
+                        &connection,
+                        &self.proofs_height_on_b,
+                        &self.proof_conn_end_on_b,
+                        &self.conn_id_on_b,
+                        &expected_conn,
+                    )
+                    .await
+                }
+                LightClientKind::Eth => {
+                    eth::verify_connection_end(
+                        &state,
+                        &connection,
+                        &self.proofs_height_on_b,
+                        &self.proof_conn_end_on_b,
+                        &self.conn_id_on_b,
+                        &expected_conn,
+                    )
+                    .await
+                }
+                LightClientKind::Polkadot => {
+                    polkadot::verify_connection_end(
+                        &state,
+                        &connection,
+                        &self.proofs_height_on_b,
+                        &self.proof_conn_end_on_b,
+                        &self.conn_id_on_b,
+                        &expected_conn,
+                    )
+                    .await
+                }
+                LightClientKind::Tendermint => unreachable!(),
+            }
             .context("couldn't verify connection state")?;
         } else {
             // get the stored client state for the counterparty

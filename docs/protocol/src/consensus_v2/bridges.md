@@ -95,36 +95,69 @@ Penumbra v2 launches with direct light-client and `#![no_std]` PQ verifier
 support across four target ecosystems — zero external multisigs on EVM/L2
 routes:
 
-- **BNB Chain (`penumbra-ibc-client-bnb`):** Vendored in-repo at
-  `crates/util/ibc-client-bnb` and dispatched by protobuf type URL
-  (`/brinance.lightclients.bnb.v1.*`), verifying BSC/Parlia headers, fork rules,
-  and EVM account + storage membership proofs directly inside `pd`.
-- **Ethereum L1 (`penumbra-ibc-client-eth`):** In-repo at
-  `crates/util/ibc-client-eth`, verifying Deneb/Electra Beacon `LightClientUpdate`
+- **BNB Chain (`xx-bnbchain`, `penumbra-ibc-client-bnb`):** Vendored in-repo at
+  `crates/util/ibc-client-bnb` and dispatched natively inside `penumbra-sdk-ibc`
+  via the unified `LightClientKind` enum (`/brinance.lightclients.bnb.v1.*`),
+  verifying BSC/Parlia headers, fork rules, and EVM account + storage membership
+  proofs directly inside `pd`.
+- **Ethereum L1 (`xx-ethereum`, `penumbra-ibc-client-eth`):** In-repo at
+  `crates/util/ibc-client-eth` and wired natively into `penumbra-sdk-ibc`
+  (`src/component/eth.rs`, `/penumbra.ibc.lightclients.ethereum.v1.*`, and IBC
+  v2 `ProofVerifierV2`), verifying Deneb/Electra Beacon `LightClientUpdate`
   proofs (`>= 342/512` BLS12-381 sync committee fast-aggregate signatures,
   exact SSZ Merkle branches, period rotation, and equivocation freeze) plus
   strict RLP/MPT `eth_getProof` membership and non-membership proofs.
 - **Arbitrum One (2-hop L1-settled + Stylus WASM):** Inbound verification lives
   in `penumbra-ibc-client-eth::arbitrum` (`Ethereum L1 finalized state_root →
-  RollupCore confirmed L2 block hash → strict L2 RLP header → Vault MPT`).
-  Outbound verification uses the shared `#![no_std]`
-  `penumbra-pq-bridge-verifier` crate (`crates/pq/pq-bridge-verifier`),
-  compiling cleanly to `wasm32-unknown-unknown` for **Arbitrum Stylus**.
-- **Polkadot Asset Hub (`penumbra-ibc-client-polkadot` + `PolkaVM`):**
-  Inbound verification lives in-repo at `crates/util/ibc-client-polkadot`,
-  verifying Polkadot BEEFY commitments (`VersionedFinalityProof::V1`, MSB0
-  `validator_positions` bitfield, `> 2/3` low-S secp256k1 + Merkle authority
-  proofs), right-to-left Keccak256 MMR leaves, Asset Hub (`para_id = 1000`)
-  parachain head inclusion, and Substrate Blake2-256 Radix-16 state trie proofs
-  (`LayoutV0` inline and `LayoutV1` hashed values). Verified against live
-  **Polkadot mainnet block `#34,400,660`** (`214/320` real secp256k1 validator
-  signatures, `set_id = 6215`, `70 ms`) and **Asset Hub mainnet block
-  `#24,674,349`** (`5` present incl. `76 B` V1 hashed `System.Digest` + `1`
-  absent across `14` trie nodes). Outbound verification reuses `#![no_std]`
-  `penumbra-pq-bridge-verifier` + `penumbra-pq-bridge-contract` and links via
-  `crates/pq/pq-bridge-polkavm` (`polkatool 0.31.0 --strip`) into a **`66 KiB`**
-  `pallet-revive` `.polkavm` blob (`deploy`, `call`, `settle_packet`,
-  `rotate_epoch`).
+  RollupCore confirmed L2 block hash → strict L2 RLP header → Vault MPT`),
+  dispatched via `EthProofEnvelope::Arbitrum` inside `xx-ethereum`. Outbound
+  verification uses the shared `#![no_std]` `penumbra-pq-bridge-verifier` crate
+  (`crates/pq/pq-bridge-verifier`), compiling cleanly to `wasm32-unknown-unknown`
+  for **Arbitrum Stylus**.
+- **Polkadot Asset Hub (`xx-polkadot`, `penumbra-ibc-client-polkadot` + `PolkaVM`):**
+  Inbound verification lives in-repo at `crates/util/ibc-client-polkadot` and is
+  wired natively into `penumbra-sdk-ibc` (`src/component/polkadot.rs`,
+  `/penumbra.ibc.lightclients.polkadot.v1.*`, and IBC v2 `ProofVerifierV2`),
+  binding `trie_key` strictly to the verified ICS-24 path bytes and deriving
+  timeout timestamps from host-recorded verification times. Verifies Polkadot
+  BEEFY commitments (`VersionedFinalityProof::V1`, MSB0 `validator_positions`
+  bitfield, `> 2/3` low-S secp256k1 + Merkle authority proofs), right-to-left
+  Keccak256 MMR leaves, Asset Hub (`para_id = 1000`) parachain head inclusion,
+  and Substrate Blake2-256 Radix-16 state trie proofs (`LayoutV0` inline and
+  `LayoutV1` hashed values). Verified against live **Polkadot mainnet block
+  `#34,400,660`** (`214/320` real secp256k1 validator signatures,
+  `set_id = 6215`, `70 ms`) and **Asset Hub mainnet block `#24,674,349`** (`5`
+  present incl. `76 B` V1 hashed `System.Digest` + `1` absent across `14` trie
+  nodes). Outbound verification reuses `#![no_std]`
+  `penumbra-pq-bridge-verifier` + `penumbra-pq-bridge-contract` inside
+  `crates/pq/pq-bridge-polkavm` (`pallet-revive-uapi 0.16.0`,
+  `riscv64emac-unknown-none-polkavm`), linked via `polkavm-linker 0.38.0` with
+  `TargetInstructionSet::ReviveV1` (`blob_version = 0`) into a **`69.12 KiB`**
+  (`70,774 B`) `pallet-revive` `.polkavm` contract with real persistent storage
+  (`deploy` / `call`). (Note: `polkatool 0.38.0 link` currently hardcodes
+  `TargetInstructionSet::Latest`, so `ReviveV1` requires linking via
+  `polkavm_linker::program_from_elf(..., TargetInstructionSet::ReviveV1, ...)`.)
+
+### Live Polkadot Asset Hub Mainnet `pallet-revive` Weights (`statemint`, `specVersion 2007002`)
+
+Measured via read-only `ReviveApi_instantiate` dry-runs directly against live
+Asset Hub mainnet (`max_extrinsic` normal block weight: `1,599,875,000,000`
+`ref_time` / `8,388,608` `proof_size`; contract blob `70,774 B`, `state = 316 B`,
+`settle = 2,551 B`, `rotate = 23,700 B`):
+
+| Dry-Run Case | Result | `ref_time` Consumed (`%` Block) | Delta vs Init (`%` Block) | `proof_size` Consumed (`%` Block) | Storage Deposit |
+|---|---|---:|---:|---:|---:|
+| **`0x00` Deploy + Init State** | `Ok` (`flags = 0`) | `119,512,910` (`0.007%`) | — | `10,262` (`0.122%`) | `1.658 DOT` |
+| **`0x01` Full `settle_packet`** (WOTS `0.10.0` + Simplex + QMDB BLAKE3 MMR) | `Ok` (`flags = 0`, exact 32 B `packet_id`) | `348,944,358,049` (`21.811%`) | `348,824,845,139` (`21.803%`) | `10,262` (`0.122%`) | `1.658 DOT` |
+| **`0x02` Full `rotate_epoch`** (3-of-4 Bonsai-160 threshold quorum) | `Ok` (`flags = 0`, exact `2u64` LE) | `484,135,605,705` (`30.261%`) | `484,016,092,795` (`30.253%`) | `10,262` (`0.122%`) | `1.658 DOT` |
+| **`0x01` Corrupt 1-bit WOTS Sig** | `Ok` (`flags = 1`, **REVERT**) | `343,763,476,964` (`21.487%`) | — | `10,262` (`0.122%`) | `1.108 DOT` |
+
+- **Native IBC handler integration:** All four light client kinds
+  (`07-tendermint`, `xx-bnbchain`, `xx-ethereum`, `xx-polkadot`) share a single
+  `LightClientKind` enum and `client_id_at_index` resolver in
+  `crates/core/component/ibc/src/component/light_client.rs`, verified end-to-end
+  through `IbcRelayWithHandlers` (`tests/eth_and_polkadot_clients.rs`,
+  `tests/bnb_client.rs`, and `lib` unit tests).
 - **Byte-safe IBC v2 commitment keys & outbound MMR proofs:** Cnidarium stores
   non-UTF-8 IBC v2 keys (`clientId ‖ 0x01/0x02/0x03 ‖ u64_be(sequence)`) via
   `put_raw_bytes` / `get_raw_bytes`. Outbound `IbcV2EvmBurn` packets are

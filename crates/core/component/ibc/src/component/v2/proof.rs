@@ -11,7 +11,8 @@ use ibc_types::core::{client::ClientId, client::Height, commitment::MerkleProof}
 use tendermint::Time;
 
 use crate::component::light_client::{
-    ClientKindRead as _, LightClient as _, LightClientKind, TendermintLightClient,
+    BnbLightClient, ClientKindRead as _, EthLightClient, LightClient as _, LightClientKind,
+    PolkadotLightClient, TendermintLightClient,
 };
 
 /// Chained membership: proofs[0] proves `value` at `keys[last]` under the
@@ -129,6 +130,16 @@ pub trait ProofVerifierV2: StateRead + Sized {
                 TendermintLightClient::verify_membership(self, client_id, height, proof, path, value)
                     .await
             }
+            LightClientKind::Bnb => {
+                BnbLightClient::verify_membership(self, client_id, height, proof, path, value).await
+            }
+            LightClientKind::Eth => {
+                EthLightClient::verify_membership(self, client_id, height, proof, path, value).await
+            }
+            LightClientKind::Polkadot => {
+                PolkadotLightClient::verify_membership(self, client_id, height, proof, path, value)
+                    .await
+            }
         }
     }
 
@@ -144,6 +155,16 @@ pub trait ProofVerifierV2: StateRead + Sized {
                 TendermintLightClient::verify_non_membership(self, client_id, height, proof, path)
                     .await
             }
+            LightClientKind::Bnb => {
+                BnbLightClient::verify_non_membership(self, client_id, height, proof, path).await
+            }
+            LightClientKind::Eth => {
+                EthLightClient::verify_non_membership(self, client_id, height, proof, path).await
+            }
+            LightClientKind::Polkadot => {
+                PolkadotLightClient::verify_non_membership(self, client_id, height, proof, path)
+                    .await
+            }
         }
     }
 
@@ -152,6 +173,15 @@ pub trait ProofVerifierV2: StateRead + Sized {
         match self.client_kind(client_id).await? {
             LightClientKind::Tendermint => {
                 TendermintLightClient::consensus_timestamp(self, client_id, height).await
+            }
+            LightClientKind::Bnb => {
+                BnbLightClient::consensus_timestamp(self, client_id, height).await
+            }
+            LightClientKind::Eth => {
+                EthLightClient::consensus_timestamp(self, client_id, height).await
+            }
+            LightClientKind::Polkadot => {
+                PolkadotLightClient::consensus_timestamp(self, client_id, height).await
             }
         }
     }

@@ -7,7 +7,10 @@ use ibc_types::core::{
 };
 use tendermint::Time;
 
-use crate::component::bnb::{self, BnbStateReadExt as _, ClientKindRead as _};
+use crate::component::bnb::{self, BnbStateReadExt as _};
+use crate::component::eth::{self, EthStateReadExt as _};
+use crate::component::light_client::{ClientKindRead as _, LightClientKind};
+use crate::component::polkadot::{self, PolkadotStateReadExt as _};
 use crate::component::ClientStatus;
 use crate::component::{
     channel::{StateReadExt as _, StateWriteExt as _},
@@ -131,16 +134,33 @@ pub trait SendPacketRead: StateRead {
                 anyhow::anyhow!("connection {} does not exist", channel.connection_hops[0])
             })?;
 
-        // brinance: BNB Chain client. Same checks; heights are BSC blocks (revision 0) and a zero
-        // timeout height means "no height timeout" (ICS-04; I5 sets it to 0 towards BNB).
-        if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+        // Non-Tendermint clients (BNB, Ethereum, Polkadot) use revision 0 heights and treat a zero
+        // timeout height as "no height timeout" (ICS-04).
+        let kind = self.client_kind(&connection.client_id).await?;
+        if kind != LightClientKind::Tendermint {
             let client_id = &connection.client_id;
-            match self.bnb_client_status(client_id, current_block_time).await {
+            let (status, latest_height, latest_ns) = match kind {
+                LightClientKind::Bnb => {
+                    let s = self.bnb_client_status(client_id, current_block_time).await;
+                    let (_, h, ns) = bnb::latest_height_and_time_ns(self, client_id).await?;
+                    (s, h, ns)
+                }
+                LightClientKind::Eth => {
+                    let s = self.eth_client_status(client_id, current_block_time).await;
+                    let (_, h, ns) = eth::latest_height_and_time_ns(self, client_id).await?;
+                    (s, h, ns)
+                }
+                LightClientKind::Polkadot => {
+                    let s = self.polkadot_client_status(client_id).await;
+                    let (_, h, ns) = polkadot::latest_height_and_time_ns(self, client_id).await?;
+                    (s, h, ns)
+                }
+                LightClientKind::Tendermint => unreachable!(),
+            };
+            match status {
                 ClientStatus::Active => {}
                 status => anyhow::bail!("client {client_id} is {status}"),
             }
-            let (_, latest_height, latest_ns) =
-                bnb::latest_height_and_time_ns(self, client_id).await?;
             let no_height_timeout = packet.timeout_height.revision_number == 0
                 && packet.timeout_height.revision_height == 0;
             if !no_height_timeout && packet.timeout_height <= latest_height {

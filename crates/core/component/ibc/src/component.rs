@@ -6,8 +6,10 @@ mod client_counter;
 mod client_recovery;
 mod connection;
 mod connection_counter;
+pub mod eth;
 mod ics02_validation;
 mod light_client;
+pub mod polkadot;
 
 #[cfg(feature = "rpc")]
 pub mod rpc;
@@ -39,7 +41,8 @@ pub use connection::StateReadExt as ConnectionStateReadExt;
 pub use connection::StateWriteExt as ConnectionStateWriteExt;
 pub use host_interface::HostInterface;
 pub use light_client::{
-    ClientKindRead, LightClient, LightClientKind, TendermintLightClient, VerifiedUpdate,
+    client_id_at_index, BnbLightClient, ClientKindRead, EthLightClient, LightClient,
+    LightClientKind, PolkadotLightClient, TendermintLightClient, VerifiedUpdate,
 };
 pub use view::{StateReadExt, StateWriteExt};
 

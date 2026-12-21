@@ -1,22 +1,27 @@
-//! `#![no_std]` `#![no_main]` PolkaVM (`pallet-revive`) contract wrapper around
-//! `penumbra-pq-bridge-contract` for Polkadot Asset Hub (`para_id = 1000`).
+//! `#![no_std]` `#![no_main]` PolkaVM (`pallet-revive`) contract wrapping
+//! `penumbra-pq-bridge-contract` for Polkadot Asset Hub (`para_id = 1000`, `riscv64`).
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::vec;
+use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
-use core::slice;
 
+use pallet_revive_uapi::{HostFn, HostFnImpl, ReturnFlags, StorageFlags};
 use penumbra_pq_bridge_contract::{call_rotate_epoch_bytes, call_settle_packet_bytes};
 
 #[cfg(any(all(any(target_arch = "riscv32", target_arch = "riscv64"), target_feature = "e"), doc))]
 polkavm_derive::min_stack_size!(32768);
 
-const ARENA_SIZE: usize = 256 * 1024;
+const ARENA_SIZE: usize = 512 * 1024;
+const MAX_CALLDATA_BYTES: usize = 256 * 1024;
+const MAX_STATE_BYTES: usize = 64 * 1024;
+const STATE_KEY: [u8; 32] = *b"penumbra2-pq-bridge-vault-v1\0\0\0\0";
 
 #[repr(align(16))]
 struct Arena([u8; ARENA_SIZE]);
@@ -58,23 +63,12 @@ static ALLOC: BumpAlloc = BumpAlloc {
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    #[cfg(target_arch = "riscv32")]
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
     unsafe {
         core::arch::asm!("unimp", options(noreturn));
     }
-    #[cfg(not(target_arch = "riscv32"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     loop {}
-}
-
-#[inline]
-unsafe fn write_out(src: &[u8], out_ptr: u32, out_cap: u32) -> u32 {
-    if src.len() > out_cap as usize {
-        return u32::MAX;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.as_ptr(), out_ptr as *mut u8, src.len());
-    }
-    src.len() as u32
 }
 
 /// Reset the deterministic per-call bump arena before each contract invocation.
@@ -85,54 +79,134 @@ fn reset_arena() {
     }
 }
 
-/// Standard `pallet-revive` contract constructor entrypoint.
-#[polkavm_derive::polkavm_export]
-pub extern "C" fn deploy() -> u32 {
-    0
+#[inline]
+fn revert() -> ! {
+    HostFnImpl::return_value(ReturnFlags::REVERT, &[])
 }
 
-/// Standard `pallet-revive` contract call entrypoint.
-#[polkavm_derive::polkavm_export]
-pub extern "C" fn call() -> u32 {
-    0
+#[inline]
+fn return_ok(data: &[u8]) -> ! {
+    HostFnImpl::return_value(ReturnFlags::empty(), data)
 }
 
-/// Verify a Penumbra v2 Simplex finality + QMDB BLAKE3 MMR packet proof and update vault state.
-/// Returns updated state byte length written to `out_ptr`, or `u32::MAX` on rejection.
-#[polkavm_derive::polkavm_export]
-pub extern "C" fn settle_packet(
-    state_ptr: u32,
-    state_len: u32,
-    payload_ptr: u32,
-    payload_len: u32,
-    out_ptr: u32,
-    out_cap: u32,
-) -> u32 {
-    reset_arena();
-    let state_bytes = unsafe { slice::from_raw_parts(state_ptr as *const u8, state_len as usize) };
-    let payload = unsafe { slice::from_raw_parts(payload_ptr as *const u8, payload_len as usize) };
+fn read_calldata() -> Vec<u8> {
+    let size = HostFnImpl::call_data_size();
+    if size == 0 || size > MAX_CALLDATA_BYTES as u64 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    HostFnImpl::call_data_copy(&mut buf, 0);
+    buf
+}
+
+fn load_state() -> Vec<u8> {
+    let mut backing = vec![0u8; MAX_STATE_BYTES];
+    let len = {
+        let mut out: &mut [u8] = &mut backing;
+        if HostFnImpl::get_storage(StorageFlags::empty(), &STATE_KEY, &mut out).is_err() {
+            revert();
+        }
+        out.len()
+    };
+    backing.truncate(len);
+    backing
+}
+
+fn split_state_and_arg(input: &[u8]) -> (&[u8], &[u8]) {
+    if input.len() < 4 {
+        revert();
+    }
+    let state_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
+    let rest = &input[4..];
+    if state_len > rest.len() {
+        revert();
+    }
+    (&rest[..state_len], &rest[state_len..])
+}
+
+fn exec_settle(state_bytes: &[u8], payload: &[u8]) -> ! {
     match call_settle_packet_bytes(state_bytes, payload) {
-        Ok((next_state, _settled)) => unsafe { write_out(&next_state, out_ptr, out_cap) },
-        Err(_) => u32::MAX,
+        Ok((next_state, settled)) => {
+            HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, &next_state);
+            return_ok(&settled.packet_id);
+        }
+        Err(_) => revert(),
     }
 }
 
-/// Verify a Bonsai-160 threshold-signed epoch validator rotation and update vault state.
-/// Returns updated state byte length written to `out_ptr`, or `u32::MAX` on rejection.
-#[polkavm_derive::polkavm_export]
-pub extern "C" fn rotate_epoch(
-    state_ptr: u32,
-    state_len: u32,
-    rot_ptr: u32,
-    rot_len: u32,
-    out_ptr: u32,
-    out_cap: u32,
-) -> u32 {
-    reset_arena();
-    let state_bytes = unsafe { slice::from_raw_parts(state_ptr as *const u8, state_len as usize) };
-    let rot_bytes = unsafe { slice::from_raw_parts(rot_ptr as *const u8, rot_len as usize) };
+fn exec_rotate(state_bytes: &[u8], rot_bytes: &[u8]) -> ! {
     match call_rotate_epoch_bytes(state_bytes, rot_bytes) {
-        Ok((next_state, _new_epoch)) => unsafe { write_out(&next_state, out_ptr, out_cap) },
-        Err(_) => u32::MAX,
+        Ok((next_state, new_epoch)) => {
+            HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, &next_state);
+            return_ok(&new_epoch.to_le_bytes());
+        }
+        Err(_) => revert(),
+    }
+}
+
+/// Standard `pallet-revive` contract constructor entrypoint.
+///
+/// Constructor calldata modes:
+/// - `0x00 || state_bytes` — persist initial `BridgeVaultState` and return empty.
+/// - `0x01 || state_len_u32_le || state_bytes || payload_bytes` — persist, reload, run
+///   `settle_packet`, persist updated state, and return 32-byte `packet_id`.
+/// - `0x02 || state_len_u32_le || state_bytes || rot_bytes` — persist, reload, run
+///   `rotate_epoch`, persist updated state, and return 8-byte LE `new_epoch`.
+#[polkavm_derive::polkavm_export]
+pub extern "C" fn deploy() {
+    reset_arena();
+    let input = read_calldata();
+    let Some((&mode, body)) = input.split_first() else {
+        revert();
+    };
+    match mode {
+        0x00 => {
+            if body.is_empty() || body.len() > MAX_STATE_BYTES {
+                revert();
+            }
+            HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, body);
+            return_ok(&[]);
+        }
+        0x01 => {
+            let (state_bytes, payload) = split_state_and_arg(body);
+            if state_bytes.is_empty() || state_bytes.len() > MAX_STATE_BYTES {
+                revert();
+            }
+            HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, state_bytes);
+            let stored = load_state();
+            exec_settle(&stored, payload);
+        }
+        0x02 => {
+            let (state_bytes, rot_bytes) = split_state_and_arg(body);
+            if state_bytes.is_empty() || state_bytes.len() > MAX_STATE_BYTES {
+                revert();
+            }
+            HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, state_bytes);
+            let stored = load_state();
+            exec_rotate(&stored, rot_bytes);
+        }
+        _ => revert(),
+    }
+}
+
+/// Standard `pallet-revive` contract call entrypoint.
+///
+/// Selectors:
+/// - `0x01 || payload_bytes` — verify Simplex finality + QMDB BLAKE3 MMR packet proof, persist
+///   replay set update, and return 32-byte `packet_id`.
+/// - `0x02 || rot_bytes` — verify Bonsai-160 quorum epoch rotation, persist new validator set,
+///   and return 8-byte LE `new_epoch`.
+#[polkavm_derive::polkavm_export]
+pub extern "C" fn call() {
+    reset_arena();
+    let input = read_calldata();
+    let Some((&selector, body)) = input.split_first() else {
+        revert();
+    };
+    let state_bytes = load_state();
+    match selector {
+        0x01 => exec_settle(&state_bytes, body),
+        0x02 => exec_rotate(&state_bytes, body),
+        _ => revert(),
     }
 }

@@ -8,7 +8,8 @@ use ibc_types::{
     path::ConnectionPath,
 };
 
-use crate::component::bnb::{self, ClientKindRead as _};
+use crate::component::light_client::{ClientKindRead as _, LightClientKind};
+use crate::component::{bnb, eth, polkadot};
 use crate::{
     component::{
         client::StateReadExt as _,
@@ -56,23 +57,49 @@ impl MsgHandler for MsgConnectionOpenConfirm {
             delay_period: connection.delay_period,
         };
 
-        if state.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
-            // brinance: BNB Chain client (I4 slot of `connections/{id}`).
-            bnb::verify_connection_end(
-                &state,
-                &connection,
-                &self.proof_height_on_a,
-                &self.proof_conn_end_on_a,
-                connection
-                    .counterparty
-                    .connection_id
-                    .as_ref()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("missing counterparty in connection open confirm")
-                    })?,
-                &expected_conn,
-            )
-            .await?;
+        let kind = state.client_kind(&connection.client_id).await?;
+        if kind != LightClientKind::Tendermint {
+            let counterparty_conn_id = connection
+                .counterparty
+                .connection_id
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing counterparty in connection open confirm"))?;
+            match kind {
+                LightClientKind::Bnb => {
+                    bnb::verify_connection_end(
+                        &state,
+                        &connection,
+                        &self.proof_height_on_a,
+                        &self.proof_conn_end_on_a,
+                        counterparty_conn_id,
+                        &expected_conn,
+                    )
+                    .await?
+                }
+                LightClientKind::Eth => {
+                    eth::verify_connection_end(
+                        &state,
+                        &connection,
+                        &self.proof_height_on_a,
+                        &self.proof_conn_end_on_a,
+                        counterparty_conn_id,
+                        &expected_conn,
+                    )
+                    .await?
+                }
+                LightClientKind::Polkadot => {
+                    polkadot::verify_connection_end(
+                        &state,
+                        &connection,
+                        &self.proof_height_on_a,
+                        &self.proof_conn_end_on_a,
+                        counterparty_conn_id,
+                        &expected_conn,
+                    )
+                    .await?
+                }
+                LightClientKind::Tendermint => unreachable!(),
+            }
         } else {
             // get the trusted client state for the counterparty
             let trusted_client_state = state.get_client_state(&connection.client_id).await?;

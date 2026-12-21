@@ -5426,8 +5426,10 @@ name = "penumbra-ibc-client-polkadot"
 version = "2.1.1"
 dependencies = [
  "blake2b_simd 1.0.2",
+ "hex",
  "k256",
  "serde",
+ "serde_json",
  "tiny-keccak",
 ]
 
@@ -6167,6 +6169,7 @@ dependencies = [
  "async-trait",
  "base64 0.21.7",
  "blake2b_simd 1.0.2",
+ "blst",
  "cnidarium",
  "ed25519-consensus",
  "futures",
@@ -6174,11 +6177,14 @@ dependencies = [
  "ibc-proto",
  "ibc-types",
  "ics23",
+ "k256",
  "metrics",
  "num-traits",
  "once_cell",
  "pbjson-types",
  "penumbra-ibc-client-bnb",
+ "penumbra-ibc-client-eth",
+ "penumbra-ibc-client-polkadot",
  "penumbra-sdk-asset",
  "penumbra-sdk-num",
  "penumbra-sdk-proto",
@@ -6194,6 +6200,7 @@ dependencies = [
  "tendermint-light-client-verifier",
  "tendermint-proto 0.40.3",
  "time",
+ "tiny-keccak",
  "tokio",
  "tonic",
  "tower 0.4.13",

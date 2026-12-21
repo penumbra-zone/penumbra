@@ -23,12 +23,9 @@ use ibc_types::core::client::{
 };
 use ibc_types::core::commitment::MerkleProof;
 use ibc_types::core::connection::ConnectionEnd;
-use ibc_types::lightclients::tendermint::{
-    client_state::{ClientState as TendermintClientState, TENDERMINT_CLIENT_STATE_TYPE_URL},
-    TENDERMINT_CLIENT_TYPE,
-};
+use ibc_types::lightclients::tendermint::client_state::ClientState as TendermintClientState;
 use ibc_types::path::{ClientStatePath, ClientTypePath};
-use penumbra_sdk_proto::{StateReadProto as _, StateWriteProto as _};
+use penumbra_sdk_proto::StateWriteProto as _;
 use prost::Message;
 
 pub use penumbra_ibc_client_bnb::types::{
@@ -44,6 +41,7 @@ pub use penumbra_ibc_client_bnb::types::{
 use crate::component::client::StateWriteExt as _;
 use crate::component::client::{ClientStatus, ConsensusStateWriteExt as _, StateReadExt as _};
 use crate::component::client_counter::ClientCounter;
+pub use crate::component::light_client::{client_id_at_index, ClientKindRead, LightClientKind};
 use crate::component::proof_verification::calculate_block_delay;
 use crate::component::HostInterface;
 use crate::prefix::MerklePrefixExt as _;
@@ -53,67 +51,6 @@ use crate::IBC_COMMITMENT_PREFIX;
 /// of the I4 slot; a connection whose counterparty prefix differs is rejected (fail closed).
 /// UNVERIFIED: yui v0.3.40 `getCommitmentPrefix()` returns `"ibc"` (Agent 3 to confirm).
 pub const BNB_COUNTERPARTY_COMMITMENT_PREFIX: &[u8] = b"ibc";
-
-/// Light client implementations compiled into `pd` (ported from the ibcv2 spike's
-/// `LightClientKind`, `component/light_client.rs` at `6afcc4183`, plus the BNB variant).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LightClientKind {
-    Tendermint,
-    Bnb,
-}
-
-impl LightClientKind {
-    pub fn from_client_state_type_url(type_url: &str) -> Result<Self> {
-        match type_url {
-            TENDERMINT_CLIENT_STATE_TYPE_URL => Ok(Self::Tendermint),
-            BNB_CLIENT_STATE_TYPE_URL => Ok(Self::Bnb),
-            _ => anyhow::bail!("unsupported light client type {type_url:?}"),
-        }
-    }
-
-    pub fn client_type(self) -> ClientType {
-        match self {
-            Self::Tendermint => ClientType::new(TENDERMINT_CLIENT_TYPE.to_string()),
-            Self::Bnb => ClientType::new(BNB_CLIENT_TYPE.to_string()),
-        }
-    }
-}
-
-/// Read the kind of a stored client from the type URL of its stored client state.
-#[async_trait]
-pub trait ClientKindRead: StateRead {
-    async fn client_kind(&self, client_id: &ClientId) -> Result<LightClientKind> {
-        let any = self.get_client_state_any(client_id).await?;
-        LightClientKind::from_client_state_type_url(&any.type_url)
-    }
-
-    /// The stored client state as `Any`, whatever its type.
-    async fn get_client_state_any(&self, client_id: &ClientId) -> Result<Any> {
-        self.get_proto::<Any>(
-            &IBC_COMMITMENT_PREFIX.apply_string(ClientStatePath(client_id.clone()).to_string()),
-        )
-        .await?
-        .with_context(|| format!("could not find client state for {client_id}"))
-    }
-}
-
-impl<T: StateRead + ?Sized> ClientKindRead for T {}
-
-/// The client id with counter `index`: the client counter is shared by all client types, so
-/// look for a stored client type under each known prefix (Tendermint first). Falls back to the
-/// Tendermint id when none exists (the old behaviour of the callers).
-pub async fn client_id_at_index<S: StateRead + ?Sized>(state: &S, index: u64) -> Result<ClientId> {
-    for kind in [LightClientKind::Tendermint, LightClientKind::Bnb] {
-        let id = ClientId::new(kind.client_type(), index)?;
-        if state.get_client_type(&id).await.is_ok() {
-            return Ok(id);
-        }
-    }
-    Ok(ClientId::new(
-        LightClientKind::Tendermint.client_type(),
-        index,
-    )?)
-}
 
 // ------------------------------------------------------------------------------------------
 // Any encoding
@@ -567,6 +504,44 @@ pub async fn verify_proof<S: StateRead, HI: HostInterface>(
     verify_proof_without_delay(state, connection, proof_height, proof, path, expected).await
 }
 
+/// Verify a BNB account + storage proof against raw path bytes without connection delay.
+pub async fn verify_raw_proof<S: StateRead + ?Sized>(
+    state: &S,
+    client_id: &ClientId,
+    proof_height: &Height,
+    proof: &MerkleProof,
+    path_bytes: &[u8],
+    expected: Expected,
+) -> Result<()> {
+    let cs = state.get_bnb_client_state(client_id).await?;
+    anyhow::ensure!(!cs.frozen, "client is frozen");
+    let h = bsc_number(proof_height)?;
+    anyhow::ensure!(
+        h <= cs.latest_height,
+        "proof height {h} is above the client's latest height {}",
+        cs.latest_height
+    );
+    let cons = state
+        .get_bnb_consensus_state(client_id, proof_height)
+        .await?;
+    let mp = membership_proof_from_merkle(proof)?;
+    match expected {
+        Expected::Member(value) => {
+            penumbra_ibc_client_bnb::membership::verify_membership(&cs, &cons, &mp, path_bytes, &value)
+        }
+        Expected::Absent => {
+            penumbra_ibc_client_bnb::membership::verify_non_membership(&cs, &cons, &mp, path_bytes)
+        }
+    }
+    .map_err(bnb_err)
+    .with_context(|| {
+        format!(
+            "BNB proof for {} at height {h}",
+            String::from_utf8_lossy(path_bytes)
+        )
+    })
+}
+
 /// As [`verify_proof`], without the connection delay check (handshake proofs; the Tendermint
 /// channel/connection proof checks do not apply the delay either).
 pub async fn verify_proof_without_delay<S: StateRead + ?Sized>(
@@ -577,34 +552,20 @@ pub async fn verify_proof_without_delay<S: StateRead + ?Sized>(
     path: String,
     expected: Expected,
 ) -> Result<()> {
-    let client_id = &connection.client_id;
-    let cs = state.get_bnb_client_state(client_id).await?;
-    anyhow::ensure!(!cs.frozen, "client is frozen");
-    let h = bsc_number(proof_height)?;
-    anyhow::ensure!(
-        h <= cs.latest_height,
-        "proof height {h} is above the client's latest height {}",
-        cs.latest_height
-    );
     anyhow::ensure!(
         connection.counterparty.prefix.key_prefix.as_slice() == BNB_COUNTERPARTY_COMMITMENT_PREFIX,
         "counterparty commitment prefix must be {:?}",
         String::from_utf8_lossy(BNB_COUNTERPARTY_COMMITMENT_PREFIX)
     );
-    let cons = state
-        .get_bnb_consensus_state(client_id, proof_height)
-        .await?;
-    let mp = membership_proof_from_merkle(proof)?;
-    match expected {
-        Expected::Member(value) => {
-            penumbra_ibc_client_bnb::membership::verify_membership(&cs, &cons, &mp, path.as_bytes(), &value)
-        }
-        Expected::Absent => {
-            penumbra_ibc_client_bnb::membership::verify_non_membership(&cs, &cons, &mp, path.as_bytes())
-        }
-    }
-    .map_err(bnb_err)
-    .with_context(|| format!("BNB proof for {path} at height {h}"))
+    verify_raw_proof(
+        state,
+        &connection.client_id,
+        proof_height,
+        proof,
+        path.as_bytes(),
+        expected,
+    )
+    .await
 }
 
 /// ConnOpenTry/Ack/Confirm against a BNB client: the counterparty stored `expected` at

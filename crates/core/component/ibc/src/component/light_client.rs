@@ -36,9 +36,12 @@ use tendermint::Time;
 
 use crate::{
     component::{
+        bnb::{self, BnbStateReadExt as _},
         client::{ClientStatus, Ics2ClientExt as _, StateReadExt as _},
+        eth::{self, EthStateReadExt as _},
         ics02_validation,
         msg_handler::{verify_tendermint_misbehaviour, verify_tendermint_update},
+        polkadot::{self, PolkadotStateReadExt as _},
         v2::proof::{verify_membership_raw, verify_non_membership_raw},
         HostInterface,
     },
@@ -50,24 +53,53 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightClientKind {
     Tendermint,
+    Bnb,
+    Eth,
+    Polkadot,
 }
 
 impl LightClientKind {
     /// Resolve a kind from a client state type URL.
     pub fn from_client_state_type_url(type_url: &str) -> Result<Self> {
-        if type_url == TENDERMINT_CLIENT_STATE_TYPE_URL {
-            Ok(LightClientKind::Tendermint)
-        } else {
-            anyhow::bail!("unsupported light client type {type_url:?}")
+        match type_url {
+            TENDERMINT_CLIENT_STATE_TYPE_URL => Ok(LightClientKind::Tendermint),
+            bnb::BNB_CLIENT_STATE_TYPE_URL => Ok(LightClientKind::Bnb),
+            eth::ETH_CLIENT_STATE_TYPE_URL => Ok(LightClientKind::Eth),
+            polkadot::POLKADOT_CLIENT_STATE_TYPE_URL => Ok(LightClientKind::Polkadot),
+            _ => anyhow::bail!("unsupported light client type {type_url:?}"),
         }
     }
 
-    /// The ICS-02 client type string (`07-tendermint`, ...).
+    /// The ICS-02 client type string (`07-tendermint`, `xx-bnbchain`, `xx-ethereum`, `xx-polkadot`).
     pub fn client_type(self) -> ClientType {
         match self {
             LightClientKind::Tendermint => ClientType::new(TENDERMINT_CLIENT_TYPE.to_string()),
+            LightClientKind::Bnb => ClientType::new(bnb::BNB_CLIENT_TYPE.to_string()),
+            LightClientKind::Eth => ClientType::new(eth::ETH_CLIENT_TYPE.to_string()),
+            LightClientKind::Polkadot => ClientType::new(polkadot::POLKADOT_CLIENT_TYPE.to_string()),
         }
     }
+}
+
+/// The client id with counter `index`: the client counter is shared by all client types, so
+/// look for a stored client type under each known prefix (Tendermint first). Falls back to the
+/// Tendermint id when none exists (the old behaviour of the callers).
+pub async fn client_id_at_index<S: StateRead + ?Sized>(state: &S, index: u64) -> Result<ClientId> {
+    for kind in [
+        LightClientKind::Tendermint,
+        LightClientKind::Bnb,
+        LightClientKind::Eth,
+        LightClientKind::Polkadot,
+    ] {
+        let id = ClientId::new(kind.client_type(), index)?;
+        if state.get_client_type(&id).await.is_ok() {
+            return Ok(id);
+        }
+    }
+    Ok(ClientId::new(
+        LightClientKind::Tendermint.client_type(),
+        index,
+    )?)
 }
 
 /// The outcome of verifying a client update.
@@ -139,13 +171,17 @@ pub trait LightClient {
 #[async_trait]
 pub trait ClientKindRead: StateRead {
     async fn client_kind(&self, client_id: &ClientId) -> Result<LightClientKind> {
-        let any: Any = self
-            .get_proto(
-                &IBC_COMMITMENT_PREFIX.apply_string(ClientStatePath(client_id.clone()).to_string()),
-            )
-            .await?
-            .with_context(|| format!("could not find client state for {client_id}"))?;
+        let any = self.get_client_state_any(client_id).await?;
         LightClientKind::from_client_state_type_url(&any.type_url)
+    }
+
+    /// The stored client state as `Any`, whatever its type.
+    async fn get_client_state_any(&self, client_id: &ClientId) -> Result<Any> {
+        self.get_proto(
+            &IBC_COMMITMENT_PREFIX.apply_string(ClientStatePath(client_id.clone()).to_string()),
+        )
+        .await?
+        .with_context(|| format!("could not find client state for {client_id}"))
     }
 }
 
@@ -267,5 +303,250 @@ impl LightClient for TendermintLightClient {
             .await
             .with_context(|| format!("no consensus state for {client_id} at {height}"))?;
         Ok(consensus_state.timestamp)
+    }
+}
+
+fn time_from_ns(ns: u64) -> Result<Time> {
+    let ts = ibc_types::timestamp::Timestamp::from_nanoseconds(ns)?;
+    Time::from_unix_timestamp(
+        i64::try_from(ts.nanoseconds() / 1_000_000_000).context("timestamp out of range")?,
+        u32::try_from(ts.nanoseconds() % 1_000_000_000).context("timestamp nanos out of range")?,
+    )
+    .context("invalid unix timestamp")
+}
+
+/// `xx-bnbchain` light client adapter for IBC v2 proof verification.
+pub struct BnbLightClient;
+
+#[async_trait]
+impl LightClient for BnbLightClient {
+    const KIND: LightClientKind = LightClientKind::Bnb;
+
+    async fn verify_header<S: StateRead, HI: HostInterface>(
+        _state: &S,
+        _client_id: &ClientId,
+        _client_message: Any,
+    ) -> Result<VerifiedUpdate> {
+        anyhow::bail!("use bnb::execute_update_client for xx-bnbchain header updates")
+    }
+
+    async fn check_misbehaviour<S: StateRead, HI: HostInterface>(
+        _state: &S,
+        _client_id: &ClientId,
+        _misbehaviour: Any,
+    ) -> Result<Any> {
+        anyhow::bail!("use bnb::execute_misbehaviour for xx-bnbchain misbehaviour")
+    }
+
+    async fn status<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        now: Time,
+    ) -> Result<ClientStatus> {
+        Ok(state.bnb_client_status(client_id, now).await)
+    }
+
+    async fn verify_membership<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+        proof: &MerkleProof,
+        path: &[Vec<u8>],
+        value: &[u8],
+    ) -> Result<()> {
+        let key = path
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("empty merkle path"))?;
+        bnb::verify_raw_proof(
+            state,
+            client_id,
+            height,
+            proof,
+            key,
+            bnb::Expected::Member(value.to_vec()),
+        )
+        .await
+    }
+
+    async fn verify_non_membership<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+        proof: &MerkleProof,
+        path: &[Vec<u8>],
+    ) -> Result<()> {
+        let key = path
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("empty merkle path"))?;
+        bnb::verify_raw_proof(state, client_id, height, proof, key, bnb::Expected::Absent).await
+    }
+
+    async fn consensus_timestamp<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+    ) -> Result<Time> {
+        let ns = bnb::consensus_time_ns(state, client_id, height).await?;
+        time_from_ns(ns)
+    }
+}
+
+/// `xx-ethereum` (Deneb/Electra + Arbitrum One) light client adapter for IBC v2 proof verification.
+pub struct EthLightClient;
+
+#[async_trait]
+impl LightClient for EthLightClient {
+    const KIND: LightClientKind = LightClientKind::Eth;
+
+    async fn verify_header<S: StateRead, HI: HostInterface>(
+        _state: &S,
+        _client_id: &ClientId,
+        _client_message: Any,
+    ) -> Result<VerifiedUpdate> {
+        anyhow::bail!("use eth::execute_update_client for xx-ethereum header updates")
+    }
+
+    async fn check_misbehaviour<S: StateRead, HI: HostInterface>(
+        _state: &S,
+        _client_id: &ClientId,
+        _misbehaviour: Any,
+    ) -> Result<Any> {
+        anyhow::bail!("use eth::execute_misbehaviour for xx-ethereum misbehaviour")
+    }
+
+    async fn status<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        now: Time,
+    ) -> Result<ClientStatus> {
+        Ok(state.eth_client_status(client_id, now).await)
+    }
+
+    async fn verify_membership<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+        proof: &MerkleProof,
+        path: &[Vec<u8>],
+        value: &[u8],
+    ) -> Result<()> {
+        let key = path
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("empty merkle path"))?;
+        eth::verify_raw_proof(
+            state,
+            client_id,
+            height,
+            proof,
+            key,
+            eth::Expected::Member(value.to_vec()),
+        )
+        .await
+    }
+
+    async fn verify_non_membership<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+        proof: &MerkleProof,
+        path: &[Vec<u8>],
+    ) -> Result<()> {
+        let key = path
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("empty merkle path"))?;
+        eth::verify_raw_proof(state, client_id, height, proof, key, eth::Expected::Absent).await
+    }
+
+    async fn consensus_timestamp<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+    ) -> Result<Time> {
+        let ns = eth::consensus_time_ns(state, client_id, height).await?;
+        time_from_ns(ns)
+    }
+}
+
+/// `xx-polkadot` (BEEFY + MMR + Asset Hub Blake2-256 trie) light client adapter for IBC v2.
+pub struct PolkadotLightClient;
+
+#[async_trait]
+impl LightClient for PolkadotLightClient {
+    const KIND: LightClientKind = LightClientKind::Polkadot;
+
+    async fn verify_header<S: StateRead, HI: HostInterface>(
+        _state: &S,
+        _client_id: &ClientId,
+        _client_message: Any,
+    ) -> Result<VerifiedUpdate> {
+        anyhow::bail!("use polkadot::execute_update_client for xx-polkadot header updates")
+    }
+
+    async fn check_misbehaviour<S: StateRead, HI: HostInterface>(
+        _state: &S,
+        _client_id: &ClientId,
+        _misbehaviour: Any,
+    ) -> Result<Any> {
+        anyhow::bail!("use polkadot::execute_misbehaviour for xx-polkadot misbehaviour")
+    }
+
+    async fn status<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        _now: Time,
+    ) -> Result<ClientStatus> {
+        Ok(state.polkadot_client_status(client_id).await)
+    }
+
+    async fn verify_membership<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+        proof: &MerkleProof,
+        path: &[Vec<u8>],
+        value: &[u8],
+    ) -> Result<()> {
+        let key = path
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("empty merkle path"))?;
+        polkadot::verify_raw_proof(
+            state,
+            client_id,
+            height,
+            proof,
+            key,
+            polkadot::Expected::Member(value.to_vec()),
+        )
+        .await
+    }
+
+    async fn verify_non_membership<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+        proof: &MerkleProof,
+        path: &[Vec<u8>],
+    ) -> Result<()> {
+        let key = path
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("empty merkle path"))?;
+        polkadot::verify_raw_proof(
+            state,
+            client_id,
+            height,
+            proof,
+            key,
+            polkadot::Expected::Absent,
+        )
+        .await
+    }
+
+    async fn consensus_timestamp<S: StateRead>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+    ) -> Result<Time> {
+        let ns = polkadot::consensus_time_ns(state, client_id, height).await?;
+        time_from_ns(ns)
     }
 }
