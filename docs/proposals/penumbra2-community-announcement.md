@@ -43,9 +43,13 @@ views.
 
 - The live testnet endpoint is currently running in single-host simulated
 7-validator mode while we assemble the **multi-operator public PQ3 P2P testnet
-genesis** and cut the standalone Linux `pd` release binary (`ligerito 0.10.0`
-and `frostito 0.9.0` are published on crates.io, so `cargo build --release -p pd`
-works standalone from the branch).
+genesis**. Portable Linux `pd` + `pcli` binaries (`testnet-2026-12-21` +
+`SHA256SUMS.txt`) are available at
+https://github.com/penumbrafi/penumbra/releases/tag/testnet-2026-12-21 (and
+`ligerito 0.10.0` + `frostito 0.9.0` are published on crates.io, so
+`cargo build --release -p pd` also works standalone from the branch).
+- Operator &amp; Validator Migration Guide: https://guide.penumbra.fi ·
+  Engineering Blog: https://blog.penumbra.fi
 - Note: this is an **unaudited research/engineering testnet** (external
 third-party crypto & consensus audit + multi-operator ceremonies are required
 before any mainnet proposal).

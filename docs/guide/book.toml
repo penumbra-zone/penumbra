@@ -1,0 +1,12 @@
+[book]
+authors = ["Penumbra v2 Contributors", "Rotko Networks"]
+language = "en"
+src = "src"
+title = "The Penumbra v2 Operator & Validator Guide"
+
+[output.html]
+default-theme = "coal"
+preferred-dark-theme = "coal"
+smart-punctuation = true
+fold = { enable = true, level = 1 }
+git-repository-url = "https://github.com/penumbrafi/penumbra"

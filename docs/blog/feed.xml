@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Penumbra v2 Engineering Blog</title>
+    <link>https://blog.penumbra.fi/</link>
+    <description>Post-quantum cryptography, Simplex BFT consensus, formal verification, and operator updates for Penumbra v2.</description>
+    <language>en</language>
+    <item>
+      <title>Penumbra v2: 105+ TPS Simplex BFT, Standalone Crates, and How Lean 4 Caught a Characteristic-2 Inflation Bug Before Audit</title>
+      <link>https://blog.penumbra.fi/posts/2026-12-21-penumbra-v2-post-quantum-and-lean4-fv.html</link>
+      <guid>https://blog.penumbra.fi/posts/2026-12-21-penumbra-v2-post-quantum-and-lean4-fv.html</guid>
+      <pubDate>Mon, 21 Dec 2026 03:10:00 +0000</pubDate>
+      <description>We shipped ligerito 0.10.0 and frostito 0.9.0 to crates.io, cut portable Linux testnet binaries, formalized 24 zero-sorry Lean 4 theorems, and caught three critical characteristic-2 one_hot bugs before external audit.</description>
+    </item>
+  </channel>
+</rss>

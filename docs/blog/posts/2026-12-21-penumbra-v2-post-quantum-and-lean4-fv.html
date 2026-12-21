@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Penumbra v2: 105+ TPS Simplex BFT &amp; How Lean 4 Caught a Char-2 Inflation Bug — Penumbra Blog</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <nav class="nav">
+      <a class="brand" href="/">Penumbra Blog</a>
+      <div class="nav-links">
+        <a href="https://protocol.penumbra.fi">Protocol</a>
+        <a href="https://guide.penumbra.fi">Guide</a>
+        <a href="https://testnet.penumbra.fi">Testnet</a>
+        <a href="https://github.com/penumbrafi/penumbra">GitHub</a>
+        <a href="/feed.xml">RSS</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <article>
+      <h1>Penumbra v2: 105+ TPS Simplex BFT, Standalone Crates, and How Lean 4 Caught a Characteristic-2 Inflation Bug Before Audit</h1>
+      <div class="meta">December 21, 2026 · Penumbra v2 Contributors</div>
+
+      <div class="callout">
+        <strong>Status:</strong> <code>penumbra2-testnet</code> is an unaudited research and engineering testnet. Independent third-party cryptographic and distributed-systems audit sign-off and multi-operator ceremonies remain required before any mainnet value.
+      </div>
+
+      <p>Over the past few days we crossed three major milestones on <strong>Penumbra v2 (<code>penumbra-2</code>)</strong> — our transparent, no-trusted-setup post-quantum shielded pool and Simplex BFT consensus stack:</p>
+      <ol>
+        <li>Measured <strong>105.69 TPS sustained</strong> (<code>2,145 ok / 0 err</code>, <code>19.7%</code> of a 2-second slot) with real <code>~99.5 KB</code> Ligerito HVZK proofs, while keeping conservative <code>64 tx / 8 MiB</code> (<code>32 TPS</code>) defaults so 4–8 vCPU validators participate comfortably.</li>
+        <li>Published <strong><code>ligerito 0.10.0</code></strong> and <strong><code>frostito 0.9.0</code></strong> to crates.io, vendored <code>penumbra-ibc-client-bnb</code> in-repo, gated optional <code>poker-escrow</code>, and cut portable <code>x86-64-v2</code> Linux testnet binaries (<code>testnet-2026-12-21</code>).</li>
+        <li>Started our zero-<code>sorry</code> <strong>Lean 4 formal verification suite (<code>fv/</code>)</strong> — and immediately caught and fixed <strong>three critical characteristic-2 <code>one_hot</code> soundness bugs</strong> before external auditors opened the repo.</li>
+      </ol>
+
+      <h2>The Bug Lean 4 Caught: <code>1 + 1 + 1 = 1</code> in Binary Fields</h2>
+      <p>Penumbra v2 replaces prime-field Groth16 circuits with Vision-4 R1CS circuits over the binary extension field <strong>GF(2<sup>128</sup>)</strong>. Binary fields make carryless hardware arithmetic blazing fast — but addition is <strong>XOR</strong>. Every intuition imported from prime fields has to be verified against characteristic 2.</p>
+
+      <p>While translating <code>tx_circuit.rs</code> and <code>poker_circuit.rs</code> into Lean 4 to prove value conservation, one pattern jumped straight off the page: enforcing booleanity (<code>b · (b + 1) = 0</code>) and <code>Σ b<sub>i</sub> = 1</code> only enforces <strong>odd parity</strong>, not one-hot! For any selector vector of length <code>k ≥ 3</code>, setting <code>[1, 1, 1, 0, ...]</code> satisfies <code>1 ⊕ 1 ⊕ 1 = 1</code>.</p>
+
+      <ul>
+        <li><strong><code>tx_circuit.rs</code> (balance slots, CRITICAL):</strong> With <code>n_slots ≥ 3</code> pointing to the same asset ID, a single 100 UM input spend could select three slots simultaneously (<code>[1, 1, 1]</code>), crediting 100 UM into three inflow buckets and minting 300 UM in valid outputs.</li>
+        <li><strong><code>tx_circuit.rs</code> (vote <code>allowed_assets</code>, HIGH):</strong> With 3+ allowed assets, <code>[1, 1, 1]</code> allowed voting with unauthorized asset <code>A ⊕ B ⊕ C</code>.</li>
+        <li><strong><code>poker_circuit.rs</code> (rank/suit selectors, CRITICAL):</strong> A single committed card could activate 3 ranks (<code>1 ⊕ 2 ⊕ 3 = 0</code>) or 3 suits (<code>0 ⊕ 1 ⊕ 2 = 3</code>) while preserving the Vision-4 deal commitment.</li>
+      </ul>
+
+      <h3>The Fix: Prefix-Disjoint One-Hot (Zero Extra Witness Variables)</h3>
+      <p>We added <code>gadgets::enforce_one_hot</code> in <code>crates/pq/pq-pool/src/gadgets.rs</code>. For <code>k ≥ 3</code>, it enforces running linear prefix disjointness before accumulating each bit:</p>
+      <pre><code>prefix = b[0]
+for b_i in b[1..]:
+    enforce(prefix * b_i == 0)
+    prefix = prefix + b_i
+enforce(prefix == 1)</code></pre>
+      <p>Because GF(2<sup>128</sup>) is an integral domain, <code>prefix · b_i = 0</code> prevents two <code>1</code>s from ever cancelling back to <code>0</code>. It adds <strong>zero extra witness variables</strong> and only <code>k</code> constraints total, leaves <code>k ≤ 2</code> untouched, and rejects empty slices cleanly without panicking. Three new adversarial regression tests verify that every <code>[1, 1, 1]</code> attack is now UNSAT.</p>
+
+      <h2>24 Machine-Checked Lean 4 Theorems (Zero <code>sorry</code>, Zero Custom Axioms)</h2>
+      <p>The new standalone suite in <code>fv/</code> builds on Lean <code>v4.33.1</code> with zero external dependencies (<code>cd fv &amp;&amp; lake build &amp;&amp; lake env lean PenumbraV2/AxiomCheck.lean</code>):</p>
+      <table>
+        <thead>
+          <tr><th>Module</th><th>Key Machine-Checked Theorems</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Field.lean</code></td><td><code>Char2Domain</code>, executable <code>GF128</code>, <code>GF128.packBits_injective</code></td></tr>
+          <tr><td><code>Gadgets.lean</code></td><td><code>enforce_bit_sound</code>, <code>inv_or_zero_sound</code>, <code>char2_sum_eq_one_unsound</code>, <code>enforce_one_hot_sound</code>, <code>addBitsSpec_sound</code>, <code>merkle_swap_sound</code></td></tr>
+          <tr><td><code>TxCircuit.lean</code></td><td><code>tx_circuit_value_conservation</code>, <code>vote_asset_membership_sound</code>, <code>poker_card_onehot_sound</code></td></tr>
+          <tr><td><code>SimplexBft.lean</code></td><td><code>quorum_intersection_gt_one_third</code>, <code>simplex_accountable_safety</code>, <code>nullify_finalize_accountable_safety</code>, <code>restart_sync_grace_no_premature_nullify</code></td></tr>
+          <tr><td><code>PoolTurnstile.lean</code></td><td><code>mainnet_policy_blocks_public_mint</code>, <code>double_spend_impossible</code>, <code>turnstile_cap_invariant</code>, <code>legacy_freeze_stops_inflow</code></td></tr>
+        </tbody>
+      </table>
+
+      <h2>What's Next: <code>v2.1</code> (<code>NOMT + QMDB</code>) &amp; Multi-Operator PQ3 Testnet</h2>
+      <p>On the protocol roadmap (<a href="https://protocol.penumbra.fi/v2/roadmap.html">protocol.penumbra.fi/v2/roadmap.html</a>), <code>v2.1</code> pairs <strong>NOMT</strong> (disk-backed random-access nullifiers and high-churn DEX state via <code>io_uring</code>) with <strong>QMDB</strong> (append-only log + BLAKE3 MMR for IBC v2 packets, epoch roots, and rolling ZODA retention) while keeping a thin Cnidarium JMT shim for unbroken <code>07-tendermint</code> IBC v1 continuity. On the BSC bridge, BNB Chain's upcoming <strong>Hooke / BEP-736</strong> precompiles (<code>0x71</code> ML-DSA-65, <code>0x72</code> SLH-DSA-SHA2-128s) let us put <em>contract vault custody</em> behind pure post-quantum keys immediately using compact <code>bytes32</code> slots.</p>
+
+      <h2>Join the First Multi-Operator PQ3 P2P Testnet</h2>
+      <p>Keen validators can download the verified portable Linux release right now and walk through key generation and the continuous-height mainnet migration procedure:</p>
+      <ul>
+        <li><strong>Pre-Release Binaries (<code>pd</code> + <code>pcli</code> + <code>SHA256SUMS.txt</code>):</strong> <a href="https://github.com/penumbrafi/penumbra/releases/tag/testnet-2026-12-21">github.com/penumbrafi/penumbra/releases/tag/testnet-2026-12-21</a></li>
+        <li><strong>Operator &amp; Migration Guide:</strong> <a href="https://guide.penumbra.fi">guide.penumbra.fi</a></li>
+        <li><strong>Protocol Spec &amp; Benchmarks:</strong> <a href="https://protocol.penumbra.fi">protocol.penumbra.fi</a></li>
+        <li><strong>Audit Brief:</strong> <code>docs/audit/penumbra2-crypto-audit-brief.md</code></li>
+      </ul>
+    </article>
+  </main>
+
+  <footer>
+    Penumbra v2 · <a href="/">Blog Home</a> · <a href="https://protocol.penumbra.fi">Protocol</a> · <a href="https://guide.penumbra.fi">Guide</a> · <a href="https://github.com/penumbrafi/penumbra">GitHub</a>
+  </footer>
+</body>
+</html>
