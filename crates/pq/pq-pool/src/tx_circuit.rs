@@ -251,19 +251,20 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
         let owned = owned_note(cs, vw, anchor);
         // amount == public voting power
         enforce_bits_eq(cs, &owned.bits, &const_bits(v.power as u128, 64));
-        // asset ∈ allowed_assets: asset = Σ sel_k·allowed_k with one-hot selectors
+        // asset ∈ allowed_assets: asset = Σ sel_k·allowed_k with strict one-hot selectors
+        // (prefix-disjointness prevents char-2 odd-parity `[1, 1, 1]` forgery when len >= 3).
         assert!(!v.allowed_assets.is_empty(), "vote needs at least one allowed asset");
-        let mut one_hot = Lc::zero();
+        let mut sels = Vec::with_capacity(v.allowed_assets.len());
         let mut picked: DigestLc = [Lc::zero(), Lc::zero()];
         for a in &v.allowed_assets {
             let sel = cs.witness(|| if vw.map_or(false, |x| x.note.asset == *a) { F::one() } else { F::zero() });
             cs.enforce_bit(sel);
-            one_hot = one_hot.add_term(sel, F::one());
+            sels.push(sel);
             for e in 0..2 {
                 picked[e] = picked[e].clone().add_term(sel, a[e]);
             }
         }
-        cs.enforce_eq(one_hot, Lc::constant(F::one()));
+        gadgets::enforce_one_hot(cs, &sels);
         for e in 0..2 {
             cs.enforce_eq(owned.asset[e].clone(), picked[e].clone());
         }
@@ -308,16 +309,14 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
     let mut sums_in = vec![zero_sum.clone(); k];
     let mut sums_out = vec![zero_sum; k];
     for it in &items {
-        let mut one_hot = Lc::zero();
         let sels: Vec<Var> = (0..k)
             .map(|s| {
                 let v = cs.witness(|| if it.slot == s { F::one() } else { F::zero() });
                 cs.enforce_bit(v);
-                one_hot = one_hot.clone().add_term(v, F::one());
                 v
             })
             .collect();
-        cs.enforce_eq(one_hot, Lc::constant(F::one()));
+        gadgets::enforce_one_hot(cs, &sels);
         for (s, &sel) in sels.iter().enumerate() {
             for e in 0..2 {
                 // sel · (asset + slot_asset) = 0
@@ -574,6 +573,61 @@ mod tests {
         p.outputs[0] = w.outputs[0].commitment();
         p.items = vec![PublicItem { asset: d(0xAAAA, 0xBBBB), amount: 10, inflow: true }];
         assert_forgery_rejected("inflow short by 40", &p, &w);
+    }
+
+    #[test]
+    fn attack_char2_three_slot_inflation_rejected() {
+        // 1 input of 100 UM vs 3 outputs of 100 UM each (300 UM total) across 3 identical UM slots.
+        // An attacker sets the spend's selector witness to [1, 1, 1] (which summed to 1 in char 2!).
+        let base = transfer();
+        let um = base.witness.spends[0].note.asset;
+        let out_note = |amt: u64, seed: u128| NoteV2 {
+            asset: um,
+            amount: amt,
+            d: fe(1),
+            pk_d: d(seed, seed + 1),
+            rseed: d(seed + 2, seed + 3),
+        };
+        let outs = vec![out_note(100, 10), out_note(100, 20), out_note(100, 30)];
+        let p = TxPublic {
+            anchor: base.public.anchor,
+            nullifiers: base.public.nullifiers.clone(),
+            outputs: outs.iter().map(NoteV2::commitment).collect(),
+            items: vec![],
+            n_slots: 3,
+            votes: vec![],
+        };
+        let w = TxWitness {
+            spends: base.witness.spends.clone(),
+            votes: vec![],
+            outputs: outs,
+            slot_assets: vec![um, um, um],
+        };
+        let cs = prover_cs(&p, &w);
+        assert!(cs.first_unsatisfied(cs.values.as_ref().unwrap()).is_some());
+
+        // Directly force the spend's 3 slot selectors to [1, 1, 1] and confirm
+        // the pairwise prefix-disjointness constraint fails.
+        let mut z = cs.values.clone().unwrap();
+        let sel_idx: Vec<usize> = cs
+            .constraints
+            .iter()
+            .filter_map(|k| {
+                if k.c.0.is_empty() && k.a.0.len() == 2 && k.b.0.len() == 1 {
+                    Some(vec![k.a.0[0].0 .0, k.a.0[1].0 .0, k.b.0[0].0 .0])
+                } else {
+                    None
+                }
+            })
+            .next()
+            .expect("must have prefix-disjointness constraint for n_slots=3");
+        for i in sel_idx {
+            z[i] = F::one();
+        }
+        assert!(
+            cs.first_unsatisfied(&z).is_some(),
+            "char-2 [1,1,1] multi-slot inflation MUST be rejected"
+        );
     }
 
     #[test]

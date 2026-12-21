@@ -1,0 +1,6 @@
+name = "penumbra_v2_fv"
+version = "0.1.0"
+defaultTargets = ["PenumbraV2"]
+
+[[lean_lib]]
+name = "PenumbraV2"

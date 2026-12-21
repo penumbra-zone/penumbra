@@ -675,26 +675,26 @@ pub fn synthesize_showdown(
     for &c in &cards_raw {
         let r_val = (c % 13) as usize;
         let s_val = (c / 13) as usize;
-        let mut r_sum = lc_zero();
+        let mut r_vars = Vec::with_capacity(13);
         let mut id = lc_zero();
         let rank: [Lc; 13] = core::array::from_fn(|r| {
             let v = cs.witness(|| if wit.is_some() && r == r_val { F::one() } else { F::zero() });
             cs.enforce_bit(v);
-            r_sum = r_sum.clone().add(&Lc::var(v));
+            r_vars.push(v);
             id = id.clone().add_term(v, fe(r as u128));
             Lc::var(v)
         });
-        cs.enforce_eq(r_sum, lc_one());
+        gadgets::enforce_one_hot(cs, &r_vars);
 
-        let mut s_sum = lc_zero();
+        let mut s_vars = Vec::with_capacity(4);
         let suit: [Lc; 4] = core::array::from_fn(|s| {
             let v = cs.witness(|| if wit.is_some() && s == s_val { F::one() } else { F::zero() });
             cs.enforce_bit(v);
-            s_sum = s_sum.clone().add(&Lc::var(v));
+            s_vars.push(v);
             id = id.clone().add_term(v, fe((s as u128) << 4));
             Lc::var(v)
         });
-        cs.enforce_eq(s_sum, lc_one());
+        gadgets::enforce_one_hot(cs, &s_vars);
 
         cards.push(CardVar { rank, suit, id });
     }
@@ -1028,5 +1028,45 @@ mod tests {
         let mut dup_cs = Cs::new_prover();
         synthesize_showdown(&mut dup_cs, &pub_in, Some(&dup));
         assert!(!dup_cs.is_satisfied());
+    }
+
+    #[test]
+    fn attack_char2_multi_rank_multi_suit_card_rejected() {
+        // Card 0 is rank=0, suit=3 (`id = 0x30`). Setting ranks {1,2,3} (1^2^3 = 0) and
+        // suits {0,1,2} (0^1^2 = 3) preserves `id = 0x30` and odd parity in char 2!
+        let (pub_in, wit, _, _) = mk_case(
+            [card(0, 3), card(12, 1)],
+            [card(5, 2), card(6, 3)],
+            [card(2, 0), card(4, 1), card(7, 2), card(9, 0), card(11, 1)],
+            1000,
+            100_000,
+        );
+        let mut cs = Cs::new_prover();
+        synthesize_showdown(&mut cs, &pub_in, Some(&wit));
+        assert!(cs.is_satisfied());
+
+        // Locate card 0's rank vars (first prefix-disjointness constraint on 13-var rank array).
+        let rank_prefix_idx = cs
+            .constraints
+            .iter()
+            .find_map(|k| {
+                if k.c.0.is_empty() && k.a.0.len() == 2 && k.b.0.len() == 1 {
+                    Some((k.a.0[0].0 .0, k.a.0[1].0 .0, k.b.0[0].0 .0))
+                } else {
+                    None
+                }
+            })
+            .expect("must have rank prefix-disjointness constraint");
+        let (r0, r1, r2) = rank_prefix_idx;
+        let r3 = r2 + 1;
+        let mut z = cs.values.clone().unwrap();
+        z[r0] = F::zero();
+        z[r1] = F::one();
+        z[r2] = F::one();
+        z[r3] = F::one();
+        assert!(
+            cs.first_unsatisfied(&z).is_some(),
+            "char-2 multi-rank card forgery ([1,2,3] XOR=0) MUST be rejected"
+        );
     }
 }

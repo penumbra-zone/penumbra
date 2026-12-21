@@ -20,7 +20,7 @@
 |---|---|---:|---|
 | Constant-time `GF(2^128)` inverse | [`ligerito-binary-fields/src/fast_inverse.rs`](file:///steam/rotko/ligerito/ligerito-binary-fields/src/fast_inverse.rs) | 274 | Branchless SWAR + Itoh–Tsujii inversion over `GF(2^128)`; no secret-dependent table lookups or memory accesses. |
 | Vision-4 algebraic hash | [`crates/pq/pq-pool/src/vision.rs`](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/vision.rs) | 243 | Vision-4 permutation over `GF(2^128)` using constant-time inverse S-box (`x -> x^{-1}` with `0 -> 0`). |
-| R1CS gadgets & wiring | [`crates/pq/pq-pool/src/gadgets.rs`](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/gadgets.rs) | 265 | Single prover/verifier constraint synthesizer; range checks, conditional muxes, algebraic hash gadgets. |
+| R1CS gadgets & wiring | [`crates/pq/pq-pool/src/gadgets.rs`](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/gadgets.rs) | 336 | Single prover/verifier constraint synthesizer; range checks, conditional muxes, algebraic hash gadgets, strict prefix-disjoint `enforce_one_hot` (blocking char-2 odd-parity `[1,1,1]` attacks). |
 | R1CS constraint system | [`crates/pq/pq-pool/src/r1cs.rs`](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/r1cs.rs) | 212 | Fixed constraint structure; zero unconstrained witness variables permitted. |
 | Shielded transfer circuit | [`crates/pq/pq-pool/src/tx_circuit.rs`](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/tx_circuit.rs) | 642 | 1-in-2-out Vision-4 R1CS (`16,119` constraints): Merkle inclusion, nullifier derivation, value balance conservation, commitment integrity. |
 | Poker showdown R1CS circuit | [`crates/pq/pq-pool/src/poker_circuit.rs`](file:///home/alice/rotko/penumbra/crates/pq/pq-pool/src/poker_circuit.rs) | 1,032 | 7-card Texas Hold'em showdown (`5,115` constraints, `4,575` witness vars, `log 16`): all 9 hand categories, 36 card-pair distinctness checks, 64-bit pot conservation, `200/200` parity with `poker-pvm`. |
@@ -63,6 +63,8 @@
 - **PQ3 Transport (`pq_transport.rs`):** Hybrid `ML-KEM-768 + X25519` key agreement + `ChaCha20-Poly1305` AEAD, mutually authenticated with uniform 160-bit Bonsai signatures (`PQ3S`/`PQ3C`). Note: `Simple-IT` (`arXiv:2606.14404v2`) is intentionally NOT adopted for v2 because pure signature-free MACs lose objective slashing and transferable IBC/`BlockSync` proofs.
 - **External 67-of-100 Threshold Custody (`custody_daemon.rs`):** Zero secret keys held by `pd` or `custody-coordinator`. Pinned `CustodyOperatorManifest` rejects unpinned/substituted pubkeys and epoch mismatches, derives identical threshold deposit addresses across any `t`-of-`n` online subset, fans out concurrently (`Semaphore(64)`), and persists an atomic anti-equivocation withdrawal ledger per signer (`HTTP 409` on conflicting `withdrawal_id`, idempotent retry on matching digest).
 - **External `CanonicalVote` KMS (`kms_signer.rs`):** Zero raw Ed25519 consensus keys held in `pd` when configured with `kms_url + pubkey_hex`. Persists an atomic `fsync`ed watermark before returning any signature (`HTTP 409` on height/round/vote_type regression or equivocation, even after restart). `pd` cryptographically verifies every returned Ed25519 signature before committing a `SignedHeader`.
+- **Characteristic-2 `one_hot` hardening (`gadgets.rs`, `tx_circuit.rs`, `poker_circuit.rs`):**
+  Replaced naive `Σ b_i = 1` checks (which over $\mathbb{F}_{2^{128}}$ only enforce odd parity, allowing `[1, 1, 1]` to satisfy the constraint for `k >= 3`) with `gadgets::enforce_one_hot` (running prefix disjointness `prefix_{i-1} · b_i = 0`, zero extra witness variables, `k` constraints total). Applied to `tx_circuit.rs` balance-slot selectors (preventing multi-slot inflation at `n_slots >= 3`), vote `allowed_assets` selectors, and `poker_circuit.rs` rank/suit selectors.
 - **Execution Pipeline, Block Caps & Storage Hardening (`replicated.rs`, `zoda.rs`, `tree.rs`, `r1cs_proof.rs`, `simplex_node.rs`):**
   - Hard protocol block caps (`MAX_BLOCK_PQ_TXS = 64`, `MAX_BLOCK_PQ_BYTES = 8 MiB` defaults; env-overridable via `PENUMBRA_MAX_BLOCK_PQ_TXS` / `PENUMBRA_MAX_BLOCK_PQ_BYTES`) prevent overflow spikes from triggering `NullifyVote` loops by rolling excess txs into subsequent blocks.
   - `CheckTx` `PreverifyCache` (bounded FIFO, `4096` entries) verifies incoming Ligerito proofs across the slot and rejects invalid proofs at the HTTP edge; block execution re-checks `(valid_anchors, min_security_profile)` and falls back to parallel verification on misses.
@@ -79,6 +81,7 @@
 | Attack / Failure Scenario | Test / Verification | Expected Result |
 |---|---|---|
 | Forged R1CS transfer witness / balance / nullifier / Merkle path / all-zero witness | `penumbra-pq-pool --lib` | Rejected at prover/verifier |
+| Char-2 odd-parity `[1,1,1]` multi-slot inflation / multi-rank card forgery | `enforce_one_hot_blocks_char2_odd_parity_attack`, `attack_char2_three_slot_inflation_rejected`, `attack_char2_multi_rank_multi_suit_card_rejected` | Rejected (UNSAT) |
 | Forged poker showdown payout (loser claims pot) | `zkvm_escrow::tests::attack_loser_forges_settlement_and_takes_pot` | Rejected at `verify_poker_pvm_escrow` |
 | Oversized proof DoS / below-floor `AdmissionPolicy` | `penumbra-pq-pool --lib` (`max_proof_bytes_for_config`, `AdmissionPolicy`) | Rejected pre-decode / pre-accept |
 | Unpinned/rogue signer key substitution at 67-of-100 | `pd::custody_daemon::tests::test_67_of_100_pinned_manifest_quorum_invariance_rogue_rejection_and_equivocation` | Rejected (`66 < 67` -> `HTTP 503`) |
@@ -107,4 +110,13 @@ bash /home/alice/rotko/penumbra/scripts/run-audit-suite.sh
 
 # Include the live 12-process shadow-mainnet soak & chaos drill (4 KMS + 3 custody + 1 coordinator + 4 pd)
 bash /home/alice/rotko/penumbra/scripts/run-audit-suite.sh --with-soak
+
+# Verify the zero-sorry Lean 4 formal verification suite (Penumbra v2, Lean 4.33.1, zero external deps)
+cd /home/alice/rotko/penumbra/fv && lake build && lake env lean PenumbraV2/AxiomCheck.lean
 ```
+
+Machine-checked Lean 4 capstone theorems in [`fv/PenumbraV2/`](file:///home/alice/rotko/penumbra/fv/PenumbraV2/) (standard axioms only, zero `sorry`):
+- `GF128.packBits_injective`, `enforce_bit_sound`, `inv_or_zero_sound`, `char2_sum_eq_one_unsound`, `enforce_one_hot_sound`, `addBitsSpec_sound`, `merkle_swap_sound`
+- `tx_circuit_value_conservation`, `vote_asset_membership_sound`, `poker_card_onehot_sound`
+- `ValidatorSet.quorum_intersection_gt_one_third`, `ValidatorSet.simplex_accountable_safety`, `ValidatorSet.nullify_finalize_accountable_safety`, `restart_sync_grace_no_premature_nullify`
+- `mainnet_policy_blocks_public_mint`, `double_spend_impossible`, `turnstile_cap_invariant`, `legacy_freeze_stops_inflow`

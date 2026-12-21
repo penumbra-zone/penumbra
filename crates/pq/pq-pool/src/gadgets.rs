@@ -156,6 +156,34 @@ pub fn extend(bits: &[Lc], n: usize) -> Vec<Lc> {
     v
 }
 
+/// Enforce that a slice of boolean variables (`cs.enforce_bit` already applied to each)
+/// is strictly **one-hot** (exact Hamming weight 1).
+///
+/// Over $\mathbb{F}_{2^{128}}$ (characteristic 2, where `+` is XOR), enforcing `Σ b_i = 1` alone
+/// only enforces **odd parity** (e.g. `[1, 1, 1]` sums to `1`!), permitting silent multi-slot
+/// inflation for `k >= 3`. For `k >= 3`, we enforce running prefix disjointness
+/// `prefix_{i-1} · b_i = 0` before adding `b_i` into `prefix_i`, then enforce `prefix_{k-1} = 1`.
+/// Zero extra witness variables; `k` constraints total.
+pub fn enforce_one_hot(cs: &mut Cs, bits: &[Var]) {
+    if bits.is_empty() {
+        cs.enforce_eq(Lc::zero(), Lc::constant(F::one()));
+        return;
+    }
+    if bits.len() <= 2 {
+        let sum = bits
+            .iter()
+            .fold(Lc::zero(), |acc, &v| acc.add_term(v, F::one()));
+        cs.enforce_eq(sum, Lc::constant(F::one()));
+        return;
+    }
+    let mut prefix = Lc::var(bits[0]);
+    for &b in &bits[1..] {
+        cs.enforce(prefix.clone(), Lc::var(b), Lc::zero());
+        prefix = prefix.add_term(b, F::one());
+    }
+    cs.enforce_eq(prefix, Lc::constant(F::one()));
+}
+
 /// Enforce `lhs = rhs` bitwise (linear, 1 constraint per bit).
 pub fn enforce_bits_eq(cs: &mut Cs, lhs: &[Lc], rhs: &[Lc]) {
     assert_eq!(lhs.len(), rhs.len());
@@ -261,5 +289,48 @@ pub(crate) mod tests {
         // claiming 0 for a nonzero x must also fail
         z[y.0] = F::zero();
         assert!(cs.first_unsatisfied(&z).is_some());
+    }
+
+    #[test]
+    fn enforce_one_hot_blocks_char2_odd_parity_attack() {
+        // Valid one-hot vectors pass for k in {1, 2, 3, 4, 13}.
+        for k in [1usize, 2, 3, 4, 13] {
+            for hot in 0..k {
+                let mut cs = Cs::new_prover();
+                let vars: Vec<Var> = (0..k)
+                    .map(|i| {
+                        let v = cs.witness(|| if i == hot { F::one() } else { F::zero() });
+                        cs.enforce_bit(v);
+                        v
+                    })
+                    .collect();
+                enforce_one_hot(&mut cs, &vars);
+                assert!(cs.is_satisfied(), "valid one-hot k={k} hot={hot} must satisfy");
+            }
+        }
+        // Empty slice is UNSAT (does not panic).
+        let mut empty_cs = Cs::new_prover();
+        enforce_one_hot(&mut empty_cs, &[]);
+        assert!(!empty_cs.is_satisfied());
+
+        // Attack vectors for k=3 and k=5 (including exact odd-parity `[1, 1, 1]`).
+        for (k, pattern) in [
+            (3usize, vec![0u8, 0, 0]),
+            (3, vec![1, 1, 0]),
+            (3, vec![1, 1, 1]), // 1 ^ 1 ^ 1 == 1 in char 2!
+            (5, vec![1, 1, 1, 1, 1]),
+        ] {
+            let mut cs = Cs::new_prover();
+            let vars: Vec<Var> = pattern
+                .iter()
+                .map(|&b| {
+                    let v = cs.witness(|| if b == 1 { F::one() } else { F::zero() });
+                    cs.enforce_bit(v);
+                    v
+                })
+                .collect();
+            enforce_one_hot(&mut cs, &vars);
+            assert!(!cs.is_satisfied(), "invalid one-hot {pattern:?} (k={k}) MUST be rejected");
+        }
     }
 }
